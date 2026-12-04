@@ -1,0 +1,11 @@
+[package]
+name = "db-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+db-core = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

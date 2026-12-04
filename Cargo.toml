@@ -1,0 +1,24 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/db-core",
+    "crates/db-transport",
+    "crates/db-sql",
+    "tests/conformance",
+]
+exclude = ["spike"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[workspace.dependencies]
+db-core = { path = "crates/db-core" }
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+ropey = "1"
+proptest = "1"
