@@ -1,4 +1,5 @@
 /target/
 /spike/target/
+/_apalache-out/
 *.pdb
 *.log

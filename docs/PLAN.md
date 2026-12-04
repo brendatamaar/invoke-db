@@ -9,8 +9,8 @@ Dec 4, 2026 · Referensi: [PRD.md](./PRD.md) · [spike-data-path.md](./spike-dat
 | Tahap | Lingkungan | Status | Output Utama |
 | --- | --- | --- | --- |
 | **1. Plan** | Windows | **DONE** | [PRD.md](./PRD.md), [spike-data-path.md](./spike-data-path.md) (**GO**), [PLAN.md](./PLAN.md), [PHASES.md](./PHASES.md) |
-| **2. Verification** | **Linux VPS** *(Bend Linux-only)* | **NEXT** | 3 Model Quint (`Q1`–`Q3`) terverifikasi + ITF traces, 4 Law/Proof Bend (`B1`–`B4`) terverifikasi, `specs/VERIFICATION.md` |
-| **3. Dev MVP (Phase 0–4)** | Windows | Pending | Workspace Rust+GPUI, Postgres/MySQL/SQLite, Editor, Grid, Edit Inline, Export, Conformance + Integration Tests hijau |
+| **2. Verification** | **Linux VPS** *(Bend Linux-only)* | **DONE** | 3 Model Quint (`Q1`–`Q3`) terverifikasi + 19 ITF traces, 4 Law/Proof Bend (`B1`–`B4`) terverifikasi, [VERIFICATION.md](../specs/VERIFICATION.md) |
+| **3. Dev MVP (Phase 0–4)** | Windows | **NEXT** | Workspace Rust+GPUI, Postgres/MySQL/SQLite, Editor, Grid, Edit Inline, Export, Conformance + Integration Tests hijau |
 | **4. Test & Rilis MVP** | Windows | Pending | Dogfooding audit + 8 target performa PRD lolos → **Rilis MVP** |
 | **5. Dev v1 (Phase 5–8)** | Windows | Pending | SSH Tunnel (`russh`), Parameter `:nama`/`${nama}`, EXPLAIN, Monitor, Diff, ER, Import, Backup/Restore, XLSX |
 | **6. Test & Rilis v1** | Windows | Pending | Full regression (Conformance + Bend parity + Integration + SSH + Perf) → **Rilis v1** |
