@@ -12,7 +12,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use db_core::connection::{ConnOwner, ProfileEffect, ProfileState, SessionId};
-use db_core::driver::SslMode;
+use db_core::driver::{DbEngine, SslMode};
+use db_core::export::ExportSource;
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaCache, TablePrivileges};
 use db_core::session::{
     SessionCore, SessionInput, SessionMode, SessionState, step as session_step,
@@ -32,6 +33,11 @@ use crate::editor_tab::{
     ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction, ResultTabStatus,
     RunScope, SchemaCacheCatalog, SqlFileBindings, render_autocomplete_popup,
     render_connection_picker_banner, render_editor_toolbar, render_unsafe_dml_dialog,
+};
+use crate::export_ui::{
+    ExportDialogAction, ExportDialogState, default_database_for_engine, default_port_for_engine,
+    default_username_for_engine, engine_label, engine_short_badge, render_engine_switcher,
+    render_export_modal,
 };
 use crate::grid_panel::{
     EditableTableTarget, GridEditController, GridPanelState, GridPanelToolbarAction,
@@ -59,12 +65,14 @@ enum ActiveField {
     HistorySearch,
     PromptPassword,
     SqlFilePath,
+    ExportPath,
     FormName,
     FormHost,
     FormPort,
     FormDatabase,
     FormUsername,
     FormPassword,
+    FormFilePath,
 }
 
 /// Phase 3 per-tab state pairing 90 fps `VirtualGridState`, `Q2` `GridPanelState`,
@@ -183,12 +191,15 @@ struct FilePathDialogState {
 #[derive(Debug, Clone)]
 struct ProfileFormState {
     editing_id: Option<String>,
+    engine: DbEngine,
     name: String,
     host: String,
     port: String,
     database: String,
     username: String,
     password: String,
+    file_path: String,
+    read_only: bool,
     ssl_mode: SslMode,
     password_policy: PasswordPolicy,
     validation_error: Option<String>,
@@ -198,33 +209,58 @@ impl ProfileFormState {
     fn new_empty() -> Self {
         Self {
             editing_id: None,
+            engine: DbEngine::Postgres,
             name: String::new(),
             host: "localhost".into(),
             port: "5432".into(),
             database: "postgres".into(),
             username: "postgres".into(),
             password: String::new(),
+            file_path: String::new(),
+            read_only: false,
             ssl_mode: SslMode::Prefer,
             password_policy: PasswordPolicy::Save,
             validation_error: None,
         }
     }
 
+    fn switch_engine(&mut self, engine: DbEngine) {
+        if self.engine == engine {
+            return;
+        }
+        self.engine = engine;
+        self.validation_error = None;
+        if let Some(port) = default_port_for_engine(engine) {
+            self.port = port.to_string();
+        }
+        self.username = default_username_for_engine(engine).to_string();
+        self.database = default_database_for_engine(engine).to_string();
+        if engine == DbEngine::Sqlite && self.file_path.is_empty() {
+            self.file_path = ":memory:".into();
+        }
+    }
+
     fn from_profile(profile: &ConnectionProfile) -> Self {
+        let default_port = default_port_for_engine(profile.config.engine)
+            .unwrap_or(5432)
+            .to_string();
         let (host, port) = profile
             .config
             .endpoint
             .as_ref()
             .map(|ep| (ep.host.clone(), ep.port.to_string()))
-            .unwrap_or_else(|| ("localhost".into(), "5432".into()));
+            .unwrap_or_else(|| ("localhost".into(), default_port));
         Self {
             editing_id: Some(profile.id.clone()),
+            engine: profile.config.engine,
             name: profile.name.clone(),
             host,
             port,
             database: profile.config.database.clone(),
             username: profile.config.username.clone(),
             password: String::new(),
+            file_path: profile.config.file_path.clone().unwrap_or_default(),
+            read_only: profile.config.read_only,
             ssl_mode: profile.config.ssl_mode,
             password_policy: profile.password_policy,
             validation_error: None,
@@ -315,6 +351,7 @@ pub struct InvokeDbView {
     history_open: bool,
     history_search: String,
     close_tab_prompt: Option<(usize, CloseTabPromptState)>,
+    export_dialog: Option<ExportDialogState>,
 
     status_message: String,
 }
@@ -396,6 +433,7 @@ impl InvokeDbView {
             history_open: false,
             history_search: String::new(),
             close_tab_prompt: None,
+            export_dialog: None,
             status_message: "Ready — no auto-connect on startup".into(),
         }
     }
@@ -958,6 +996,27 @@ impl InvokeDbView {
             RuntimeEvent::QueryHistoryError { error } => {
                 self.status_message = format!("Query history error: {error}");
             }
+            RuntimeEvent::ExportCompleted { path, stats } => {
+                if let Some(dialog) = &mut self.export_dialog {
+                    dialog.exporting = false;
+                    dialog.progress_rows = stats.rows_written;
+                    dialog.error = None;
+                    dialog.last_stats = Some(stats);
+                }
+                self.status_message = format!(
+                    "Exported {} row(s) ({} bytes) to {}",
+                    stats.rows_written,
+                    stats.bytes_written,
+                    path.display()
+                );
+            }
+            RuntimeEvent::ExportFailed { error } => {
+                if let Some(dialog) = &mut self.export_dialog {
+                    dialog.exporting = false;
+                    dialog.error = Some(error.clone());
+                }
+                self.status_message = format!("Export failed: {error}");
+            }
         }
     }
 
@@ -997,10 +1056,6 @@ impl InvokeDbView {
             return;
         };
         let name = form.name.trim().to_string();
-        let host = form.host.trim().to_string();
-        let database = form.database.trim().to_string();
-        let username = form.username.trim().to_string();
-
         if name.is_empty() {
             if let Some(f) = &mut self.profile_form {
                 f.validation_error = Some("Profile name is required".into());
@@ -1008,39 +1063,71 @@ impl InvokeDbView {
             cx.notify();
             return;
         }
-        if host.is_empty() {
-            if let Some(f) = &mut self.profile_form {
-                f.validation_error = Some("Host is required".into());
-            }
-            cx.notify();
-            return;
-        }
-        let Ok(port) = form.port.trim().parse::<u16>() else {
-            if let Some(f) = &mut self.profile_form {
-                f.validation_error = Some("Port must be a valid number (1–65535)".into());
-            }
-            cx.notify();
-            return;
-        };
-        if port == 0 {
-            if let Some(f) = &mut self.profile_form {
-                f.validation_error = Some("Port must be greater than 0".into());
-            }
-            cx.notify();
-            return;
-        }
 
         let id = form.editing_id.unwrap_or_else(generate_profile_id);
-        let profile = ConnectionProfile::new_postgres(
-            id.clone(),
-            name.clone(),
-            host,
-            port,
-            database,
-            username,
-            form.ssl_mode,
-            form.password_policy,
-        );
+        let profile = match form.engine {
+            DbEngine::Sqlite => {
+                let file_path = form.file_path.trim().to_string();
+                if file_path.is_empty() {
+                    if let Some(f) = &mut self.profile_form {
+                        f.validation_error =
+                            Some("SQLite file path (or :memory:) is required".into());
+                    }
+                    cx.notify();
+                    return;
+                }
+                ConnectionProfile::new_sqlite(id.clone(), name.clone(), file_path, form.read_only)
+            }
+            DbEngine::Postgres | DbEngine::MySql => {
+                let host = form.host.trim().to_string();
+                let database = form.database.trim().to_string();
+                let username = form.username.trim().to_string();
+                if host.is_empty() {
+                    if let Some(f) = &mut self.profile_form {
+                        f.validation_error = Some("Host is required".into());
+                    }
+                    cx.notify();
+                    return;
+                }
+                let Ok(port) = form.port.trim().parse::<u16>() else {
+                    if let Some(f) = &mut self.profile_form {
+                        f.validation_error = Some("Port must be a valid number (1–65535)".into());
+                    }
+                    cx.notify();
+                    return;
+                };
+                if port == 0 {
+                    if let Some(f) = &mut self.profile_form {
+                        f.validation_error = Some("Port must be greater than 0".into());
+                    }
+                    cx.notify();
+                    return;
+                }
+                if form.engine == DbEngine::MySql {
+                    ConnectionProfile::new_mysql(
+                        id.clone(),
+                        name.clone(),
+                        host,
+                        port,
+                        database,
+                        username,
+                        form.ssl_mode,
+                        form.password_policy,
+                    )
+                } else {
+                    ConnectionProfile::new_postgres(
+                        id.clone(),
+                        name.clone(),
+                        host,
+                        port,
+                        database,
+                        username,
+                        form.ssl_mode,
+                        form.password_policy,
+                    )
+                }
+            }
+        };
 
         if let Some(existing) = self.profile_mut(&id) {
             existing.profile = profile;
@@ -2063,6 +2150,147 @@ impl InvokeDbView {
         }
     }
 
+    fn open_export_for_query_result(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let engine = self
+            .editor_tabs
+            .iter()
+            .find(|t| t.core.id.0 == tab_id)
+            .and_then(|t| t.core.profile_id.as_deref())
+            .and_then(|pid| self.profiles.iter().find(|p| p.profile.id == pid))
+            .map(|rt| rt.profile.config.engine)
+            .unwrap_or(DbEngine::Postgres);
+        let table_hint = self
+            .tab_extras
+            .get(&tab_id)
+            .and_then(|ex| ex.last_table_hint.clone());
+        self.export_dialog = Some(ExportDialogState::for_query_result(engine, table_hint));
+        self.active_field = ActiveField::ExportPath;
+        cx.notify();
+    }
+
+    fn open_export_for_schema_table(
+        &mut self,
+        profile_id: &str,
+        schema: String,
+        table: String,
+        cx: &mut Context<Self>,
+    ) {
+        let engine = self
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == profile_id)
+            .map(|rt| rt.profile.config.engine)
+            .unwrap_or(DbEngine::Postgres);
+        self.export_dialog = Some(ExportDialogState::for_schema_table(engine, schema, table));
+        self.active_field = ActiveField::ExportPath;
+        cx.notify();
+    }
+
+    fn handle_export_action(
+        &mut self,
+        action: ExportDialogAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            ExportDialogAction::SetFormat(fmt) => {
+                if let Some(dialog) = &mut self.export_dialog {
+                    dialog.set_format(fmt);
+                }
+                cx.notify();
+            }
+            ExportDialogAction::ToggleBom => {
+                if let Some(dialog) = &mut self.export_dialog {
+                    dialog.include_bom = !dialog.include_bom;
+                }
+                cx.notify();
+            }
+            ExportDialogAction::FocusPath => {
+                self.active_field = ActiveField::ExportPath;
+                window.focus(&self.focus_handle);
+                cx.notify();
+            }
+            ExportDialogAction::Cancel => {
+                self.export_dialog = None;
+                if self.active_field == ActiveField::ExportPath {
+                    self.active_field = ActiveField::None;
+                }
+                cx.notify();
+            }
+            ExportDialogAction::ConfirmExport => {
+                let Some(dialog) = self.export_dialog.as_mut() else {
+                    return;
+                };
+                let path_raw = dialog.output_path.trim().to_string();
+                if path_raw.is_empty() {
+                    dialog.error = Some("Output file path is required".into());
+                    cx.notify();
+                    return;
+                }
+                let path = PathBuf::from(path_raw);
+                let options = dialog.to_export_options();
+                let source = dialog.source.clone();
+                dialog.exporting = true;
+                dialog.error = None;
+                dialog.last_stats = None;
+
+                match source {
+                    ExportSource::QueryResult => {
+                        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
+                            return;
+                        };
+                        let tab_id = tab.core.id.0;
+                        let Some(extras) = self.tab_extras.get(&tab_id) else {
+                            return;
+                        };
+                        let grid = extras.grid_state.read(cx);
+                        let columns = grid.table().columns().to_vec();
+                        let pages = grid.table().pages().to_vec();
+                        let _ = self.runtime.try_send(RuntimeCommand::ExportQueryResult {
+                            path,
+                            columns,
+                            pages,
+                            options,
+                        });
+                        self.status_message = "Exporting query result...".into();
+                    }
+                    ExportSource::Table { schema, table } => {
+                        let profile_opt = self
+                            .ddl_viewer
+                            .as_ref()
+                            .and_then(|v| {
+                                self.profiles
+                                    .iter()
+                                    .find(|p| p.profile.id == v.profile_id)
+                            })
+                            .or_else(|| self.active_profile())
+                            .map(|rt| rt.profile.clone());
+                        let Some(profile) = profile_opt else {
+                            if let Some(d) = &mut self.export_dialog {
+                                d.exporting = false;
+                                d.error = Some("No connected profile selected for table export".into());
+                            }
+                            cx.notify();
+                            return;
+                        };
+                        let _ = self.runtime.try_send(RuntimeCommand::ExportSchemaTable {
+                            profile_id: profile.id,
+                            config: profile.config,
+                            prompt_password: None,
+                            policy: profile.password_policy,
+                            schema,
+                            table,
+                            path,
+                            options,
+                        });
+                        self.status_message = "Streaming table export...".into();
+                    }
+                }
+                cx.notify();
+            }
+        }
+    }
+
     fn active_field_mut(&mut self) -> Option<&mut String> {
         match self.active_field {
             ActiveField::None => None,
@@ -2070,12 +2298,14 @@ impl InvokeDbView {
             ActiveField::HistorySearch => Some(&mut self.history_search),
             ActiveField::PromptPassword => self.password_prompt.as_mut().map(|p| &mut p.password),
             ActiveField::SqlFilePath => self.file_dialog.as_mut().map(|d| &mut d.path),
+            ActiveField::ExportPath => self.export_dialog.as_mut().map(|d| &mut d.output_path),
             ActiveField::FormName => self.profile_form.as_mut().map(|f| &mut f.name),
             ActiveField::FormHost => self.profile_form.as_mut().map(|f| &mut f.host),
             ActiveField::FormPort => self.profile_form.as_mut().map(|f| &mut f.port),
             ActiveField::FormDatabase => self.profile_form.as_mut().map(|f| &mut f.database),
             ActiveField::FormUsername => self.profile_form.as_mut().map(|f| &mut f.username),
             ActiveField::FormPassword => self.profile_form.as_mut().map(|f| &mut f.password),
+            ActiveField::FormFilePath => self.profile_form.as_mut().map(|f| &mut f.file_path),
         }
     }
 
@@ -2089,7 +2319,9 @@ impl InvokeDbView {
 
         match key {
             "escape" => {
-                if self.file_dialog.is_some() {
+                if self.export_dialog.is_some() {
+                    self.export_dialog = None;
+                } else if self.file_dialog.is_some() {
                     self.file_dialog = None;
                 } else if self.password_prompt.is_some() {
                     self.password_prompt = None;
@@ -2116,6 +2348,7 @@ impl InvokeDbView {
                         | ActiveField::FormDatabase
                         | ActiveField::FormUsername
                         | ActiveField::FormPassword
+                        | ActiveField::FormFilePath
                 ) {
                     self.submit_profile_form(cx);
                 }
@@ -2416,11 +2649,22 @@ impl InvokeDbView {
 
     fn render_profile_form(&self, form: &ProfileFormState, cx: &mut Context<Self>) -> impl IntoElement {
         let t = &self.tokens;
+        let engine_name = engine_label(form.engine);
         let title = if form.editing_id.is_some() {
-            "Edit Postgres Profile"
+            format!("Edit {engine_name} Profile")
         } else {
-            "New Postgres Profile"
+            format!("New {engine_name} Profile")
         };
+
+        let view_for_engine = cx.entity().clone();
+        let engine_switcher = render_engine_switcher(form.engine, t, move |engine, _window, cx| {
+            view_for_engine.update(cx, |this, cx| {
+                if let Some(f) = &mut this.profile_form {
+                    f.switch_engine(engine);
+                }
+                cx.notify();
+            });
+        });
 
         let mut container = div()
             .flex()
@@ -2440,131 +2684,189 @@ impl InvokeDbView {
                     .text_color(t.text_primary)
                     .child(title),
             )
+            .child(engine_switcher)
             .child(self.render_input_field(
                 "field-name",
                 "Name",
                 &form.name,
-                "Local Postgres",
+                "Local Database",
                 false,
                 ActiveField::FormName,
                 cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .child(div().flex_1().child(self.render_input_field(
-                        "field-host",
-                        "Host",
-                        &form.host,
-                        "localhost",
-                        false,
-                        ActiveField::FormHost,
-                        cx,
-                    )))
-                    .child(div().w(px(74.0)).child(self.render_input_field(
-                        "field-port",
-                        "Port",
-                        &form.port,
-                        "5432",
-                        false,
-                        ActiveField::FormPort,
-                        cx,
-                    ))),
-            )
-            .child(self.render_input_field(
-                "field-db",
-                "Database",
-                &form.database,
-                "postgres",
-                false,
-                ActiveField::FormDatabase,
-                cx,
-            ))
-            .child(self.render_input_field(
-                "field-user",
-                "Username",
-                &form.username,
-                "postgres",
-                false,
-                ActiveField::FormUsername,
-                cx,
             ));
 
-        if form.password_policy == PasswordPolicy::Save {
-            container = container.child(self.render_input_field(
-                "field-password",
-                "Password (stored in Credential Manager)",
-                &form.password,
-                if form.editing_id.is_some() {
-                    "(unchanged if blank)"
-                } else {
-                    "Optional"
-                },
-                true,
-                ActiveField::FormPassword,
-                cx,
-            ));
+        if form.engine == DbEngine::Sqlite {
+            container = container
+                .child(self.render_input_field(
+                    "field-sqlite-path",
+                    "SQLite File Path (or :memory:)",
+                    &form.file_path,
+                    "C:\\data\\app.sqlite",
+                    false,
+                    ActiveField::FormFilePath,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(t.text_xs))
+                                .text_color(t.text_secondary)
+                                .child("Open Mode"),
+                        )
+                        .child(self.render_button(
+                            "btn-toggle-sqlite-ro",
+                            if form.read_only {
+                                "Read-Only"
+                            } else {
+                                "Read-Write (auto RO if unwritable)"
+                            },
+                            t.bg_surface_elevated,
+                            t.bg_hover,
+                            t.text_primary,
+                            |this, _window, cx| {
+                                if let Some(f) = &mut this.profile_form {
+                                    f.read_only = !f.read_only;
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        )),
+                );
+        } else {
+            let port_ph = if form.engine == DbEngine::MySql {
+                "3306"
+            } else {
+                "5432"
+            };
+            let user_ph = if form.engine == DbEngine::MySql {
+                "root"
+            } else {
+                "postgres"
+            };
+            container = container
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(6.0))
+                        .child(div().flex_1().child(self.render_input_field(
+                            "field-host",
+                            "Host",
+                            &form.host,
+                            "localhost",
+                            false,
+                            ActiveField::FormHost,
+                            cx,
+                        )))
+                        .child(div().w(px(74.0)).child(self.render_input_field(
+                            "field-port",
+                            "Port",
+                            &form.port,
+                            port_ph,
+                            false,
+                            ActiveField::FormPort,
+                            cx,
+                        ))),
+                )
+                .child(self.render_input_field(
+                    "field-db",
+                    "Database",
+                    &form.database,
+                    "postgres",
+                    false,
+                    ActiveField::FormDatabase,
+                    cx,
+                ))
+                .child(self.render_input_field(
+                    "field-user",
+                    "Username",
+                    &form.username,
+                    user_ph,
+                    false,
+                    ActiveField::FormUsername,
+                    cx,
+                ));
+
+            if form.password_policy == PasswordPolicy::Save {
+                container = container.child(self.render_input_field(
+                    "field-password",
+                    "Password (stored in Credential Manager)",
+                    &form.password,
+                    if form.editing_id.is_some() {
+                        "(unchanged if blank)"
+                    } else {
+                        "Optional"
+                    },
+                    true,
+                    ActiveField::FormPassword,
+                    cx,
+                ));
+            }
+
+            container = container
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(t.text_xs))
+                                .text_color(t.text_secondary)
+                                .child("SSL Mode"),
+                        )
+                        .child(self.render_button(
+                            "btn-cycle-ssl",
+                            ssl_mode_label(form.ssl_mode),
+                            t.bg_surface_elevated,
+                            t.bg_hover,
+                            t.text_primary,
+                            |this, _window, cx| {
+                                if let Some(f) = &mut this.profile_form {
+                                    f.ssl_mode = next_ssl_mode(f.ssl_mode);
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(t.text_xs))
+                                .text_color(t.text_secondary)
+                                .child("Password Policy"),
+                        )
+                        .child(self.render_button(
+                            "btn-toggle-policy",
+                            form.password_policy.label(),
+                            t.bg_surface_elevated,
+                            t.bg_hover,
+                            t.text_primary,
+                            |this, _window, cx| {
+                                if let Some(f) = &mut this.profile_form {
+                                    f.password_policy = f.password_policy.toggle();
+                                    cx.notify();
+                                }
+                            },
+                            cx,
+                        )),
+                );
         }
-
-        container = container
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(t.text_xs))
-                            .text_color(t.text_secondary)
-                            .child("SSL Mode"),
-                    )
-                    .child(self.render_button(
-                        "btn-cycle-ssl",
-                        ssl_mode_label(form.ssl_mode),
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| {
-                            if let Some(f) = &mut this.profile_form {
-                                f.ssl_mode = next_ssl_mode(f.ssl_mode);
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(px(t.text_xs))
-                            .text_color(t.text_secondary)
-                            .child("Password Policy"),
-                    )
-                    .child(self.render_button(
-                        "btn-toggle-policy",
-                        form.password_policy.label(),
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| {
-                            if let Some(f) = &mut this.profile_form {
-                                f.password_policy = f.password_policy.toggle();
-                                cx.notify();
-                            }
-                        },
-                        cx,
-                    )),
-            );
 
         if let Some(ref err) = form.validation_error {
             container = container.child(
@@ -2742,6 +3044,17 @@ impl InvokeDbView {
                         .items_center()
                         .gap(px(6.0))
                         .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(dot_color))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(t.bg_input)
+                                .font_family(t.font_mono.clone())
+                                .text_size(px(10.0))
+                                .text_color(t.text_secondary)
+                                .child(engine_short_badge(rt.profile.config.engine)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -3339,13 +3652,24 @@ impl InvokeDbView {
             }
         }
 
-        // Explicit TX controls for Q1 dogfooding
+        // Export button + Explicit TX controls for Q1 dogfooding
         let mut tx_controls = div()
             .ml_auto()
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(4.0))
+            .child(self.render_button(
+                "btn-export-result",
+                "Export",
+                t.bg_surface_elevated,
+                t.bg_hover,
+                t.text_primary,
+                move |this, _window, cx| {
+                    this.open_export_for_query_result(tab_id, cx);
+                },
+                cx,
+            ));
         if in_explicit_tx {
             tx_controls = tx_controls
                 .child(
@@ -3669,6 +3993,27 @@ impl InvokeDbView {
                     cx,
                 ))
                 .child(self.render_button(
+                    "btn-export-schema-table",
+                    "Export Table",
+                    t.bg_surface_elevated,
+                    t.bg_hover,
+                    t.text_primary,
+                    {
+                        let pid = viewer.profile_id.clone();
+                        let schema = viewer.schema.clone();
+                        let table = viewer.object_name.clone();
+                        move |this, _window, cx| {
+                            this.open_export_for_schema_table(
+                                &pid,
+                                schema.clone(),
+                                table.clone(),
+                                cx,
+                            );
+                        }
+                    },
+                    cx,
+                ))
+                .child(self.render_button(
                     "btn-refresh-ddl",
                     "Refresh DDL",
                     t.bg_surface_elevated,
@@ -3917,9 +4262,33 @@ impl Render for InvokeDbView {
                     .child(
                         div()
                             .text_color(t.text_muted)
-                            .child("PostgreSQL · Phase 3"),
+                            .child("PostgreSQL · MySQL · SQLite · MVP"),
                     ),
             );
+
+        if let Some(ref export_dialog) = self.export_dialog {
+            let v_export = cx.entity().clone();
+            let modal = render_export_modal(
+                export_dialog,
+                self.active_field == ActiveField::ExportPath,
+                t,
+                move |action, window, cx| {
+                    v_export.update(cx, |this, cx| {
+                        this.handle_export_action(action, window, cx);
+                    });
+                },
+            );
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+                    .child(modal),
+            );
+        }
 
         if let Some((_, ref prompt)) = self.close_tab_prompt {
             let v_commit = cx.entity().clone();

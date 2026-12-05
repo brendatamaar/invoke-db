@@ -4,6 +4,7 @@
 pub mod connection;
 pub mod driver;
 pub mod edit_queue;
+pub mod export;
 pub mod schema;
 pub mod session;
 pub mod storage;

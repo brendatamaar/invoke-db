@@ -7,6 +7,8 @@
 //! via `ev_rx.recv().await`.
 
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -14,12 +16,18 @@ use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
 use db_core::driver::{
-    CancelHandle, ConnectionConfig, Credentials, DbDriver, DbError, DbSession, MetadataSession,
+    BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbDriver, DbEngine, DbError, DbSession,
+    MetadataSession,
+};
+use db_core::export::{
+    ExportOptions, ExportStats, StreamingExporter, build_table_export_select_sql,
 };
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaInfo, TableInfo};
 use db_core::storage::{ColumnMeta, ResultPage};
+use db_mysql::MysqlDriver;
 use db_pg::{INITIAL_PAGE_ROWS, NEXT_PAGE_ROWS, PgDriver};
 use db_sql::executable_statements;
+use db_sqlite::SqliteDriver;
 
 use crate::credentials::CredentialStore;
 use crate::editor_tab::{
@@ -116,6 +124,22 @@ pub enum RuntimeCommand {
     },
     LoadQueryHistory,
     SaveQueryHistory(QueryHistory),
+    ExportQueryResult {
+        path: PathBuf,
+        columns: Vec<ColumnMeta>,
+        pages: Vec<ResultPage>,
+        options: ExportOptions,
+    },
+    ExportSchemaTable {
+        profile_id: String,
+        config: ConnectionConfig,
+        prompt_password: Option<String>,
+        policy: PasswordPolicy,
+        schema: String,
+        table: String,
+        path: PathBuf,
+        options: ExportOptions,
+    },
     Shutdown,
 }
 
@@ -261,6 +285,58 @@ pub enum RuntimeEvent {
     QueryHistoryError {
         error: String,
     },
+    ExportCompleted {
+        path: PathBuf,
+        stats: ExportStats,
+    },
+    ExportFailed {
+        error: String,
+    },
+}
+
+/// Multi-engine driver dispatcher routing `DbEngine::{Postgres, MySql, Sqlite}`
+/// to `db-pg`, `db-mysql`, and `db-sqlite`.
+#[derive(Clone, Default)]
+pub struct MultiEngineDriver {
+    pg: PgDriver,
+    mysql: MysqlDriver,
+    sqlite: SqliteDriver,
+}
+
+impl MultiEngineDriver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl DbDriver for MultiEngineDriver {
+    fn engine(&self) -> DbEngine {
+        DbEngine::Postgres
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        config: &'a ConnectionConfig,
+        creds: &'a Credentials,
+    ) -> BoxFuture<'a, Result<Box<dyn DbSession>, DbError>> {
+        match config.engine {
+            DbEngine::Postgres => self.pg.open_session(config, creds),
+            DbEngine::MySql => self.mysql.open_session(config, creds),
+            DbEngine::Sqlite => self.sqlite.open_session(config, creds),
+        }
+    }
+
+    fn open_metadata_session<'a>(
+        &'a self,
+        config: &'a ConnectionConfig,
+        creds: &'a Credentials,
+    ) -> BoxFuture<'a, Result<Box<dyn MetadataSession>, DbError>> {
+        match config.engine {
+            DbEngine::Postgres => self.pg.open_metadata_session(config, creds),
+            DbEngine::MySql => self.mysql.open_metadata_session(config, creds),
+            DbEngine::Sqlite => self.sqlite.open_metadata_session(config, creds),
+        }
+    }
 }
 
 /// Handle held by the GPUI main thread to communicate with the background Tokio runtime.
@@ -271,9 +347,13 @@ pub struct AppRuntimeHandle {
 }
 
 impl AppRuntimeHandle {
-    /// Spawn the background Tokio thread backed by [`PgDriver`].
+    /// Spawn the background Tokio thread backed by [`MultiEngineDriver`] (Postgres, MySQL, SQLite).
     pub fn spawn(cred_store: Arc<dyn CredentialStore>, profile_store: ProfileStore) -> Self {
-        Self::spawn_with_driver(cred_store, profile_store, Arc::new(PgDriver::new()))
+        Self::spawn_with_driver(
+            cred_store,
+            profile_store,
+            Arc::new(MultiEngineDriver::new()),
+        )
     }
 
     /// Spawn the background Tokio thread with an injected [`DbDriver`] (used in tests).
@@ -1173,6 +1253,86 @@ async fn worker_main(
                     break;
                 }
             }
+            RuntimeCommand::ExportQueryResult {
+                path,
+                columns,
+                pages,
+                options,
+            } => {
+                let ev = match export_pages_to_file(&path, columns, &pages, options) {
+                    Ok(stats) => RuntimeEvent::ExportCompleted { path, stats },
+                    Err(error) => RuntimeEvent::ExportFailed { error },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
+            RuntimeCommand::ExportSchemaTable {
+                profile_id,
+                config,
+                prompt_password,
+                policy,
+                schema,
+                table,
+                path,
+                options,
+            } => {
+                let password = match (prompt_password, policy) {
+                    (Some(pw), _) => Some(pw),
+                    (None, PasswordPolicy::Save) => match cred_store.get_password(&profile_id) {
+                        Ok(pw) => pw,
+                        Err(err) => {
+                            if !emit(
+                                &ev_tx,
+                                RuntimeEvent::ExportFailed {
+                                    error: format!("Credential lookup failed: {err}"),
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                            continue;
+                        }
+                    },
+                    (None, PasswordPolicy::AlwaysAsk) => None,
+                };
+                let creds = Credentials { password };
+                let schema_opt = (!schema.trim().is_empty()).then_some(schema.as_str());
+                let select_sql = match build_table_export_select_sql(config.engine, schema_opt, &table) {
+                    Ok(sql) => sql,
+                    Err(err) => {
+                        if !emit(
+                            &ev_tx,
+                            RuntimeEvent::ExportFailed {
+                                error: err.to_string(),
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+
+                let res = stream_table_export_to_file(
+                    &driver,
+                    &config,
+                    &creds,
+                    &select_sql,
+                    &path,
+                    options,
+                )
+                .await;
+                let ev = match res {
+                    Ok(stats) => RuntimeEvent::ExportCompleted { path, stats },
+                    Err(error) => RuntimeEvent::ExportFailed { error },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
             RuntimeCommand::Shutdown => {
                 tab_cancels.clear();
                 for (_, (_, session)) in tab_sessions.drain() {
@@ -1183,6 +1343,74 @@ async fn worker_main(
             }
         }
     }
+}
+
+fn export_pages_to_file(
+    path: &PathBuf,
+    columns: Vec<ColumnMeta>,
+    pages: &[ResultPage],
+    options: ExportOptions,
+) -> Result<ExportStats, String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create export dir: {e}"))?;
+    }
+    let file = File::create(path).map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+    let writer = BufWriter::new(file);
+    let mut exporter =
+        StreamingExporter::new(writer, columns, options).map_err(|e| e.to_string())?;
+    for page in pages {
+        exporter.write_page(page).map_err(|e| e.to_string())?;
+    }
+    exporter.finish().map_err(|e| e.to_string())
+}
+
+async fn stream_table_export_to_file(
+    driver: &Arc<dyn DbDriver>,
+    config: &ConnectionConfig,
+    creds: &Credentials,
+    select_sql: &str,
+    path: &PathBuf,
+    options: ExportOptions,
+) -> Result<ExportStats, String> {
+    let mut session = driver
+        .open_session(config, creds)
+        .await
+        .map_err(|e| e.to_string())?;
+    let first = session
+        .execute_query(select_sql, INITIAL_PAGE_ROWS)
+        .await
+        .map_err(|e| e.to_string())?;
+    let columns = first.schema.map(|s| s.columns).unwrap_or_default();
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create export dir: {e}"))?;
+    }
+    let file = File::create(path).map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
+    let writer = BufWriter::new(file);
+    let mut exporter =
+        StreamingExporter::new(writer, columns, options).map_err(|e| e.to_string())?;
+
+    let mut eof = true;
+    if let Some(batch) = first.first_page {
+        exporter.write_page(&batch.page).map_err(|e| e.to_string())?;
+        eof = batch.eof;
+    }
+
+    while !eof {
+        let next = session
+            .fetch_next_page(NEXT_PAGE_ROWS)
+            .await
+            .map_err(|e| e.to_string())?;
+        exporter.write_page(&next.page).map_err(|e| e.to_string())?;
+        eof = next.eof;
+    }
+
+    let _ = session.close().await;
+    exporter.finish().map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1608,6 +1836,84 @@ mod tests {
             rt.ev_rx.recv_blocking().unwrap(),
             RuntimeEvent::TabSessionClosed { tab_id: 1, ref profile_id } if profile_id == "prof-p2"
         ));
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_engine_runtime_connects_sqlite_and_streams_table_export_with_bom() {
+        let dir = std::env::temp_dir().join(format!(
+            "invoke-db-rt-sqlite-export-{}-{}",
+            std::process::id(),
+            generate_profile_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("profiles.json");
+        let db_path = dir.join("sample.sqlite");
+        let csv_path = dir.join("items.csv");
+
+        let profile = ConnectionProfile::new_sqlite(
+            "sqlite-1",
+            "Local SQLite",
+            db_path.to_string_lossy().into_owned(),
+            false,
+        );
+        let store = ProfileStore::new(&store_path);
+        let creds = Arc::new(InMemoryCredStore::new());
+        let mut rt = AppRuntimeHandle::spawn(creds, store);
+
+        // Seed table via ExecuteStatements routed through MultiEngineDriver -> SqliteDriver
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 7,
+            profile_id: "sqlite-1".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::AlwaysAsk,
+            statements: vec![
+                (1, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)".into()),
+                (2, "INSERT INTO items (id, label) VALUES (1, 'Alpha'), (2, 'Beta, \"Quoted\"')".into()),
+            ],
+        }));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::TabSessionOpened { tab_id: 7, .. }
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QueryAffectedRows { tab_id: 7, result_tab_id: 1, .. }
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QueryAffectedRows { tab_id: 7, result_tab_id: 2, affected_rows: 2, .. }
+        ));
+
+        // Stream-export the SQLite table directly to CSV with UTF-8 BOM
+        let mut opts =
+            ExportOptions::for_format(db_core::export::ExportFormat::Csv, DbEngine::Sqlite);
+        opts.include_bom = true;
+        assert!(rt.try_send(RuntimeCommand::ExportSchemaTable {
+            profile_id: "sqlite-1".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::AlwaysAsk,
+            schema: "main".into(),
+            table: "items".into(),
+            path: csv_path.clone(),
+            options: opts,
+        }));
+        match rt.ev_rx.recv_blocking().unwrap() {
+            RuntimeEvent::ExportCompleted { stats, .. } => {
+                assert_eq!(stats.rows_written, 2);
+                let bytes = fs::read(&csv_path).unwrap();
+                assert!(bytes.starts_with(db_core::export::UTF8_BOM));
+                let text = std::str::from_utf8(&bytes[3..]).unwrap();
+                assert!(text.contains("id,label"));
+                assert!(text.contains("1,Alpha"));
+                assert!(text.contains("2,\"Beta, \"\"Quoted\"\"\""));
+            }
+            other => panic!("expected ExportCompleted, got {other:?}"),
+        }
 
         rt.shutdown();
         let _ = fs::remove_dir_all(&dir);

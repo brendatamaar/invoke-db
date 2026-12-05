@@ -1,0 +1,17 @@
+[package]
+name = "db-mysql"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+db-core = { workspace = true }
+db-sql = { workspace = true }
+tokio = { workspace = true }
+mysql_async = { workspace = true }
+futures-util = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+mysql_common = { version = "0.37", default-features = false }

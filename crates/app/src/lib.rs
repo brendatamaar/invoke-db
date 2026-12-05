@@ -4,6 +4,7 @@
 pub mod app_view;
 pub mod credentials;
 pub mod editor_tab;
+pub mod export_ui;
 pub mod grid_panel;
 pub mod history;
 pub mod profiles;

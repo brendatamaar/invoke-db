@@ -100,6 +100,71 @@ impl ConnectionProfile {
         }
     }
 
+    /// Construct a new direct MySQL connection profile.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_mysql(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        host: impl Into<String>,
+        port: u16,
+        database: impl Into<String>,
+        username: impl Into<String>,
+        ssl_mode: SslMode,
+        password_policy: PasswordPolicy,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            config: ConnectionConfig {
+                engine: DbEngine::MySql,
+                endpoint: Some(Endpoint::new(host, port)),
+                file_path: None,
+                database: database.into(),
+                username: username.into(),
+                ssl_mode,
+                connect_timeout_ms: 10_000,
+                read_only: false,
+            },
+            password_policy,
+            transport_kind: TransportKind::Direct,
+        }
+    }
+
+    /// Construct a new local SQLite connection profile.
+    pub fn new_sqlite(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        file_path: impl Into<String>,
+        read_only: bool,
+    ) -> Self {
+        let file_path = file_path.into();
+        let database = if file_path == ":memory:" {
+            "main".to_string()
+        } else {
+            Path::new(&file_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main")
+                .to_string()
+        };
+        Self {
+            id: id.into(),
+            name: name.into(),
+            config: ConnectionConfig {
+                engine: DbEngine::Sqlite,
+                endpoint: None,
+                file_path: Some(file_path),
+                database,
+                username: String::new(),
+                ssl_mode: SslMode::Disable,
+                connect_timeout_ms: 5_000,
+                read_only,
+            },
+            password_policy: PasswordPolicy::AlwaysAsk,
+            transport_kind: TransportKind::Direct,
+        }
+    }
+
     /// Compact host:port/database summary for list rows.
     pub fn endpoint_display(&self) -> String {
         match (&self.config.endpoint, &self.config.file_path) {

@@ -1,4 +1,8 @@
-//! Integration test suite for live database engines (gated via env vars such as `DATABASE_URL`).
+//! Integration test suite for live database engines (`DATABASE_URL`, `MYSQL_URL`, and real SQLite).
 
 #[cfg(test)]
+pub mod mysql_it;
+#[cfg(test)]
 pub mod pg_edit_tx;
+#[cfg(test)]
+pub mod sqlite_it;

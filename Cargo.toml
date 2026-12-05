@@ -5,6 +5,8 @@ members = [
     "crates/db-transport",
     "crates/db-sql",
     "crates/db-pg",
+    "crates/db-mysql",
+    "crates/db-sqlite",
     "crates/ui-kit",
     "crates/app",
     "tests/conformance",
@@ -23,6 +25,8 @@ db-core = { path = "crates/db-core" }
 db-transport = { path = "crates/db-transport" }
 db-sql = { path = "crates/db-sql" }
 db-pg = { path = "crates/db-pg" }
+db-mysql = { path = "crates/db-mysql" }
+db-sqlite = { path = "crates/db-sqlite" }
 ui-kit = { path = "crates/ui-kit" }
 gpui = { version = "0.2.2", default-features = false }
 thiserror = "2"
@@ -31,6 +35,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
 tokio-postgres = { version = "0.7.19", features = ["runtime"] }
 postgres-types = "0.2.15"
+mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 async-channel = "2.5"
 futures-util = "0.3"
 ropey = "1"
