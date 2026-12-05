@@ -63,12 +63,12 @@ impl PgMetadataSession {
             ORDER BY n.nspname, c.relname";
 
         const SQL_FUNCTIONS: &str = "\
-            SELECT DISTINCT n.nspname::text, p.proname::text \
+            SELECT DISTINCT n.nspname::text AS nsp, p.proname::text AS fn \
             FROM pg_catalog.pg_proc p \
             JOIN pg_catalog.pg_namespace n ON n.oid = p.pronamespace \
             WHERE n.nspname NOT LIKE 'pg_toast%' \
               AND n.nspname NOT LIKE 'pg_temp%' \
-            ORDER BY n.nspname, p.proname";
+            ORDER BY nsp, fn";
 
         let ns_rows = client
             .query(SQL_NAMESPACES, &[])

@@ -1245,4 +1245,167 @@ mod app_runtime_e2e {
         rt.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    // ---- Live: real drivers through the app runtime over a real sshd -------
+    //
+    // Phase 5 + 6 DoD: the full app path (OpenSshTunnel -> Q3-gated
+    // ConnectProfile -> catalog -> parameterised ExecuteStatements) against a
+    // real Postgres / MySQL reached only through the SSH local forward.
+    // Gated on SSH_TEST_* plus DATABASE_URL / MYSQL_URL.
+
+    use db_core::driver::{NamedParam, ParamValue};
+    use db_core::storage::CellKind;
+    use db_transport::ssh::SshTunnelConfig;
+
+    fn live_settings() -> Option<(SshProfileSettings, String)> {
+        let (cfg, _) = live_ssh_config("app_runtime_live")?;
+        let password = std::env::var("SSH_TEST_PASSWORD").ok()?;
+        let tunnel: SshTunnelConfig = cfg;
+        Some((
+            SshProfileSettings {
+                tunnel,
+                // Always ask: nothing is written to the credential store.
+                secret_policies: vec![SshSecretPolicy::AlwaysAsk],
+            },
+            password,
+        ))
+    }
+
+    async fn live_runtime_roundtrip(
+        engine_label: &str,
+        db_cfg: ConnectionConfig,
+        db_password: Option<String>,
+        sql: &str,
+    ) {
+        let (settings, ssh_password) = live_settings().expect("SSH_TEST_* checked by caller");
+        let dir = std::env::temp_dir().join(format!(
+            "invoke-db-ssh-live-{engine_label}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rt = AppRuntimeHandle::spawn(
+            Arc::new(InMemoryCredStore::new()),
+            ProfileStore::new(dir.join("profiles.json")),
+        );
+        let target = db_cfg.endpoint.clone().expect("DB endpoint");
+        let profile_id = format!("live-{engine_label}");
+
+        assert!(rt.try_send(RuntimeCommand::OpenSshTunnel {
+            profile_id: profile_id.clone(),
+            profile_name: format!("Live {engine_label}"),
+            settings,
+            target,
+        }));
+        // Fresh known_hosts: the mandatory prompt must appear, then the password.
+        loop {
+            match next_event(&rt).await {
+                RuntimeEvent::SshHostKey(HostKeyUiRequest::Prompt(req)) => {
+                    assert!(req.check.fingerprint.sha256.starts_with("SHA256:"));
+                    req.reply.send(HostKeyVerdict::Accept).unwrap();
+                }
+                RuntimeEvent::SshSecretPrompt(req) => {
+                    assert!(!req.will_save, "AlwaysAsk must not persist");
+                    req.reply.send(Some(ssh_password.clone())).unwrap();
+                }
+                RuntimeEvent::SshTunnelEstablished { local_endpoint, .. } => {
+                    assert_eq!(local_endpoint.host, "127.0.0.1");
+                    break;
+                }
+                other => panic!("[{engine_label}] unexpected event {other:?}"),
+            }
+        }
+
+        assert!(rt.try_send(RuntimeCommand::ConnectProfile {
+            profile_id: profile_id.clone(),
+            config: db_cfg.clone(),
+            prompt_password: db_password.clone(),
+            policy: PasswordPolicy::AlwaysAsk,
+        }));
+        match next_event(&rt).await {
+            RuntimeEvent::ProfileConnected { .. } => {}
+            other => panic!("[{engine_label}] expected ProfileConnected, got {other:?}"),
+        }
+
+        let params: Vec<NamedParam> = vec![
+            ("a".into(), ParamValue::Text("42".into())),
+            ("n".into(), ParamValue::Null),
+        ];
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 7,
+            profile_id: profile_id.clone(),
+            config: db_cfg,
+            prompt_password: db_password,
+            policy: PasswordPolicy::AlwaysAsk,
+            statements: vec![(70, sql.to_string())],
+            params,
+        }));
+        let page = loop {
+            match next_event(&rt).await {
+                RuntimeEvent::QueryPage {
+                    result_tab_id: 70,
+                    page,
+                    ..
+                } => break page,
+                RuntimeEvent::QueryError { error, .. } => {
+                    panic!("[{engine_label}] query failed through tunnel: {error}")
+                }
+                _ => {}
+            }
+        };
+        assert_eq!(page.row_count, 1);
+        let mut cell = String::new();
+        page.columns[0].format_cell(0, 64, &mut cell);
+        assert_eq!(cell, "42", "[{engine_label}] :a bound");
+        page.columns[1].format_cell(0, 64, &mut cell);
+        assert_eq!(cell, "42", "[{engine_label}] duplicate :a bound");
+        assert_eq!(
+            page.columns[2].format_cell(0, 64, &mut cell),
+            CellKind::Null,
+            "[{engine_label}] :n NULL toggle"
+        );
+        // `::`-cast / string / comment are not parameters (B4) — checked by
+        // the SQL itself parsing and returning exactly three columns.
+        assert_eq!(page.columns.len(), 3);
+
+        rt.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn app_runtime_live_postgres_params_via_ssh() {
+        if live_settings().is_none() {
+            return;
+        }
+        let Some(url) = std::env::var("DATABASE_URL").ok().filter(|v| !v.is_empty()) else {
+            eprintln!("[integration::ssh_it] skipping app_runtime_live_postgres: DATABASE_URL not set");
+            return;
+        };
+        let (cfg, creds) = db_pg::connection_config_from_url(&url).unwrap();
+        live_runtime_roundtrip(
+            "pg",
+            cfg,
+            creds.password.clone(),
+            "SELECT :a::int AS a, :a AS b /* :c */, :n::text AS n -- ':d'",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn app_runtime_live_mysql_params_via_ssh() {
+        if live_settings().is_none() {
+            return;
+        }
+        let Some(url) = std::env::var("MYSQL_URL").ok().filter(|v| !v.is_empty()) else {
+            eprintln!("[integration::ssh_it] skipping app_runtime_live_mysql: MYSQL_URL not set");
+            return;
+        };
+        let (cfg, creds) = db_mysql::connection_config_from_url(&url).unwrap();
+        live_runtime_roundtrip(
+            "mysql",
+            cfg,
+            creds.password.clone(),
+            "SELECT CAST(:a AS SIGNED) AS a, :a AS b /* :c */, :n AS n -- ':d'",
+        )
+        .await;
+    }
 }
