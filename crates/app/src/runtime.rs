@@ -13,15 +13,19 @@ use std::thread;
 use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
-use db_core::driver::{ConnectionConfig, Credentials, DbDriver, DbError, DbSession, MetadataSession};
+use db_core::driver::{
+    CancelHandle, ConnectionConfig, Credentials, DbDriver, DbError, DbSession, MetadataSession,
+};
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaInfo, TableInfo};
 use db_core::storage::{ColumnMeta, ResultPage};
-use db_pg::{INITIAL_PAGE_ROWS, PgDriver};
+use db_pg::{INITIAL_PAGE_ROWS, NEXT_PAGE_ROWS, PgDriver};
+use db_sql::executable_statements;
 
 use crate::credentials::CredentialStore;
 use crate::editor_tab::{
     SqlFileBindingStore, SqlFileBindings, read_sql_file, write_sql_file,
 };
+use crate::history::{QueryHistory, QueryHistoryStore};
 use crate::profiles::{ConnectionProfile, PasswordPolicy, ProfileStore};
 
 /// Bounded capacity for UI -> Tokio commands.
@@ -83,6 +87,35 @@ pub enum RuntimeCommand {
     CloseTabSession {
         tab_id: u64,
     },
+    FetchNextPage {
+        tab_id: u64,
+        result_tab_id: u64,
+    },
+    CancelTabQuery {
+        tab_id: u64,
+    },
+    CommitEditBatch {
+        tab_id: u64,
+        result_tab_id: u64,
+        sql_batch: String,
+    },
+    BeginTabTx {
+        tab_id: u64,
+    },
+    CommitTabTx {
+        tab_id: u64,
+    },
+    RollbackTabTx {
+        tab_id: u64,
+    },
+    CommitAndCloseTab {
+        tab_id: u64,
+    },
+    RollbackAndCloseTab {
+        tab_id: u64,
+    },
+    LoadQueryHistory,
+    SaveQueryHistory(QueryHistory),
     Shutdown,
 }
 
@@ -204,6 +237,30 @@ pub enum RuntimeEvent {
         tab_id: u64,
         result_tab_id: u64,
     },
+    EditCommitSucceeded {
+        tab_id: u64,
+        result_tab_id: u64,
+    },
+    EditCommitPermissionDenied {
+        tab_id: u64,
+        result_tab_id: u64,
+        message: String,
+    },
+    EditCommitFailed {
+        tab_id: u64,
+        result_tab_id: u64,
+        message: String,
+    },
+    TabTxUpdated {
+        tab_id: u64,
+        in_tx: bool,
+        message: String,
+    },
+    QueryHistoryLoaded(QueryHistory),
+    QueryHistorySaved,
+    QueryHistoryError {
+        error: String,
+    },
 }
 
 /// Handle held by the GPUI main thread to communicate with the background Tokio runtime.
@@ -291,8 +348,12 @@ async fn worker_main(
     let binding_store = SqlFileBindingStore::with_path(
         profile_store.path().with_file_name("sql_file_bindings.json"),
     );
+    let history_store = QueryHistoryStore::with_path(
+        profile_store.path().with_file_name("query_history.json"),
+    );
     let mut metadata_sessions: HashMap<String, Box<dyn MetadataSession>> = HashMap::new();
     let mut tab_sessions: HashMap<u64, (String, Box<dyn DbSession>)> = HashMap::new();
+    let mut tab_cancels: HashMap<u64, Arc<dyn CancelHandle>> = HashMap::new();
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -716,6 +777,8 @@ async fn worker_main(
                     let creds = Credentials { password };
                     match driver.open_session(&config, &creds).await {
                         Ok(session) => {
+                            let cancel = session.cancel_handle();
+                            tab_cancels.insert(tab_id, cancel);
                             tab_sessions.insert(tab_id, (profile_id.clone(), session));
                             if !emit(
                                 &ev_tx,
@@ -846,6 +909,7 @@ async fn worker_main(
                 }
             }
             RuntimeCommand::CloseTabSession { tab_id } => {
+                tab_cancels.remove(&tab_id);
                 if let Some((profile_id, session)) = tab_sessions.remove(&tab_id) {
                     let _ = session.close().await;
                     if !emit(&ev_tx, RuntimeEvent::TabSessionClosed { tab_id, profile_id }).await {
@@ -853,7 +917,264 @@ async fn worker_main(
                     }
                 }
             }
+            RuntimeCommand::FetchNextPage {
+                tab_id,
+                result_tab_id,
+            } => {
+                let Some((_, session)) = tab_sessions.get_mut(&tab_id) else {
+                    continue;
+                };
+                let started = Instant::now();
+                match session.fetch_next_page(NEXT_PAGE_ROWS).await {
+                    Ok(batch) => {
+                        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        if !emit(
+                            &ev_tx,
+                            RuntimeEvent::QueryPage {
+                                tab_id,
+                                result_tab_id,
+                                page: batch.page,
+                                eof: batch.eof,
+                                elapsed_ms,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(DbError::Cancelled) => {
+                        if !emit(
+                            &ev_tx,
+                            RuntimeEvent::QueryCancelled {
+                                tab_id,
+                                result_tab_id,
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        if !emit(
+                            &ev_tx,
+                            RuntimeEvent::QueryError {
+                                tab_id,
+                                result_tab_id,
+                                error: err.to_string(),
+                            },
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
+            RuntimeCommand::CancelTabQuery { tab_id } => {
+                if let Some(cancel) = tab_cancels.get(&tab_id).cloned() {
+                    tokio::spawn(async move {
+                        let _ = cancel.cancel().await;
+                    });
+                }
+            }
+            RuntimeCommand::CommitEditBatch {
+                tab_id,
+                result_tab_id,
+                sql_batch,
+            } => {
+                let Some((_, session)) = tab_sessions.get_mut(&tab_id) else {
+                    if !emit(
+                        &ev_tx,
+                        RuntimeEvent::EditCommitFailed {
+                            tab_id,
+                            result_tab_id,
+                            message: "No active database session for this tab".into(),
+                        },
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                    continue;
+                };
+
+                if let Err(err) = session.begin_tx().await {
+                    let ev = match err {
+                        DbError::PermissionDenied(msg) => RuntimeEvent::EditCommitPermissionDenied {
+                            tab_id,
+                            result_tab_id,
+                            message: msg,
+                        },
+                        other => RuntimeEvent::EditCommitFailed {
+                            tab_id,
+                            result_tab_id,
+                            message: other.to_string(),
+                        },
+                    };
+                    if !emit(&ev_tx, ev).await {
+                        break;
+                    }
+                    continue;
+                }
+
+                let mut failed: Option<DbError> = None;
+                for span in executable_statements(&sql_batch) {
+                    let stmt_sql = span.trimmed_text(&sql_batch);
+                    let upper = stmt_sql.to_ascii_uppercase();
+                    if upper == "BEGIN" || upper == "COMMIT" || upper.is_empty() {
+                        continue;
+                    }
+                    if let Err(err) = session.execute_query(stmt_sql, INITIAL_PAGE_ROWS).await {
+                        failed = Some(err);
+                        break;
+                    }
+                }
+
+                let ev = if let Some(err) = failed {
+                    let _ = session.rollback_tx().await;
+                    match err {
+                        DbError::PermissionDenied(msg) => RuntimeEvent::EditCommitPermissionDenied {
+                            tab_id,
+                            result_tab_id,
+                            message: msg,
+                        },
+                        other => RuntimeEvent::EditCommitFailed {
+                            tab_id,
+                            result_tab_id,
+                            message: other.to_string(),
+                        },
+                    }
+                } else {
+                    match session.commit_tx().await {
+                        Ok(()) => RuntimeEvent::EditCommitSucceeded {
+                            tab_id,
+                            result_tab_id,
+                        },
+                        Err(DbError::PermissionDenied(msg)) => {
+                            let _ = session.rollback_tx().await;
+                            RuntimeEvent::EditCommitPermissionDenied {
+                                tab_id,
+                                result_tab_id,
+                                message: msg,
+                            }
+                        }
+                        Err(other) => {
+                            let _ = session.rollback_tx().await;
+                            RuntimeEvent::EditCommitFailed {
+                                tab_id,
+                                result_tab_id,
+                                message: other.to_string(),
+                            }
+                        }
+                    }
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
+            RuntimeCommand::BeginTabTx { tab_id } => {
+                if let Some((_, session)) = tab_sessions.get_mut(&tab_id) {
+                    let ev = match session.begin_tx().await {
+                        Ok(()) => RuntimeEvent::TabTxUpdated {
+                            tab_id,
+                            in_tx: true,
+                            message: "Explicit transaction started".into(),
+                        },
+                        Err(err) => RuntimeEvent::TabTxUpdated {
+                            tab_id,
+                            in_tx: false,
+                            message: format!("BEGIN failed: {err}"),
+                        },
+                    };
+                    if !emit(&ev_tx, ev).await {
+                        break;
+                    }
+                }
+            }
+            RuntimeCommand::CommitTabTx { tab_id } => {
+                if let Some((_, session)) = tab_sessions.get_mut(&tab_id) {
+                    let ev = match session.commit_tx().await {
+                        Ok(()) => RuntimeEvent::TabTxUpdated {
+                            tab_id,
+                            in_tx: false,
+                            message: "Transaction committed".into(),
+                        },
+                        Err(err) => RuntimeEvent::TabTxUpdated {
+                            tab_id,
+                            in_tx: true,
+                            message: format!("COMMIT failed: {err}"),
+                        },
+                    };
+                    if !emit(&ev_tx, ev).await {
+                        break;
+                    }
+                }
+            }
+            RuntimeCommand::RollbackTabTx { tab_id } => {
+                if let Some((_, session)) = tab_sessions.get_mut(&tab_id) {
+                    let ev = match session.rollback_tx().await {
+                        Ok(()) => RuntimeEvent::TabTxUpdated {
+                            tab_id,
+                            in_tx: false,
+                            message: "Transaction rolled back".into(),
+                        },
+                        Err(err) => RuntimeEvent::TabTxUpdated {
+                            tab_id,
+                            in_tx: false,
+                            message: format!("ROLLBACK error: {err}"),
+                        },
+                    };
+                    if !emit(&ev_tx, ev).await {
+                        break;
+                    }
+                }
+            }
+            RuntimeCommand::CommitAndCloseTab { tab_id } => {
+                tab_cancels.remove(&tab_id);
+                if let Some((profile_id, mut session)) = tab_sessions.remove(&tab_id) {
+                    let _ = session.commit_tx().await;
+                    let _ = session.close().await;
+                    if !emit(&ev_tx, RuntimeEvent::TabSessionClosed { tab_id, profile_id }).await {
+                        break;
+                    }
+                }
+            }
+            RuntimeCommand::RollbackAndCloseTab { tab_id } => {
+                tab_cancels.remove(&tab_id);
+                if let Some((profile_id, mut session)) = tab_sessions.remove(&tab_id) {
+                    let _ = session.rollback_tx().await;
+                    let _ = session.close().await;
+                    if !emit(&ev_tx, RuntimeEvent::TabSessionClosed { tab_id, profile_id }).await {
+                        break;
+                    }
+                }
+            }
+            RuntimeCommand::LoadQueryHistory => {
+                let ev = match history_store.load() {
+                    Ok(history) => RuntimeEvent::QueryHistoryLoaded(history),
+                    Err(err) => RuntimeEvent::QueryHistoryError {
+                        error: err.to_string(),
+                    },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
+            RuntimeCommand::SaveQueryHistory(history) => {
+                let ev = match history_store.save(&history) {
+                    Ok(()) => RuntimeEvent::QueryHistorySaved,
+                    Err(err) => RuntimeEvent::QueryHistoryError {
+                        error: err.to_string(),
+                    },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
             RuntimeCommand::Shutdown => {
+                tab_cancels.clear();
                 for (_, (_, session)) in tab_sessions.drain() {
                     let _ = session.close().await;
                 }

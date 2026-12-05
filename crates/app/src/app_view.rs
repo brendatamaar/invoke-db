@@ -6,6 +6,7 @@
 //!   that records `cold_start_ms`, steps profiles with `Q3` `ProfileInput::AppStart`,
 //!   and dispatches `RuntimeCommand::LoadProfiles` asynchronously to the Tokio thread.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -13,22 +14,34 @@ use std::time::Instant;
 use db_core::connection::{ConnOwner, ProfileEffect, ProfileState, SessionId};
 use db_core::driver::SslMode;
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaCache, TablePrivileges};
+use db_core::session::{
+    SessionCore, SessionInput, SessionMode, SessionState, step as session_step,
+};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use ui_kit::{
-    SqlEditorAction, SqlEditorElement, SqlEditorState, ThemeTokens, TreeAction,
-    VirtualTreeElement, VirtualTreeState, theme,
+    GridAction, SqlEditorAction, SqlEditorElement, SqlEditorState, ThemeTokens, TreeAction,
+    VirtualGridElement, VirtualGridState, VirtualTreeElement, VirtualTreeState, theme,
 };
 
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::editor_tab::{
-    ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction, RunScope,
-    SchemaCacheCatalog, SqlFileBindings, render_autocomplete_popup,
-    render_connection_picker_banner, render_editor_toolbar, render_result_tabs_panel,
-    render_unsafe_dml_dialog,
+    ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction, ResultTabStatus,
+    RunScope, SchemaCacheCatalog, SqlFileBindings, render_autocomplete_popup,
+    render_connection_picker_banner, render_editor_toolbar, render_unsafe_dml_dialog,
+};
+use crate::grid_panel::{
+    EditableTableTarget, GridEditController, GridPanelState, GridPanelToolbarAction,
+    ValueViewerState, build_fk_navigation_query, extract_fk_column_hints, render_grid_toolbar,
+    render_review_sql_modal, render_rls_error_banner, render_value_viewer_panel,
+};
+use crate::history::{
+    CloseTabOutcome, CloseTabPromptState, QueryHistory, cancel_close_prompt,
+    confirm_close_with_commit, confirm_close_with_rollback, render_close_tab_prompt_modal,
+    render_history_panel, request_close_tab,
 };
 use crate::profiles::{
     ConnectionProfile, PasswordPolicy, ProfileRuntimeState, ProfileStore, generate_profile_id,
@@ -43,6 +56,7 @@ use crate::schema_tree::{
 enum ActiveField {
     None,
     SchemaFilter,
+    HistorySearch,
     PromptPassword,
     SqlFilePath,
     FormName,
@@ -51,6 +65,101 @@ enum ActiveField {
     FormDatabase,
     FormUsername,
     FormPassword,
+}
+
+/// Phase 3 per-tab state pairing 90 fps `VirtualGridState`, `Q2` `GridPanelState`,
+/// and `Q1` tab-level `SessionCore` (explicit transactions & Close-Tab Guard).
+struct TabExtras {
+    grid_state: Entity<VirtualGridState>,
+    grid_panel: GridPanelState,
+    session_core: SessionCore,
+    bound_result_tab_id: Option<u64>,
+    last_table_hint: Option<(String, String)>,
+}
+
+impl TabExtras {
+    fn new(cx: &mut Context<InvokeDbView>) -> Self {
+        let (session_core, _) = session_step(
+            &SessionCore::closed(),
+            SessionInput::OpenTab(SessionMode::AutoCommit),
+        );
+        Self {
+            grid_state: cx.new(|_| VirtualGridState::new()),
+            grid_panel: GridPanelState::new(),
+            session_core,
+            bound_result_tab_id: None,
+            last_table_hint: None,
+        }
+    }
+
+    fn is_in_explicit_tx(&self) -> bool {
+        matches!(
+            self.session_core.session,
+            SessionState::InTransaction { .. }
+                | SessionState::Cancelling(db_core::session::CancelInfo {
+                    return_to_tx: true,
+                    ..
+                })
+        )
+    }
+}
+
+/// Best-effort single-table target extraction from a simple `SELECT ... FROM [schema.]table` query
+/// so `Q2` inline editing and FK column links attach automatically.
+fn infer_single_table_from_sql(sql: &str) -> Option<(Option<String>, String)> {
+    let tokens = db_sql::tokenize(sql);
+    let mut non_trivia = tokens
+        .iter()
+        .filter(|t| !t.kind.is_trivia())
+        .peekable();
+    let mut saw_from = false;
+    let mut table_parts: Vec<String> = Vec::new();
+    while let Some(tok) = non_trivia.next() {
+        if !saw_from {
+            if tok.is_keyword("FROM") {
+                saw_from = true;
+            }
+            continue;
+        }
+        if tok.is_keyword("JOIN")
+            || tok.is_keyword("UNION")
+            || tok.is_keyword("INTERSECT")
+            || tok.is_keyword("EXCEPT")
+            || tok.kind == db_sql::TokenKind::Comma
+        {
+            return None;
+        }
+        if table_parts.is_empty() {
+            if matches!(
+                tok.kind,
+                db_sql::TokenKind::Ident | db_sql::TokenKind::QuotedIdent
+            ) {
+                table_parts.push(db_sql::unquote_ident(&tok.text));
+                if non_trivia.peek().is_some_and(|n| n.kind == db_sql::TokenKind::Dot) {
+                    let _ = non_trivia.next();
+                    if let Some(next_tok) = non_trivia.next()
+                        && matches!(
+                            next_tok.kind,
+                            db_sql::TokenKind::Ident | db_sql::TokenKind::QuotedIdent
+                        )
+                    {
+                        table_parts.push(db_sql::unquote_ident(&next_tok.text));
+                    }
+                }
+            } else {
+                return None;
+            }
+        }
+    }
+    match table_parts.len() {
+        1 => Some((None, table_parts.remove(0))),
+        2 => {
+            let table = table_parts.remove(1);
+            let schema = table_parts.remove(0);
+            Some((Some(schema), table))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,10 +305,16 @@ pub struct InvokeDbView {
 
     main_mode: MainViewMode,
     editor_tabs: Vec<EditorTab>,
+    tab_extras: HashMap<u64, TabExtras>,
     active_editor_tab: usize,
     next_editor_tab_id: u64,
     file_bindings: SqlFileBindings,
     file_dialog: Option<FilePathDialogState>,
+
+    query_history: QueryHistory,
+    history_open: bool,
+    history_search: String,
+    close_tab_prompt: Option<(usize, CloseTabPromptState)>,
 
     status_message: String,
 }
@@ -251,6 +366,8 @@ impl InvokeDbView {
             EditorTabCore::new(EditorTabId(1), "Query 1", None),
             initial_editor,
         );
+        let mut tab_extras = HashMap::new();
+        tab_extras.insert(1, TabExtras::new(cx));
 
         Self {
             app_start,
@@ -270,10 +387,15 @@ impl InvokeDbView {
             ddl_viewer: None,
             main_mode: MainViewMode::SqlEditor,
             editor_tabs: vec![initial_tab],
+            tab_extras,
             active_editor_tab: 0,
             next_editor_tab_id: 2,
             file_bindings: SqlFileBindings::new(),
             file_dialog: None,
+            query_history: QueryHistory::new(),
+            history_open: false,
+            history_search: String::new(),
+            close_tab_prompt: None,
             status_message: "Ready — no auto-connect on startup".into(),
         }
     }
@@ -294,6 +416,7 @@ impl InvokeDbView {
 
         let _ = self.runtime.try_send(RuntimeCommand::LoadProfiles);
         let _ = self.runtime.try_send(RuntimeCommand::LoadFileBindings);
+        let _ = self.runtime.try_send(RuntimeCommand::LoadQueryHistory);
         self.status_message = format!("Ready ({elapsed:.1} ms cold start)");
         cx.notify();
     }
@@ -578,10 +701,16 @@ impl InvokeDbView {
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     let _ = rt.open_tab_session(SessionId(tab_id));
                 }
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    extras.session_core.session_connected = true;
+                }
             }
             RuntimeEvent::TabSessionClosed { tab_id, profile_id } => {
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     let _ = rt.close_tab_session(SessionId(tab_id));
+                }
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    extras.session_core.session_connected = false;
                 }
             }
             RuntimeEvent::QuerySchema {
@@ -589,8 +718,51 @@ impl InvokeDbView {
                 result_tab_id,
                 columns,
             } => {
+                let mut profile_id_for_tab = None;
+                let mut sql_for_tab = None;
+                let mut is_active_result = false;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
-                    tab.core.on_query_schema(result_tab_id, columns);
+                    tab.core.on_query_schema(result_tab_id, columns.clone());
+                    profile_id_for_tab = tab.core.profile_id.clone();
+                    is_active_result = tab
+                        .core
+                        .active_result()
+                        .is_some_and(|r| r.id == result_tab_id);
+                    sql_for_tab = tab
+                        .core
+                        .result_tabs
+                        .iter()
+                        .find(|r| r.id == result_tab_id)
+                        .map(|r| r.sql.clone());
+                }
+                if is_active_result {
+                    let fk_hints = profile_id_for_tab
+                        .as_deref()
+                        .zip(sql_for_tab.as_deref())
+                        .and_then(|(pid, sql)| {
+                            let (schema_opt, tbl) = infer_single_table_from_sql(sql)?;
+                            let rt = self.profiles.iter().find(|p| p.profile.id == pid)?;
+                            let schema = schema_opt.unwrap_or_else(|| "public".into());
+                            Some((
+                                schema.clone(),
+                                tbl.clone(),
+                                extract_fk_column_hints(&rt.schema_cache, &schema, &tbl, &columns),
+                            ))
+                        });
+                    if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                        extras.bound_result_tab_id = Some(result_tab_id);
+                        extras.grid_panel.clear_edit_controller();
+                        extras.last_table_hint =
+                            fk_hints.as_ref().map(|(s, t, _)| (s.clone(), t.clone()));
+                        let grid = extras.grid_state.clone();
+                        let hints = fk_hints.map(|(_, _, h)| h).unwrap_or_default();
+                        grid.update(cx, |g, cx| {
+                            g.set_schema(columns);
+                            g.set_fk_columns(hints);
+                            g.set_can_inline_edit(false);
+                            cx.notify();
+                        });
+                    }
                 }
             }
             RuntimeEvent::QueryPage {
@@ -600,9 +772,66 @@ impl InvokeDbView {
                 eof,
                 elapsed_ms,
             } => {
+                let mut profile_id_for_tab = None;
+                let mut sql_for_history = None;
+                let mut total_rows = 0usize;
+                let mut is_active_result = false;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core
-                        .on_query_page(result_tab_id, page, eof, Some(elapsed_ms));
+                        .on_query_page(result_tab_id, page.clone(), eof, Some(elapsed_ms));
+                    profile_id_for_tab = tab.core.profile_id.clone();
+                    is_active_result = tab
+                        .core
+                        .active_result()
+                        .is_some_and(|r| r.id == result_tab_id);
+                    if let Some(rtab) = tab.core.result_tabs.iter().find(|r| r.id == result_tab_id)
+                    {
+                        total_rows = rtab.table.row_count();
+                        if eof {
+                            sql_for_history = Some(rtab.sql.clone());
+                        }
+                    }
+                }
+                if is_active_result && let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let grid = extras.grid_state.clone();
+                    grid.update(cx, |g, cx| {
+                        g.push_page(page, eof);
+                        cx.notify();
+                    });
+                    if eof
+                        && let Some((schema, tbl)) = extras.last_table_hint.clone()
+                        && let Some(pid) = profile_id_for_tab.as_deref()
+                        && let Some(rt) = self.profiles.iter().find(|p| p.profile.id == pid)
+                    {
+                        let table_ref = grid.read(cx).table();
+                        if let Some(target) = EditableTableTarget::discover(
+                            &schema,
+                            &tbl,
+                            table_ref,
+                            &rt.schema_cache,
+                        ) {
+                            let ctrl = GridEditController::from_table_and_schema(
+                                target,
+                                table_ref,
+                                &rt.schema_cache,
+                            );
+                            extras.grid_panel.attach_editable_table(ctrl);
+                            grid.update(cx, |g, cx| {
+                                extras.grid_panel.sync_overlay_to_grid(g);
+                                cx.notify();
+                            });
+                        }
+                    }
+                }
+                if let (Some(pid), Some(sql)) = (profile_id_for_tab, sql_for_history) {
+                    self.record_query_history(
+                        pid,
+                        sql,
+                        Some(elapsed_ms),
+                        Some(total_rows),
+                        None,
+                        None,
+                    );
                 }
             }
             RuntimeEvent::QueryAffectedRows {
@@ -611,9 +840,26 @@ impl InvokeDbView {
                 affected_rows,
                 elapsed_ms,
             } => {
+                let mut hist: Option<(String, String)> = None;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core
                         .on_query_affected_rows(result_tab_id, affected_rows, Some(elapsed_ms));
+                    if let (Some(pid), Some(rtab)) = (
+                        tab.core.profile_id.clone(),
+                        tab.core.result_tabs.iter().find(|r| r.id == result_tab_id),
+                    ) {
+                        hist = Some((pid, rtab.sql.clone()));
+                    }
+                }
+                if let Some((pid, sql)) = hist {
+                    self.record_query_history(
+                        pid,
+                        sql,
+                        Some(elapsed_ms),
+                        None,
+                        Some(affected_rows),
+                        None,
+                    );
                 }
             }
             RuntimeEvent::QueryError {
@@ -621,8 +867,18 @@ impl InvokeDbView {
                 result_tab_id,
                 error,
             } => {
+                let mut hist: Option<(String, String)> = None;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core.on_query_error(result_tab_id, error.clone());
+                    if let (Some(pid), Some(rtab)) = (
+                        tab.core.profile_id.clone(),
+                        tab.core.result_tabs.iter().find(|r| r.id == result_tab_id),
+                    ) {
+                        hist = Some((pid, rtab.sql.clone()));
+                    }
+                }
+                if let Some((pid, sql)) = hist {
+                    self.record_query_history(pid, sql, None, None, None, Some(error.clone()));
                 }
                 self.status_message = format!("Query error: {error}");
             }
@@ -634,6 +890,73 @@ impl InvokeDbView {
                     tab.core.on_query_cancelled(result_tab_id);
                 }
                 self.status_message = "Query cancelled".into();
+            }
+            RuntimeEvent::EditCommitSucceeded {
+                tab_id,
+                result_tab_id: _,
+            } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let _ = extras.grid_panel.on_commit_succeeded();
+                    let grid = extras.grid_state.clone();
+                    grid.update(cx, |g, cx| {
+                        extras.grid_panel.sync_overlay_to_grid(g);
+                        cx.notify();
+                    });
+                }
+                self.status_message = "Inline edits committed".into();
+            }
+            RuntimeEvent::EditCommitPermissionDenied {
+                tab_id,
+                result_tab_id: _,
+                message,
+            } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let _ = extras
+                        .grid_panel
+                        .on_commit_permission_denied(message.clone());
+                    let grid = extras.grid_state.clone();
+                    grid.update(cx, |g, cx| {
+                        extras.grid_panel.sync_overlay_to_grid(g);
+                        cx.notify();
+                    });
+                }
+                self.status_message =
+                    format!("Commit blocked by server permission/RLS: {message}");
+            }
+            RuntimeEvent::EditCommitFailed {
+                tab_id,
+                result_tab_id: _,
+                message,
+            } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let _ = extras.grid_panel.on_commit_other_error(message.clone());
+                }
+                self.status_message = format!("Commit failed: {message}");
+            }
+            RuntimeEvent::TabTxUpdated {
+                tab_id,
+                in_tx,
+                message,
+            } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let input = if in_tx {
+                        SessionInput::BeginTx
+                    } else if message.contains("committed") {
+                        SessionInput::CommitTx
+                    } else {
+                        SessionInput::RollbackTx
+                    };
+                    let (next, _) = session_step(&extras.session_core, input);
+                    extras.session_core = next;
+                }
+                self.status_message = message;
+            }
+            RuntimeEvent::QueryHistoryLoaded(history) => {
+                self.query_history = history;
+            }
+            RuntimeEvent::QueryHistorySaved => {}
+            RuntimeEvent::QueryHistoryError { error } => {
+                self.status_message = format!("Query history error: {error}");
             }
         }
     }
@@ -1024,22 +1347,417 @@ impl InvokeDbView {
         let editor = cx.new(|cx| SqlEditorState::new(cx.focus_handle(), ""));
         self.editor_tabs
             .push(EditorTab::new(EditorTabCore::new(id, title, bound), editor));
+        self.tab_extras.insert(id.0, TabExtras::new(cx));
         self.active_editor_tab = self.editor_tabs.len() - 1;
         self.main_mode = MainViewMode::SqlEditor;
         self.sync_editor_schema_caches(cx);
         cx.notify();
     }
 
+    /// `Q1` Close-Tab Guard: closes immediately when idle/streaming, or prompts Commit/Rollback
+    /// when an explicit user transaction is open (`InvNoCloseWithOpenTx`).
     fn close_editor_tab(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.editor_tabs.len() <= 1 || index >= self.editor_tabs.len() {
             return;
         }
+        let tab_id = self.editor_tabs[index].core.id.0;
+        let tab_title = self.editor_tabs[index].core.title.clone();
+        if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+            match request_close_tab(&mut extras.session_core) {
+                CloseTabOutcome::PromptCommitOrRollback { .. } => {
+                    let prompt =
+                        CloseTabPromptState::from_session(tab_id, tab_title, &extras.session_core);
+                    self.close_tab_prompt = Some((index, prompt));
+                    self.status_message =
+                        "Open transaction: choose Commit or Rollback before closing tab".into();
+                    cx.notify();
+                    return;
+                }
+                CloseTabOutcome::CloseNow { .. } | CloseTabOutcome::Ignored => {}
+            }
+        }
+        self.finalize_remove_editor_tab(index, RuntimeCommand::CloseTabSession { tab_id }, cx);
+    }
+
+    fn finalize_remove_editor_tab(
+        &mut self,
+        index: usize,
+        close_cmd: RuntimeCommand,
+        cx: &mut Context<Self>,
+    ) {
+        if index >= self.editor_tabs.len() {
+            return;
+        }
         let removed = self.editor_tabs.remove(index);
-        let _ = self.runtime.try_send(RuntimeCommand::CloseTabSession {
-            tab_id: removed.core.id.0,
-        });
+        self.tab_extras.remove(&removed.core.id.0);
+        let _ = self.runtime.try_send(close_cmd);
         if self.active_editor_tab >= self.editor_tabs.len() {
             self.active_editor_tab = self.editor_tabs.len().saturating_sub(1);
+        }
+        cx.notify();
+    }
+
+    fn confirm_close_tab_commit(&mut self, cx: &mut Context<Self>) {
+        let Some((index, prompt)) = self.close_tab_prompt.clone() else {
+            return;
+        };
+        let Some(extras) = self.tab_extras.get_mut(&prompt.tab_id) else {
+            self.close_tab_prompt = None;
+            return;
+        };
+        match confirm_close_with_commit(&mut extras.session_core) {
+            Ok(_) => {
+                self.close_tab_prompt = None;
+                self.finalize_remove_editor_tab(
+                    index,
+                    RuntimeCommand::CommitAndCloseTab {
+                        tab_id: prompt.tab_id,
+                    },
+                    cx,
+                );
+            }
+            Err(msg) => {
+                self.status_message = msg.into();
+                cx.notify();
+            }
+        }
+    }
+
+    fn confirm_close_tab_rollback(&mut self, cx: &mut Context<Self>) {
+        let Some((index, prompt)) = self.close_tab_prompt.take() else {
+            return;
+        };
+        if let Some(extras) = self.tab_extras.get_mut(&prompt.tab_id) {
+            let _ = confirm_close_with_rollback(&mut extras.session_core);
+        }
+        self.finalize_remove_editor_tab(
+            index,
+            RuntimeCommand::RollbackAndCloseTab {
+                tab_id: prompt.tab_id,
+            },
+            cx,
+        );
+    }
+
+    fn cancel_close_tab_modal(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, prompt)) = self.close_tab_prompt.take()
+            && let Some(extras) = self.tab_extras.get_mut(&prompt.tab_id)
+        {
+            let _ = cancel_close_prompt(&mut extras.session_core);
+        }
+        cx.notify();
+    }
+
+    fn record_query_history(
+        &mut self,
+        profile_id: String,
+        sql: String,
+        elapsed_ms: Option<f64>,
+        row_count: Option<usize>,
+        affected_rows: Option<u64>,
+        error: Option<String>,
+    ) {
+        self.query_history.record(
+            profile_id,
+            sql,
+            None,
+            elapsed_ms,
+            row_count,
+            affected_rows,
+            error,
+        );
+        let _ = self
+            .runtime
+            .try_send(RuntimeCommand::SaveQueryHistory(self.query_history.clone()));
+    }
+
+    fn sync_result_tab_to_grid(&mut self, tab_id: u64, result_idx: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) else {
+            return;
+        };
+        tab.core.select_result_tab(result_idx);
+        let Some(rtab) = tab.core.active_result() else {
+            return;
+        };
+        let rtab_id = rtab.id;
+        let columns = rtab.table.columns().to_vec();
+        let pages = rtab.table.pages().to_vec();
+        let eof = !matches!(
+            rtab.status,
+            ResultTabStatus::Running | ResultTabStatus::Streaming
+        );
+        if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+            extras.bound_result_tab_id = Some(rtab_id);
+            extras.grid_panel.clear_edit_controller();
+            let grid = extras.grid_state.clone();
+            grid.update(cx, |g, cx| {
+                g.set_schema(columns);
+                for (i, page) in pages.iter().enumerate() {
+                    g.push_page(page.clone(), eof && i + 1 == pages.len());
+                }
+                cx.notify();
+            });
+        }
+        cx.notify();
+    }
+
+    fn handle_grid_action(&mut self, tab_id: u64, action: GridAction, cx: &mut Context<Self>) {
+        match action {
+            GridAction::SelectCell { row, col } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id)
+                    && extras.grid_panel.value_viewer.is_some()
+                {
+                    let grid = extras.grid_state.read(cx);
+                    if let Some(col_meta) = grid.table().columns().get(col).cloned() {
+                        let full = grid.cell_full_value(row, col);
+                        let raw = grid.cell_raw_bytes(row, col);
+                        extras.grid_panel.open_value_viewer(ValueViewerState::inspect(
+                            row, col, &col_meta, full, raw,
+                        ));
+                    }
+                }
+                cx.notify();
+            }
+            GridAction::StartInlineEdit { row, col } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let grid_entity = extras.grid_state.clone();
+                    let col_name = grid_entity
+                        .read(cx)
+                        .table()
+                        .columns()
+                        .get(col)
+                        .map(|c| c.name.clone());
+                    let allowed = col_name
+                        .as_deref()
+                        .zip(extras.grid_panel.edit.as_ref())
+                        .is_some_and(|(name, ctrl)| ctrl.can_edit_column(name) && !ctrl.is_frozen());
+                    if allowed {
+                        let (initial, is_null) = match grid_entity.read(cx).cell_full_value(row, col)
+                        {
+                            Some(v) => (v, false),
+                            None => (String::new(), true),
+                        };
+                        grid_entity.update(cx, |g, cx| {
+                            g.start_inline_edit(row, col, initial, is_null);
+                            cx.notify();
+                        });
+                    } else {
+                        self.status_message = "Column is read-only under current DB grants".into();
+                    }
+                }
+                cx.notify();
+            }
+            GridAction::CommitInlineEdit { row, col, value } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let res = extras
+                        .grid_panel
+                        .edit
+                        .as_mut()
+                        .ok_or_else(|| "Grid is not bound to an editable table".to_string())
+                        .and_then(|ctrl| ctrl.stage_update(row, col, value));
+                    match res {
+                        Ok(_) => {
+                            let grid = extras.grid_state.clone();
+                            grid.update(cx, |g, cx| {
+                                extras.grid_panel.sync_overlay_to_grid(g);
+                                cx.notify();
+                            });
+                            self.status_message =
+                                "Edit staged — click Review SQL before committing".into();
+                        }
+                        Err(err) => {
+                            self.status_message = err;
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            GridAction::CancelInlineEdit => {
+                if let Some(extras) = self.tab_extras.get(&tab_id) {
+                    extras.grid_state.update(cx, |g, cx| {
+                        g.cancel_inline_edit();
+                        cx.notify();
+                    });
+                }
+                cx.notify();
+            }
+            GridAction::NavigateForeignKey {
+                target_schema,
+                target_table,
+                target_column,
+                raw_value,
+                ..
+            } => match build_fk_navigation_query(
+                &target_schema,
+                &target_table,
+                &target_column,
+                &raw_value,
+            ) {
+                Ok(nav) => {
+                    let sql = nav.sql.clone();
+                    let title = nav.title.clone();
+                    if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+                        let rtab_id = tab
+                            .core
+                            .result_tabs
+                            .iter()
+                            .map(|r| r.id)
+                            .max()
+                            .unwrap_or(0)
+                            + 100;
+                        let mut fk_tab = crate::editor_tab::QueryResultTab::new(
+                            rtab_id,
+                            tab.core.result_tabs.len(),
+                            sql.clone(),
+                        );
+                        fk_tab.title = title;
+                        tab.core.result_tabs.push(fk_tab);
+                        tab.core.active_result_tab = tab.core.result_tabs.len() - 1;
+                        self.dispatch_editor_statements(vec![(rtab_id, sql)], cx);
+                    }
+                }
+                Err(err) => {
+                    self.status_message = format!("FK navigation error: {err}");
+                }
+            },
+            GridAction::OpenValueViewer { row, col } => {
+                if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                    let grid = extras.grid_state.read(cx);
+                    if let Some(col_meta) = grid.table().columns().get(col).cloned() {
+                        let full = grid.cell_full_value(row, col);
+                        let raw = grid.cell_raw_bytes(row, col);
+                        extras.grid_panel.open_value_viewer(ValueViewerState::inspect(
+                            row, col, &col_meta, full, raw,
+                        ));
+                    }
+                }
+                cx.notify();
+            }
+            GridAction::PrefetchNextPage => {
+                if let Some(extras) = self.tab_extras.get(&tab_id)
+                    && let Some(result_tab_id) = extras.bound_result_tab_id
+                {
+                    let _ = self.runtime.try_send(RuntimeCommand::FetchNextPage {
+                        tab_id,
+                        result_tab_id,
+                    });
+                }
+            }
+        }
+    }
+
+    fn handle_grid_toolbar_action(
+        &mut self,
+        tab_id: u64,
+        action: GridPanelToolbarAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(extras) = self.tab_extras.get_mut(&tab_id) else {
+            return;
+        };
+        let grid_entity = extras.grid_state.clone();
+        match action {
+            GridPanelToolbarAction::InsertRow => {
+                if let Some(ctrl) = extras.grid_panel.edit.as_mut() {
+                    match ctrl.stage_blank_insert() {
+                        Ok(_) => {
+                            grid_entity.update(cx, |g, cx| {
+                                extras.grid_panel.sync_overlay_to_grid(g);
+                                cx.notify();
+                            });
+                            self.status_message = "Draft row inserted — edit cells and Review SQL".into();
+                        }
+                        Err(err) => self.status_message = err,
+                    }
+                }
+            }
+            GridPanelToolbarAction::DeleteSelectedRow => {
+                if let Some((row, _)) = grid_entity.read(cx).selected_cell()
+                    && let Some(ctrl) = extras.grid_panel.edit.as_mut()
+                {
+                    match ctrl.stage_delete(row) {
+                        Ok(_) => {
+                            grid_entity.update(cx, |g, cx| {
+                                extras.grid_panel.sync_overlay_to_grid(g);
+                                cx.notify();
+                            });
+                            self.status_message = format!("Staged DELETE for row {}", row + 1);
+                        }
+                        Err(err) => self.status_message = err,
+                    }
+                }
+            }
+            GridPanelToolbarAction::OpenReviewSql => match extras.grid_panel.open_review_sql() {
+                Ok(_) => {
+                    grid_entity.update(cx, |g, cx| {
+                        extras.grid_panel.sync_overlay_to_grid(g);
+                        cx.notify();
+                    });
+                    self.status_message = "Reviewing SQL batch before commit".into();
+                }
+                Err(err) => self.status_message = err,
+            },
+            GridPanelToolbarAction::RollbackLocal => match extras.grid_panel.rollback_local() {
+                Ok(()) => {
+                    grid_entity.update(cx, |g, cx| {
+                        extras.grid_panel.sync_overlay_to_grid(g);
+                        cx.notify();
+                    });
+                    self.status_message = "Rolled back local edits to server state".into();
+                }
+                Err(err) => self.status_message = err,
+            },
+            GridPanelToolbarAction::OpenValueViewer => {
+                if let Some((row, col)) = grid_entity.read(cx).selected_cell() {
+                    let grid = grid_entity.read(cx);
+                    if let Some(col_meta) = grid.table().columns().get(col).cloned() {
+                        let full = grid.cell_full_value(row, col);
+                        let raw = grid.cell_raw_bytes(row, col);
+                        extras.grid_panel.open_value_viewer(ValueViewerState::inspect(
+                            row, col, &col_meta, full, raw,
+                        ));
+                    }
+                }
+            }
+            GridPanelToolbarAction::CancelQuery => {
+                let _ = self
+                    .runtime
+                    .try_send(RuntimeCommand::CancelTabQuery { tab_id });
+                self.status_message = "Cancelling active query...".into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn confirm_grid_review_commit(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(extras) = self.tab_extras.get_mut(&tab_id) else {
+            return;
+        };
+        let result_tab_id = extras.bound_result_tab_id.unwrap_or(0);
+        match extras.grid_panel.confirm_commit() {
+            Ok(sql_batch) => {
+                let _ = self.runtime.try_send(RuntimeCommand::CommitEditBatch {
+                    tab_id,
+                    result_tab_id,
+                    sql_batch,
+                });
+                self.status_message = "Committing reviewed SQL transaction...".into();
+            }
+            Err(err) => {
+                self.status_message = err;
+            }
+        }
+        cx.notify();
+    }
+
+    fn close_grid_review_modal(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+            let _ = extras.grid_panel.close_review_sql();
+            let grid = extras.grid_state.clone();
+            grid.update(cx, |g, cx| {
+                extras.grid_panel.sync_overlay_to_grid(g);
+                cx.notify();
+            });
         }
         cx.notify();
     }
@@ -1349,6 +2067,7 @@ impl InvokeDbView {
         match self.active_field {
             ActiveField::None => None,
             ActiveField::SchemaFilter => Some(&mut self.schema_filter),
+            ActiveField::HistorySearch => Some(&mut self.history_search),
             ActiveField::PromptPassword => self.password_prompt.as_mut().map(|p| &mut p.password),
             ActiveField::SqlFilePath => self.file_dialog.as_mut().map(|d| &mut d.path),
             ActiveField::FormName => self.profile_form.as_mut().map(|f| &mut f.name),
@@ -1658,6 +2377,22 @@ impl InvokeDbView {
                             .text_color(t.text_muted)
                             .child(cold_pill),
                     )
+                    .child(self.render_button(
+                        "btn-toggle-history",
+                        if self.history_open { "History ●" } else { "History" },
+                        if self.history_open {
+                            t.accent_muted
+                        } else {
+                            t.bg_surface_elevated
+                        },
+                        t.bg_hover,
+                        t.text_primary,
+                        |this, _window, cx| {
+                            this.history_open = !this.history_open;
+                            cx.notify();
+                        },
+                        cx,
+                    ))
                     .child(self.render_button(
                         "btn-new-sql-tab",
                         "+ New SQL",
@@ -2545,15 +3280,227 @@ impl InvokeDbView {
             );
         }
 
-        let view_for_results = cx.entity().clone();
-        let results_panel = render_result_tabs_panel(&tab.core, t, move |idx, _window, cx| {
-            view_for_results.update(cx, |this, cx| {
-                if let Some(tab) = this.editor_tabs.get_mut(this.active_editor_tab) {
-                    tab.core.select_result_tab(idx);
-                }
-                cx.notify();
-            });
+        let tab_id = tab.core.id.0;
+        let extras = self.tab_extras.get(&tab_id);
+        let in_explicit_tx = extras.is_some_and(TabExtras::is_in_explicit_tx);
+        let has_session = extras.is_some_and(|e| e.session_core.session_connected);
+
+        // Phase 3 Result Tabs strip + Explicit TX controls (Begin / Commit / Rollback)
+        let mut result_header = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0))
+            .h(px(30.0))
+            .px(px(t.spacing_sm))
+            .bg(t.bg_sidebar)
+            .border_t_1()
+            .border_b_1()
+            .border_color(t.border_subtle);
+
+        if tab.core.result_tabs.is_empty() {
+            result_header = result_header.child(
+                div()
+                    .text_size(px(t.text_xs))
+                    .text_color(t.text_muted)
+                    .child("Results"),
+            );
+        } else {
+            for (r_idx, rtab) in tab.core.result_tabs.iter().enumerate() {
+                let active = r_idx == tab.core.active_result_tab;
+                let bg = if active { t.bg_app } else { t.bg_sidebar };
+                let fg = if active {
+                    t.text_primary
+                } else {
+                    t.text_muted
+                };
+                result_header = result_header.child(
+                    div()
+                        .id(("res-tab-btn", rtab.id))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(t.radius_sm))
+                        .bg(bg)
+                        .text_size(px(t.text_xs))
+                        .text_color(fg)
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.sync_result_tab_to_grid(tab_id, r_idx, cx);
+                            }),
+                        )
+                        .child(format!("{} ({})", rtab.title, rtab.summary_badge())),
+                );
+            }
+        }
+
+        // Explicit TX controls for Q1 dogfooding
+        let mut tx_controls = div()
+            .ml_auto()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(4.0));
+        if in_explicit_tx {
+            tx_controls = tx_controls
+                .child(
+                    div()
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(t.radius_sm))
+                        .bg(t.accent_muted)
+                        .text_size(px(t.text_xs))
+                        .text_color(t.warning)
+                        .child("IN TX"),
+                )
+                .child(self.render_button(
+                    "btn-tx-commit",
+                    "Commit",
+                    t.success,
+                    t.accent_hover,
+                    t.bg_app,
+                    move |this, _window, _cx| {
+                        let _ = this.runtime.try_send(RuntimeCommand::CommitTabTx { tab_id });
+                    },
+                    cx,
+                ))
+                .child(self.render_button(
+                    "btn-tx-rollback",
+                    "Rollback",
+                    t.danger,
+                    t.bg_hover,
+                    t.text_primary,
+                    move |this, _window, _cx| {
+                        let _ = this
+                            .runtime
+                            .try_send(RuntimeCommand::RollbackTabTx { tab_id });
+                    },
+                    cx,
+                ));
+        } else if has_session {
+            tx_controls = tx_controls.child(self.render_button(
+                "btn-tx-begin",
+                "Begin TX",
+                t.bg_surface_elevated,
+                t.bg_hover,
+                t.text_secondary,
+                move |this, _window, _cx| {
+                    let _ = this.runtime.try_send(RuntimeCommand::BeginTabTx { tab_id });
+                },
+                cx,
+            ));
+        }
+        result_header = result_header.child(tx_controls);
+
+        let is_running = tab.core.active_result().is_some_and(|r| {
+            matches!(r.status, ResultTabStatus::Running | ResultTabStatus::Streaming)
         });
+
+        let results_body = if let Some(extras) = extras {
+            let grid_read = extras.grid_state.read(cx);
+            let selected_cell = grid_read.selected_cell();
+            let memory_status = grid_read.memory_status();
+
+            let view_toolbar = cx.entity().clone();
+            let grid_toolbar = render_grid_toolbar(
+                &extras.grid_panel,
+                selected_cell,
+                is_running,
+                memory_status,
+                t,
+                move |action, _window, cx| {
+                    view_toolbar.update(cx, |this, cx| {
+                        this.handle_grid_toolbar_action(tab_id, action, cx);
+                    });
+                },
+            );
+
+            let view_rls_rb = cx.entity().clone();
+            let view_rls_dismiss = cx.entity().clone();
+            let rls_banner = render_rls_error_banner(
+                &extras.grid_panel,
+                t,
+                move |_window, cx| {
+                    view_rls_rb.update(cx, |this, cx| {
+                        this.handle_grid_toolbar_action(
+                            tab_id,
+                            GridPanelToolbarAction::RollbackLocal,
+                            cx,
+                        );
+                    });
+                },
+                move |_window, cx| {
+                    view_rls_dismiss.update(cx, |this, cx| {
+                        if let Some(ex) = this.tab_extras.get_mut(&tab_id) {
+                            ex.grid_panel.dismiss_rls_banner();
+                        }
+                        cx.notify();
+                    });
+                },
+            );
+
+            let view_grid = cx.entity().clone();
+            let grid_el = VirtualGridElement::new(
+                ("result-virtual-grid", tab_id),
+                extras.grid_state.clone(),
+                move |action, _window, cx| {
+                    view_grid.update(cx, |this, cx| {
+                        this.handle_grid_action(tab_id, action, cx);
+                    });
+                },
+            );
+
+            let mut grid_row = div()
+                .flex()
+                .flex_row()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(div().flex_1().min_w(px(0.0)).h_full().child(grid_el));
+
+            if let Some(ref viewer) = extras.grid_panel.value_viewer {
+                let view_copy = cx.entity().clone();
+                let view_close = cx.entity().clone();
+                let vv_panel = render_value_viewer_panel(
+                    viewer,
+                    t,
+                    move |text, _window, cx| {
+                        view_copy.update(cx, |this, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                            this.status_message = "Cell value copied to clipboard".into();
+                            cx.notify();
+                        });
+                    },
+                    move |_window, cx| {
+                        view_close.update(cx, |this, cx| {
+                            if let Some(ex) = this.tab_extras.get_mut(&tab_id) {
+                                ex.grid_panel.close_value_viewer();
+                            }
+                            cx.notify();
+                        });
+                    },
+                );
+                grid_row = grid_row.child(div().w(px(320.0)).h_full().child(vv_panel));
+            }
+
+            div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .w_full()
+                .child(grid_toolbar)
+                .child(rls_banner)
+                .child(grid_row)
+                .into_any_element()
+        } else {
+            div().flex_1().bg(t.bg_app).into_any_element()
+        };
 
         let mut workspace = div()
             .relative()
@@ -2574,10 +3521,38 @@ impl InvokeDbView {
                 div()
                     .flex()
                     .flex_col()
-                    .h(px(240.0))
+                    .h(px(300.0))
                     .w_full()
-                    .child(results_panel),
+                    .child(result_header)
+                    .child(results_body),
             );
+
+        if let Some(extras) = extras
+            && extras.grid_panel.review_sql_open
+        {
+            let view_commit = cx.entity().clone();
+            let view_back = cx.entity().clone();
+            let review_modal = render_review_sql_modal(
+                &extras.grid_panel,
+                t,
+                move |_window, cx| {
+                    view_commit.update(cx, |this, cx| this.confirm_grid_review_commit(tab_id, cx));
+                },
+                move |_window, cx| {
+                    view_back.update(cx, |this, cx| this.close_grid_review_modal(tab_id, cx));
+                },
+            );
+            workspace = workspace.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+                    .child(review_modal),
+            );
+        }
 
         if let Some(ref unsafe_dialog) = tab.core.pending_unsafe_confirm {
             let view_confirm = cx.entity().clone();
@@ -2825,8 +3800,94 @@ impl Render for InvokeDbView {
 
         let t = &self.tokens;
 
-        div()
+        let mut body_row = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .size_full()
+            .child(self.render_sidebar(cx))
+            .child(self.render_main_content(cx));
+
+        if self.history_open {
+            let active_pid = self
+                .editor_tabs
+                .get(self.active_editor_tab)
+                .and_then(|tab| tab.core.profile_id.clone())
+                .or_else(|| self.active_profile_id.clone());
+            let pid_for_toggle = active_pid.clone();
+            let pid_for_clear = active_pid.clone();
+
+            let v_focus = cx.entity().clone();
+            let v_toggle = cx.entity().clone();
+            let v_select = cx.entity().clone();
+            let v_clear = cx.entity().clone();
+            let v_close = cx.entity().clone();
+
+            let history_drawer = render_history_panel(
+                &self.query_history,
+                active_pid.as_deref(),
+                &self.history_search,
+                self.active_field == ActiveField::HistorySearch,
+                t,
+                move |window, cx| {
+                    v_focus.update(cx, |this, cx| {
+                        this.active_field = ActiveField::HistorySearch;
+                        window.focus(&this.focus_handle);
+                        cx.notify();
+                    });
+                },
+                move |_window, cx| {
+                    if let Some(ref pid) = pid_for_toggle {
+                        let pid = pid.clone();
+                        v_toggle.update(cx, |this, cx| {
+                            this.query_history.toggle_save_params(pid);
+                            let _ = this.runtime.try_send(RuntimeCommand::SaveQueryHistory(
+                                this.query_history.clone(),
+                            ));
+                            cx.notify();
+                        });
+                    }
+                },
+                move |sql, _window, cx| {
+                    v_select.update(cx, |this, cx| {
+                        if let Some(tab) = this.editor_tabs.get(this.active_editor_tab) {
+                            tab.editor.update(cx, |ed, cx| {
+                                ed.replace_all(&sql);
+                                cx.notify();
+                            });
+                            this.main_mode = MainViewMode::SqlEditor;
+                            this.status_message = "Loaded query from history".into();
+                        }
+                        cx.notify();
+                    });
+                },
+                move |_window, cx| {
+                    if let Some(ref pid) = pid_for_clear {
+                        let pid = pid.clone();
+                        v_clear.update(cx, |this, cx| {
+                            this.query_history.clear_profile(&pid);
+                            let _ = this.runtime.try_send(RuntimeCommand::SaveQueryHistory(
+                                this.query_history.clone(),
+                            ));
+                            cx.notify();
+                        });
+                    }
+                },
+                move |_window, cx| {
+                    v_close.update(cx, |this, cx| {
+                        this.history_open = false;
+                        cx.notify();
+                    });
+                },
+            );
+
+            body_row = body_row.child(div().w(px(320.0)).h_full().child(history_drawer));
+        }
+
+        let mut root = div()
             .id("invoke-db-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
                 this.handle_key_down(ev, cx);
@@ -2838,16 +3899,7 @@ impl Render for InvokeDbView {
             .text_color(t.text_primary)
             .font_family(t.font_sans.clone())
             .child(self.render_top_bar(cx))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .size_full()
-                    .child(self.render_sidebar(cx))
-                    .child(self.render_main_content(cx)),
-            )
+            .child(body_row)
             .child(
                 div()
                     .flex()
@@ -2865,8 +3917,39 @@ impl Render for InvokeDbView {
                     .child(
                         div()
                             .text_color(t.text_muted)
-                            .child("PostgreSQL · Phase 2"),
+                            .child("PostgreSQL · Phase 3"),
                     ),
-            )
+            );
+
+        if let Some((_, ref prompt)) = self.close_tab_prompt {
+            let v_commit = cx.entity().clone();
+            let v_rollback = cx.entity().clone();
+            let v_cancel = cx.entity().clone();
+            let modal = render_close_tab_prompt_modal(
+                prompt,
+                t,
+                move |_window, cx| {
+                    v_commit.update(cx, |this, cx| this.confirm_close_tab_commit(cx));
+                },
+                move |_window, cx| {
+                    v_rollback.update(cx, |this, cx| this.confirm_close_tab_rollback(cx));
+                },
+                move |_window, cx| {
+                    v_cancel.update(cx, |this, cx| this.cancel_close_tab_modal(cx));
+                },
+            );
+            root = root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+                    .child(modal),
+            );
+        }
+
+        root
     }
 }
