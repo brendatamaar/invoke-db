@@ -1304,7 +1304,9 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 name = "db-core"
 version = "0.1.0"
 dependencies = [
+ "db-sql",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 

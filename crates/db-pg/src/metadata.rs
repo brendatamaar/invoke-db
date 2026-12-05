@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
-use db_core::driver::{BoxFuture, ConnectionConfig, Credentials, DbError, MetadataSession};
+use db_core::driver::{
+    BoxFuture, ConnectionConfig, Credentials, DbError, MetadataSession, TextQueryOptions, TextResult,
+};
 use db_core::schema::{
     ColumnInfo, ColumnPrivileges, DatabaseInfo, ForeignKeyInfo, ObjectKind, SchemaInfo, TableInfo,
     TablePrivileges,
 };
 use db_transport::Transport;
-use tokio_postgres::Client;
+use tokio_postgres::{Client, SimpleQueryMessage};
 
 use crate::ddl::{
     DdlColumnSpec, DdlConstraintSpec, render_materialized_view_ddl, render_routine_ddl,
@@ -318,7 +320,68 @@ impl PgMetadataSession {
     }
 }
 
+/// Collect simple-query messages into a [`TextResult`] (last result set wins).
+fn simple_messages_to_text(msgs: Vec<SimpleQueryMessage>, max_rows: usize) -> TextResult {
+    let mut out = TextResult::default();
+    let mut fresh_set = true;
+    for msg in msgs {
+        match msg {
+            SimpleQueryMessage::RowDescription(cols) => {
+                out = TextResult {
+                    columns: cols.iter().map(|c| c.name().to_string()).collect(),
+                    rows: Vec::new(),
+                };
+                fresh_set = false;
+            }
+            SimpleQueryMessage::Row(row) => {
+                if fresh_set {
+                    out = TextResult {
+                        columns: row.columns().iter().map(|c| c.name().to_string()).collect(),
+                        rows: Vec::new(),
+                    };
+                    fresh_set = false;
+                }
+                if out.rows.len() < max_rows {
+                    out.rows
+                        .push((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect());
+                }
+            }
+            SimpleQueryMessage::CommandComplete(_) => fresh_set = true,
+            _ => {}
+        }
+    }
+    out
+}
+
 impl MetadataSession for PgMetadataSession {
+    fn query_text<'a>(
+        &'a mut self,
+        sql: &'a str,
+        opts: TextQueryOptions,
+    ) -> BoxFuture<'a, Result<TextResult, DbError>> {
+        Box::pin(async move {
+            if opts.rollback_after {
+                self.client
+                    .batch_execute("BEGIN")
+                    .await
+                    .map_err(|e| map_pg_error(&e))?;
+            }
+            let result = self
+                .client
+                .simple_query(sql)
+                .await
+                .map_err(|e| map_pg_error(&e));
+            if opts.rollback_after {
+                // Always roll back, even after an error (EXPLAIN ANALYZE executes).
+                let rollback = self.client.batch_execute("ROLLBACK").await;
+                if result.is_ok() {
+                    rollback.map_err(|e| map_pg_error(&e))?;
+                }
+            }
+            Ok(simple_messages_to_text(result?, opts.max_rows))
+        })
+    }
+
     fn load_databases<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<DatabaseInfo>, DbError>> {
         Box::pin(async move {
             const SQL: &str = "\

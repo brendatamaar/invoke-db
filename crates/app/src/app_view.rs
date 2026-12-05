@@ -69,6 +69,9 @@ use crate::schema_tree::{
     schema_node_id,
 };
 
+mod tools;
+use tools::ToolViews;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
     None,
@@ -90,6 +93,10 @@ enum ActiveField {
     Ssh(SshField),
     /// Masked password / passphrase prompt of an SSH hop.
     SshSecret,
+    /// Table filter of the ER diagram (Phase 7).
+    ErFilter,
+    /// Session filter of the monitor (Phase 7).
+    MonitorFilter,
 }
 
 /// Phase 3 per-tab state pairing 90 fps `VirtualGridState`, `Q2` `GridPanelState`,
@@ -191,6 +198,10 @@ fn infer_single_table_from_sql(sql: &str) -> Option<(Option<String>, String)> {
 enum MainViewMode {
     SqlEditor,
     DdlViewer,
+    Explain,
+    SchemaDiff,
+    ErDiagram,
+    Monitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -379,6 +390,8 @@ pub struct InvokeDbView {
     history_search: String,
     close_tab_prompt: Option<(usize, CloseTabPromptState)>,
     export_dialog: Option<ExportDialogState>,
+    /// Phase 7 tool views.
+    tools: ToolViews,
 
     status_message: String,
 }
@@ -464,6 +477,7 @@ impl InvokeDbView {
             history_search: String::new(),
             close_tab_prompt: None,
             export_dialog: None,
+            tools: ToolViews::default(),
             status_message: "Ready — no auto-connect on startup".into(),
         }
     }
@@ -517,6 +531,7 @@ impl InvokeDbView {
     }
 
     fn handle_runtime_event(&mut self, event: RuntimeEvent, cx: &mut Context<Self>) {
+        self.tools_before_tables_loaded(&event);
         match event {
             RuntimeEvent::ProfilesLoaded(loaded) => {
                 self.profiles = loaded
@@ -622,7 +637,9 @@ impl InvokeDbView {
                 self.rebuild_schema_tree(cx);
             }
             RuntimeEvent::SshTunnelClosed { .. } => {}
+            event @ RuntimeEvent::ToolQueryResult { .. } => self.on_tool_query_event(event),
             RuntimeEvent::ProfileDisconnected { profile_id } => {
+                self.close_tool_views_for(&profile_id);
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     let _ = rt.teardown_complete();
                     rt.reset_metadata_state();
@@ -706,8 +723,10 @@ impl InvokeDbView {
                     self.rebuild_schema_tree(cx);
                 }
                 self.sync_editor_schema_caches(cx);
+                self.tools_after_tables_loaded(&profile_id, &schema, cx);
             }
             RuntimeEvent::MetadataError { profile_id, error } => {
+                self.tools_on_metadata_error(&profile_id, &error);
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     rt.loading_schemas.clear();
                     rt.last_error = Some(error.clone());
@@ -1705,6 +1724,7 @@ impl InvokeDbView {
     }
 
     fn on_ssh_tunnel_dropped(&mut self, profile_id: &str) {
+        self.close_tool_views_for(profile_id);
         let Some(rt) = self.profile_mut(profile_id) else {
             return;
         };
@@ -2798,7 +2818,8 @@ impl InvokeDbView {
 
     fn active_field_mut(&mut self) -> Option<&mut String> {
         match self.active_field {
-            ActiveField::None => None,
+            ActiveField::None | ActiveField::ErFilter => None,
+            ActiveField::MonitorFilter => self.monitor_filter_mut(),
             ActiveField::SchemaFilter => Some(&mut self.schema_filter),
             ActiveField::HistorySearch => Some(&mut self.history_search),
             ActiveField::PromptPassword => self.password_prompt.as_mut().map(|p| &mut p.password),
@@ -2836,6 +2857,12 @@ impl InvokeDbView {
             return;
         }
         if self.active_field == ActiveField::None {
+            return;
+        }
+        if self.active_field == ActiveField::ErFilter {
+            if self.main_mode == MainViewMode::ErDiagram {
+                self.handle_er_filter_key(event, cx);
+            }
             return;
         }
 
@@ -3227,6 +3254,33 @@ impl InvokeDbView {
                             this.history_open = !this.history_open;
                             cx.notify();
                         },
+                        cx,
+                    ))
+                    .child(self.render_button(
+                        "btn-monitor",
+                        "Monitor",
+                        t.bg_surface_elevated,
+                        t.bg_hover,
+                        t.text_primary,
+                        |this, _window, cx| this.open_monitor(cx),
+                        cx,
+                    ))
+                    .child(self.render_button(
+                        "btn-schema-diff",
+                        "Diff",
+                        t.bg_surface_elevated,
+                        t.bg_hover,
+                        t.text_primary,
+                        |this, _window, cx| this.open_schema_diff(cx),
+                        cx,
+                    ))
+                    .child(self.render_button(
+                        "btn-er-diagram",
+                        "ER",
+                        t.bg_surface_elevated,
+                        t.bg_hover,
+                        t.text_primary,
+                        |this, _window, cx| this.open_er_diagram(cx),
                         cx,
                     ))
                     .child(self.render_button(
@@ -4281,6 +4335,15 @@ impl InvokeDbView {
             .items_center()
             .gap(px(4.0))
             .child(self.render_button(
+                "btn-explain",
+                "Explain",
+                t.bg_surface_elevated,
+                t.bg_hover,
+                t.text_primary,
+                |this, _window, cx| this.open_explain(cx),
+                cx,
+            ))
+            .child(self.render_button(
                 "btn-export-result",
                 "Export",
                 t.bg_surface_elevated,
@@ -4538,6 +4601,9 @@ impl InvokeDbView {
     }
 
     fn render_main_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(tool) = self.render_tool_view(cx) {
+            return tool;
+        }
         if self.main_mode == MainViewMode::SqlEditor || self.ddl_viewer.is_none() {
             return self.render_sql_editor_workspace(cx).into_any_element();
         }

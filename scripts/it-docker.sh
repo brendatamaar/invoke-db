@@ -45,8 +45,8 @@ up() {
         return 0
     fi
     down >/dev/null 2>&1 || true
-    local pg_pw my_pw ssh_pw
-    pg_pw="$(rand)"; my_pw="$(rand)"; ssh_pw="$(rand)"
+    local pg_pw my_pw my_root_pw ssh_pw
+    pg_pw="$(rand)"; my_pw="$(rand)"; my_root_pw="$(rand)"; ssh_pw="$(rand)"
 
     echo "Building $SSH_IMAGE ..."
     docker build -q -t "$SSH_IMAGE" "$ROOT/scripts/it-sshd" >/dev/null
@@ -58,12 +58,14 @@ up() {
         "$PG_IMAGE" -c fsync=off -c shared_buffers=32MB >/dev/null
 
     echo "Starting idb-it-mysql ($MY_IMAGE) on 127.0.0.1:$MY_PORT"
-    docker run -d --name idb-it-mysql --memory 512m --cpus 1 \
-        -e MYSQL_ROOT_PASSWORD="$(rand)" -e MYSQL_DATABASE=invoke_it \
+    # performance_schema stays ON: the session/lock monitor (Phase 7) reads
+    # performance_schema.data_lock_waits for blocking detection.
+    docker run -d --name idb-it-mysql --memory 768m --cpus 1 \
+        -e MYSQL_ROOT_PASSWORD="$my_root_pw" -e MYSQL_DATABASE=invoke_it \
         -e MYSQL_USER=invoke -e MYSQL_PASSWORD="$my_pw" \
         -p "127.0.0.1:$MY_PORT:3306" --tmpfs /var/lib/mysql:rw,size=1g \
-        "$MY_IMAGE" --innodb-buffer-pool-size=64M --performance-schema=OFF \
-        --skip-name-resolve >/dev/null
+        "$MY_IMAGE" --innodb-buffer-pool-size=64M --skip-name-resolve \
+        --innodb-lock-wait-timeout=30 >/dev/null
 
     echo "Starting idb-it-sshd on 127.0.0.1:$SSH_PORT (forwarding limited to the test DBs)"
     docker run -d --name idb-it-sshd --memory 64m --network host \
@@ -74,6 +76,10 @@ up() {
 
     wait_for "postgres" docker exec idb-it-pg pg_isready -U invoke -d invoke_it -h 127.0.0.1
     wait_for "mysql" docker exec idb-it-mysql mysql -uinvoke -p"$my_pw" -h127.0.0.1 -e "SELECT 1" invoke_it
+    # DBA-style grants for the monitor: see every session + lock waits.
+    docker exec idb-it-mysql mysql -uroot -p"$my_root_pw" -h127.0.0.1 -e \
+        "GRANT PROCESS ON *.* TO 'invoke'@'%'; GRANT SELECT ON performance_schema.* TO 'invoke'@'%';" \
+        2>/dev/null
     wait_for "sshd" bash -c "exec 3<>/dev/tcp/127.0.0.1/$SSH_PORT"
 
     umask 077

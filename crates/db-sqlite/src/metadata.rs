@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use db_core::driver::{BoxFuture, ConnectionConfig, DbError, MetadataSession};
+use db_core::driver::{
+    BoxFuture, ConnectionConfig, DbError, MetadataSession, TextQueryOptions, TextResult,
+};
 use db_core::schema::{
     ColumnInfo, DatabaseInfo, ForeignKeyInfo, ObjectKind, SchemaInfo, TableInfo, TablePrivileges,
 };
@@ -54,7 +56,62 @@ impl SqliteMetadataSession {
     }
 }
 
+/// Run one statement and render every cell as text.
+fn query_text_sync(conn: &Connection, sql: &str, max_rows: usize) -> Result<TextResult, DbError> {
+    use rusqlite::types::ValueRef;
+    let mut stmt = conn.prepare(sql).map_err(map_sqlite_error)?;
+    let columns: Vec<String> = stmt.column_names().map(str::to_string).collect();
+    let ncols = columns.len();
+    let mut rows = stmt.query([]).map_err(map_sqlite_error)?;
+    let mut out_rows = Vec::new();
+    while let Some(row) = rows.next().map_err(map_sqlite_error)? {
+        if out_rows.len() >= max_rows {
+            break;
+        }
+        let mut cells = Vec::with_capacity(ncols);
+        for i in 0..ncols {
+            let cell = match row.get_ref(i).map_err(map_sqlite_error)? {
+                ValueRef::Null => None,
+                ValueRef::Integer(v) => Some(v.to_string()),
+                ValueRef::Real(v) => Some(v.to_string()),
+                ValueRef::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+                ValueRef::Blob(b) => Some(format!("<blob {} bytes>", b.len())),
+            };
+            cells.push(cell);
+        }
+        out_rows.push(cells);
+    }
+    Ok(TextResult {
+        columns,
+        rows: out_rows,
+    })
+}
+
 impl MetadataSession for SqliteMetadataSession {
+    fn query_text<'a>(
+        &'a mut self,
+        sql: &'a str,
+        opts: TextQueryOptions,
+    ) -> BoxFuture<'a, Result<TextResult, DbError>> {
+        let sql = sql.to_string();
+        Box::pin(async move {
+            self.with_conn(move |conn, _read_only| {
+                if opts.rollback_after {
+                    conn.execute_batch("BEGIN").map_err(map_sqlite_error)?;
+                }
+                let result = query_text_sync(conn, &sql, opts.max_rows);
+                if opts.rollback_after {
+                    let rollback = conn.execute_batch("ROLLBACK");
+                    if result.is_ok() {
+                        rollback.map_err(map_sqlite_error)?;
+                    }
+                }
+                result
+            })
+            .await
+        })
+    }
+
     fn load_databases<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<DatabaseInfo>, DbError>> {
         Box::pin(async move {
             self.with_conn(|conn, _| load_databases_sync(conn)).await

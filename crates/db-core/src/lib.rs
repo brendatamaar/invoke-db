@@ -2,9 +2,12 @@
 //! columnar result storage, indexed in-memory schema cache, and database driver traits.
 
 pub mod connection;
+pub mod diff;
 pub mod driver;
 pub mod edit_queue;
+pub mod explain;
 pub mod export;
+pub mod monitor;
 pub mod schema;
 pub mod session;
 pub mod storage;
@@ -16,7 +19,7 @@ pub use connection::{
 pub use driver::{
     BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbDriver, DbEngine, DbError, DbSession,
     Endpoint, MetadataSession, NamedParam, PageBatch, ParamValue, QuerySchema, SslMode,
-    StatementResult,
+    StatementResult, TextQueryOptions, TextResult,
 };
 pub use edit_queue::{
     CommitFailure, EditQueueEffect, EditQueueInput, EditQueueState, GridEditState, PendingEdits,

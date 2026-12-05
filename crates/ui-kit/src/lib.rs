@@ -3,6 +3,7 @@
 
 pub mod components;
 pub mod editor;
+pub mod er_canvas;
 pub mod grid;
 pub mod tokens;
 pub mod virtual_tree;

@@ -5,7 +5,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use db_core::driver::{BoxFuture, ConnectionConfig, Credentials, DbError, MetadataSession};
+use db_core::driver::{
+    BoxFuture, ConnectionConfig, Credentials, DbError, MetadataSession, TextQueryOptions, TextResult,
+};
 use db_core::schema::{
     ColumnInfo, ColumnPrivileges, DatabaseInfo, ForeignKeyInfo, ObjectKind, SchemaInfo, TableInfo,
     TablePrivileges,
@@ -420,7 +422,73 @@ impl MysqlMetadataSession {
     }
 }
 
+/// Run `sql` and collect its LAST non-empty result set as text.
+async fn query_text_mysql(
+    conn: &mut Conn,
+    sql: &str,
+    max_rows: usize,
+) -> Result<TextResult, DbError> {
+    let mut result = conn.query_iter(sql).await.map_err(|e| map_mysql_error(&e))?;
+    let mut out = TextResult::default();
+    loop {
+        let columns = result.columns();
+        let rows: Vec<Row> = result.collect().await.map_err(|e| map_mysql_error(&e))?;
+        if let Some(cols) = columns
+            && !cols.is_empty()
+        {
+            let mut text_rows = Vec::with_capacity(rows.len().min(max_rows));
+            for row in rows.into_iter().take(max_rows) {
+                let mut cells = Vec::with_capacity(cols.len());
+                for (i, col) in cols.iter().enumerate() {
+                    let cell = match row.as_ref(i) {
+                        None | Some(Value::NULL) => None,
+                        Some(Value::Bytes(bytes)) => Some(String::from_utf8_lossy(bytes).into_owned()),
+                        Some(other) => {
+                            let mut s = String::new();
+                            format_mysql_value_text(col.column_type(), other, &mut s);
+                            Some(s)
+                        }
+                    };
+                    cells.push(cell);
+                }
+                text_rows.push(cells);
+            }
+            out = TextResult {
+                columns: cols.iter().map(|c| c.name_str().into_owned()).collect(),
+                rows: text_rows,
+            };
+        }
+        if result.is_empty() {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 impl MetadataSession for MysqlMetadataSession {
+    fn query_text<'a>(
+        &'a mut self,
+        sql: &'a str,
+        opts: TextQueryOptions,
+    ) -> BoxFuture<'a, Result<TextResult, DbError>> {
+        Box::pin(async move {
+            if opts.rollback_after {
+                self.conn
+                    .query_drop("START TRANSACTION")
+                    .await
+                    .map_err(|e| map_mysql_error(&e))?;
+            }
+            let result = query_text_mysql(&mut self.conn, sql, opts.max_rows).await;
+            if opts.rollback_after {
+                let rollback = self.conn.query_drop("ROLLBACK").await;
+                if result.is_ok() {
+                    rollback.map_err(|e| map_mysql_error(&e))?;
+                }
+            }
+            result
+        })
+    }
+
     fn load_databases<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<DatabaseInfo>, DbError>> {
         Box::pin(async move {
             const SQL: &str = "\

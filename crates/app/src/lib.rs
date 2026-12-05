@@ -3,10 +3,14 @@
 
 pub mod app_view;
 pub mod credentials;
+pub mod diff_ui;
 pub mod editor_tab;
+pub mod er_ui;
+pub mod explain_ui;
 pub mod export_ui;
 pub mod grid_panel;
 pub mod history;
+pub mod monitor_ui;
 pub mod param_ui;
 pub mod profiles;
 pub mod runtime;

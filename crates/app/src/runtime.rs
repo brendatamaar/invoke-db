@@ -17,7 +17,7 @@ use std::time::Instant;
 use async_channel::{Receiver, Sender};
 use db_core::driver::{
     BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbDriver, DbEngine, DbError, DbSession,
-    MetadataSession, NamedParam,
+    MetadataSession, NamedParam, TextQueryOptions, TextResult,
 };
 use db_core::export::{
     ExportOptions, ExportStats, StreamingExporter, build_table_export_select_sql,
@@ -94,6 +94,16 @@ pub enum RuntimeCommand {
     /// `Q3` `CloseSshTunnel` / `AbortSshHandshake`.
     CloseSshTunnel {
         profile_id: String,
+    },
+    /// Phase 7 tool query (EXPLAIN, session/lock monitor, cancel/terminate)
+    /// on the profile's METADATA connection (counted by `Q3`, tunneled).
+    /// Answered by [`RuntimeEvent::ToolQueryResult`] with the same
+    /// `request_id`; the caller ignores stale ids.
+    RunToolQuery {
+        request_id: u64,
+        profile_id: String,
+        sql: String,
+        opts: TextQueryOptions,
     },
     LoadFileBindings,
     SaveFileBindings(SqlFileBindings),
@@ -224,6 +234,12 @@ pub enum RuntimeEvent {
     },
     SshTunnelClosed {
         profile_id: String,
+    },
+    ToolQueryResult {
+        request_id: u64,
+        profile_id: String,
+        result: Result<TextResult, String>,
+        elapsed_ms: f64,
     },
     DatabasesLoaded {
         profile_id: String,
@@ -1507,6 +1523,35 @@ async fn worker_main(
                         ev_tx: ev_tx.clone(),
                     },
                 ));
+            }
+            RuntimeCommand::RunToolQuery {
+                request_id,
+                profile_id,
+                sql,
+                opts,
+            } => {
+                let started = Instant::now();
+                let result = match metadata_sessions.get_mut(&profile_id) {
+                    Some(session) => session
+                        .query_text(&sql, opts)
+                        .await
+                        .map_err(|e| e.to_string()),
+                    None => Err("Profile is not connected (no metadata connection)".to_string()),
+                };
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                if !emit(
+                    &ev_tx,
+                    RuntimeEvent::ToolQueryResult {
+                        request_id,
+                        profile_id,
+                        result,
+                        elapsed_ms,
+                    },
+                )
+                .await
+                {
+                    break;
+                }
             }
             RuntimeCommand::CloseSshTunnel { profile_id } => {
                 if tab_sessions.values().any(|(pid, _)| pid == &profile_id) {

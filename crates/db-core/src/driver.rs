@@ -211,6 +211,55 @@ pub trait DbSession: Send {
     fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), DbError>>;
 }
 
+/// Materialised, text-rendered result of a small tool query (Phase 7: EXPLAIN
+/// plans, session/lock monitor, cancel/terminate). Every cell is the server's
+/// text rendering; `None` is SQL NULL. Only for small result sets.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TextResult {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+}
+
+impl TextResult {
+    /// Index of `name` (ASCII case-insensitive).
+    pub fn column_index(&self, name: &str) -> Option<usize> {
+        self.columns.iter().position(|c| c.eq_ignore_ascii_case(name))
+    }
+
+    /// Cell of `row` in column `name`; `None` for NULL, missing column or row.
+    pub fn get(&self, row: usize, name: &str) -> Option<&str> {
+        let idx = self.column_index(name)?;
+        self.rows.get(row)?.get(idx)?.as_deref()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+}
+
+/// Options for [`MetadataSession::query_text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TextQueryOptions {
+    /// Rows beyond this are dropped (the result is truncated, not an error).
+    pub max_rows: usize,
+    /// Run inside a transaction that is ALWAYS rolled back afterwards (used
+    /// for `EXPLAIN ANALYZE`, which executes the statement).
+    pub rollback_after: bool,
+}
+
+impl Default for TextQueryOptions {
+    fn default() -> Self {
+        Self {
+            max_rows: 10_000,
+            rollback_after: false,
+        }
+    }
+}
+
 /// Dedicated per-profile metadata session used to populate `SchemaCache` and fetch DDL.
 pub trait MetadataSession: Send {
     fn load_databases<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<DatabaseInfo>, DbError>>;
@@ -228,6 +277,23 @@ pub trait MetadataSession: Send {
         object_name: &'a str,
         kind: ObjectKind,
     ) -> BoxFuture<'a, Result<String, DbError>>;
+
+    /// Run one tool statement on the metadata connection and return its rows
+    /// as text (last result set if the server returns several). Runs on the
+    /// per-profile metadata connection so it is counted by `Q3` and routed
+    /// through the SSH tunnel like every other DB connection.
+    fn query_text<'a>(
+        &'a mut self,
+        sql: &'a str,
+        opts: TextQueryOptions,
+    ) -> BoxFuture<'a, Result<TextResult, DbError>> {
+        let _ = (sql, opts);
+        Box::pin(async {
+            Err(DbError::Unsupported(
+                "tool queries are not supported by this driver".into(),
+            ))
+        })
+    }
 }
 
 /// Top-level factory trait implemented by each database engine crate.
