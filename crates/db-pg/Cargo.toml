@@ -1,0 +1,17 @@
+[package]
+name = "db-pg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+db-core = { workspace = true }
+db-transport = { workspace = true }
+db-sql = { workspace = true }
+tokio = { workspace = true }
+tokio-postgres = { workspace = true }
+postgres-types = { workspace = true }
+async-channel = { workspace = true }
+futures-util = { workspace = true }
+thiserror = { workspace = true }

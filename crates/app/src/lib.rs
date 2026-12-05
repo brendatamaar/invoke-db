@@ -1,0 +1,8 @@
+//! Invoke DB desktop shell, runtime bridge, credential storage,
+//! Connection Manager, Schema Browser, and DDL viewer.
+
+pub mod app_view;
+pub mod credentials;
+pub mod profiles;
+pub mod runtime;
+pub mod schema_tree;
