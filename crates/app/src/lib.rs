@@ -3,6 +3,7 @@
 
 pub mod app_view;
 pub mod credentials;
+pub mod editor_tab;
 pub mod profiles;
 pub mod runtime;
 pub mod schema_tree;

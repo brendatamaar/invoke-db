@@ -16,6 +16,7 @@ path = "src/main.rs"
 [dependencies]
 db-core = { workspace = true }
 db-pg = { workspace = true }
+db-sql = { workspace = true }
 ui-kit = { workspace = true }
 gpui = { workspace = true }
 tokio = { workspace = true }

@@ -1,0 +1,476 @@
+//! Contextual SQL autocomplete popup state and mouse-first GPUI renderer.
+//!
+//! Consumes the editor's incremental `LineCache` token stream (`editor.merged_tokens()`)
+//! and an in-memory [`SchemaCatalog`] — zero network I/O during typing.
+
+use std::ops::Range;
+use std::rc::Rc;
+
+use db_sql::{CompletionItem, CompletionKind, SchemaCatalog, Token, TokenKind, complete_tokens};
+use gpui::{
+    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+};
+use ui_kit::{SqlEditorState, ThemeTokens};
+
+/// Maximum number of suggestions rendered in the autocomplete popup.
+pub const MAX_POPUP_ITEMS: usize = 50;
+
+/// Live state of the contextual SQL autocomplete popup for one editor tab.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AutocompletePopupState {
+    pub open: bool,
+    pub items: Vec<CompletionItem>,
+    pub selected: usize,
+    pub replace_range: Range<usize>,
+    pub trigger_cursor: usize,
+}
+
+impl AutocompletePopupState {
+    /// Create a closed autocomplete popup state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// `true` when the popup is visible and has at least one suggestion.
+    pub fn is_open(&self) -> bool {
+        self.open && !self.items.is_empty()
+    }
+
+    /// Currently highlighted suggestion, if the popup is open.
+    pub fn selected_item(&self) -> Option<&CompletionItem> {
+        if !self.open {
+            return None;
+        }
+        self.items.get(self.selected)
+    }
+
+    /// Refresh completion items from the editor's cached tokens and an in-memory catalog.
+    ///
+    /// - Reuses `editor.merged_tokens()` (no full re-lexing, zero network I/O).
+    /// - Auto-opens when typing an identifier prefix or immediately after `.`.
+    /// - Opens unconditionally when `explicit == true` (e.g. `Ctrl+Space`), provided
+    ///   at least one suggestion matches.
+    /// - Closes cleanly whenever no items match.
+    pub fn refresh(
+        &mut self,
+        editor: &SqlEditorState,
+        catalog: &dyn SchemaCatalog,
+        explicit: bool,
+    ) {
+        let cursor_byte = editor.cursor_byte();
+        self.trigger_cursor = cursor_byte;
+
+        if !explicit && !editor.selection_range().is_empty() {
+            self.dismiss();
+            return;
+        }
+
+        let tokens = editor.merged_tokens();
+        let (replace_range, has_prefix, after_dot) = analyze_cursor(&tokens, cursor_byte);
+
+        if !explicit && !has_prefix && !after_dot {
+            self.dismiss();
+            return;
+        }
+
+        let mut items = complete_tokens(&tokens, cursor_byte, catalog);
+        items.truncate(MAX_POPUP_ITEMS);
+
+        if items.is_empty() {
+            self.dismiss();
+            return;
+        }
+
+        self.open = true;
+        self.items = items;
+        self.selected = 0;
+        self.replace_range = replace_range;
+    }
+
+    /// Move selection to the next item (wrapping around).
+    pub fn select_next(&mut self) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        self.selected = (self.selected + 1) % self.items.len();
+    }
+
+    /// Move selection to the previous item (wrapping around).
+    pub fn select_prev(&mut self) {
+        if self.items.is_empty() {
+            self.selected = 0;
+            return;
+        }
+        self.selected = if self.selected == 0 {
+            self.items.len() - 1
+        } else {
+            self.selected - 1
+        };
+    }
+
+    /// Close the popup and clear its suggestions.
+    pub fn dismiss(&mut self) {
+        self.open = false;
+        self.items.clear();
+        self.selected = 0;
+    }
+
+    /// Accept the currently selected suggestion into `editor`.
+    pub fn accept_selected(&mut self, editor: &mut SqlEditorState) -> bool {
+        self.accept_index(self.selected, editor)
+    }
+
+    /// Accept the suggestion at `index` into `editor`, replacing `replace_range`.
+    pub fn accept_index(&mut self, index: usize, editor: &mut SqlEditorState) -> bool {
+        if !self.open || index >= self.items.len() {
+            return false;
+        }
+        let label = self.items[index].label.clone();
+        let range = self.replace_range.clone();
+        editor.replace_byte_range(range, &label);
+        self.dismiss();
+        true
+    }
+}
+
+/// Inspect the merged token stream at `cursor_byte` to determine:
+/// - `replace_range`: byte span of the partial identifier immediately before the cursor
+/// - `has_prefix`: whether the cursor sits on a non-empty identifier/keyword prefix
+/// - `after_dot`: whether the cursor sits immediately after a `.` token
+fn analyze_cursor(tokens: &[Token], cursor_byte: usize) -> (Range<usize>, bool, bool) {
+    let mut replace_range = cursor_byte..cursor_byte;
+    let mut has_prefix = false;
+
+    if let Some(tok) = tokens
+        .iter()
+        .find(|t| t.start < cursor_byte && cursor_byte <= t.end)
+        && matches!(tok.kind, TokenKind::Ident | TokenKind::Keyword)
+    {
+        replace_range = tok.start..cursor_byte;
+        has_prefix = true;
+    }
+
+    let after_dot = tokens
+        .iter()
+        .rfind(|t| t.end <= replace_range.start)
+        .is_some_and(|t| t.kind == TokenKind::Dot && t.end == replace_range.start);
+
+    (replace_range, has_prefix, after_dot)
+}
+
+/// Short badge text for a [`CompletionKind`].
+pub const fn completion_kind_badge(kind: CompletionKind) -> &'static str {
+    match kind {
+        CompletionKind::Table => "TBL",
+        CompletionKind::Column => "COL",
+        CompletionKind::Schema => "SCH",
+        CompletionKind::Keyword => "KW",
+    }
+}
+
+/// Semantic accent color for a [`CompletionKind`].
+pub fn completion_kind_color(kind: CompletionKind, tokens: &ThemeTokens) -> Hsla {
+    match kind {
+        CompletionKind::Table => tokens.badge_table,
+        CompletionKind::Column => tokens.badge_column,
+        CompletionKind::Schema => tokens.badge_schema,
+        CompletionKind::Keyword => tokens.accent,
+    }
+}
+
+fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
+    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
+}
+
+/// Mouse-first GPUI renderer for the contextual autocomplete popup.
+///
+/// Clicking any suggestion invokes `on_accept(index, window, cx)`.
+pub fn render_autocomplete_popup(
+    state: &AutocompletePopupState,
+    tokens: &ThemeTokens,
+    on_accept: impl Fn(usize, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    if !state.is_open() {
+        return div().into_any_element();
+    }
+
+    let on_accept = Rc::new(on_accept);
+    let mut list = div()
+        .id("autocomplete-popup-list")
+        .flex()
+        .flex_col()
+        .max_h(px(260.0))
+        .overflow_y_scroll()
+        .py(px(4.0));
+
+    for (index, item) in state.items.iter().enumerate() {
+        let is_selected = index == state.selected;
+        let badge_label = completion_kind_badge(item.kind);
+        let badge_color = completion_kind_color(item.kind, tokens);
+        let row_bg = if is_selected {
+            tokens.bg_selected
+        } else {
+            tokens.bg_surface_elevated
+        };
+        let hover_bg = if is_selected {
+            tokens.bg_selected
+        } else {
+            tokens.bg_hover
+        };
+        let on_accept_row = Rc::clone(&on_accept);
+
+        let mut row = div()
+            .id(("autocomplete-item", index))
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(tokens.spacing_sm))
+            .h(px(tokens.row_height + 2.0))
+            .px(px(tokens.spacing_sm))
+            .mx(px(4.0))
+            .rounded(px(tokens.radius_sm))
+            .bg(row_bg)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hover_bg))
+            .on_click(move |_ev, window, cx| {
+                on_accept_row(index, window, cx);
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(px(tokens.spacing_sm))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(30.0))
+                            .py(px(1.0))
+                            .rounded(px(tokens.radius_sm))
+                            .bg(with_alpha(badge_color, 0.16))
+                            .border_1()
+                            .border_color(with_alpha(badge_color, 0.32))
+                            .font_family(tokens.font_mono.clone())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(badge_color)
+                            .child(badge_label),
+                    )
+                    .child(
+                        div()
+                            .font_family(tokens.font_mono.clone())
+                            .text_size(px(tokens.text_sm))
+                            .font_weight(if is_selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(tokens.text_primary)
+                            .child(SharedString::from(item.label.clone())),
+                    ),
+            );
+
+        if let Some(ref detail) = item.detail {
+            row = row.child(
+                div()
+                    .font_family(tokens.font_mono.clone())
+                    .text_size(px(tokens.text_xs))
+                    .text_color(tokens.text_muted)
+                    .child(SharedString::from(detail.clone())),
+            );
+        }
+
+        list = list.child(row);
+    }
+
+    div()
+        .id("autocomplete-popup")
+        .flex()
+        .flex_col()
+        .w(px(360.0))
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_surface_elevated)
+        .border_1()
+        .border_color(tokens.border_default)
+        .child(list)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .px(px(tokens.spacing_sm))
+                .py(px(4.0))
+                .border_t_1()
+                .border_color(tokens.border_subtle)
+                .font_family(tokens.font_sans.clone())
+                .text_size(px(tokens.text_xs))
+                .text_color(tokens.text_muted)
+                .child(format!("{} suggestion(s)", state.items.len()))
+                .child("Click or Enter to accept"),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use db_core::schema::{ColumnInfo, ObjectKind, SchemaCache, TableInfo, TablePrivileges};
+    use ui_kit::theme;
+
+    use super::*;
+    use crate::editor_tab::catalog::SchemaCacheCatalog;
+
+    fn sample_catalog() -> SchemaCacheCatalog {
+        let mut cache = SchemaCache::new();
+        cache.upsert_table(TableInfo {
+            schema: "public".into(),
+            name: "users".into(),
+            kind: ObjectKind::Table,
+            columns: vec![
+                ColumnInfo {
+                    name: "id".into(),
+                    data_type: "bigint".into(),
+                    nullable: false,
+                    default_expr: None,
+                    is_primary_key: true,
+                    ordinal: 1,
+                    privileges: None,
+                },
+                ColumnInfo {
+                    name: "email".into(),
+                    data_type: "text".into(),
+                    nullable: false,
+                    default_expr: None,
+                    is_primary_key: false,
+                    ordinal: 2,
+                    privileges: None,
+                },
+                ColumnInfo {
+                    name: "email_verified".into(),
+                    data_type: "boolean".into(),
+                    nullable: false,
+                    default_expr: None,
+                    is_primary_key: false,
+                    ordinal: 3,
+                    privileges: None,
+                },
+            ],
+            foreign_keys: Vec::new(),
+            privileges: TablePrivileges::all(),
+            estimated_rows: None,
+        });
+        cache.upsert_table(TableInfo {
+            schema: "public".into(),
+            name: "user_sessions".into(),
+            kind: ObjectKind::Table,
+            columns: vec![ColumnInfo {
+                name: "token".into(),
+                data_type: "text".into(),
+                nullable: false,
+                default_expr: None,
+                is_primary_key: true,
+                ordinal: 1,
+                privileges: None,
+            }],
+            foreign_keys: Vec::new(),
+            privileges: TablePrivileges::all(),
+            estimated_rows: None,
+        });
+        SchemaCacheCatalog::from_schema_cache(&cache)
+    }
+
+    #[test]
+    fn auto_opens_on_prefix_and_accepts_into_editor() {
+        let catalog = sample_catalog();
+        let mut editor = SqlEditorState::new_headless("SELECT * FROM use");
+        editor.set_cursor_byte(editor.len_bytes(), false);
+
+        let mut popup = AutocompletePopupState::new();
+        popup.refresh(&editor, &catalog, false);
+
+        assert!(popup.is_open());
+        assert_eq!(popup.replace_range, 14..17);
+        let labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["user_sessions", "users"]);
+
+        // Navigate down to `users` and accept it.
+        popup.select_next();
+        assert_eq!(popup.selected, 1);
+        assert!(popup.accept_selected(&mut editor));
+
+        assert!(!popup.is_open());
+        assert_eq!(editor.text(), "SELECT * FROM users");
+        assert_eq!(editor.cursor_byte(), "SELECT * FROM users".len());
+    }
+
+    #[test]
+    fn auto_opens_after_dot_for_alias_columns_and_replaces_prefix() {
+        let catalog = sample_catalog();
+        let sql = "SELECT u. FROM users u";
+        let dot_end = sql.find("u.").unwrap() + 2;
+        let mut editor = SqlEditorState::new_headless(sql);
+        editor.set_cursor_byte(dot_end, false);
+
+        let mut popup = AutocompletePopupState::new();
+        popup.refresh(&editor, &catalog, false);
+        assert!(popup.is_open());
+        assert_eq!(popup.replace_range, dot_end..dot_end);
+        assert_eq!(popup.items.len(), 3);
+
+        // Now type `em` after the dot and accept `email_verified`.
+        editor.insert_text("em");
+        popup.refresh(&editor, &catalog, false);
+        assert!(popup.is_open());
+        assert_eq!(popup.replace_range, dot_end..(dot_end + 2));
+        let labels: Vec<&str> = popup.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(labels, vec!["email", "email_verified"]);
+
+        assert!(popup.accept_index(1, &mut editor));
+        assert_eq!(editor.text(), "SELECT u.email_verified FROM users u");
+    }
+
+    #[test]
+    fn explicit_trigger_opens_after_whitespace_and_caps_at_max_items() {
+        let mut cache = SchemaCache::new();
+        cache.upsert_tables_batch((0..120).map(|i| TableInfo {
+            schema: "public".into(),
+            name: format!("t_{i:03}"),
+            kind: ObjectKind::Table,
+            columns: Vec::new(),
+            foreign_keys: Vec::new(),
+            privileges: TablePrivileges::all(),
+            estimated_rows: None,
+        }));
+        let catalog = SchemaCacheCatalog::from_schema_cache(&cache);
+
+        let mut editor = SqlEditorState::new_headless("SELECT * FROM ");
+        editor.set_cursor_byte(editor.len_bytes(), false);
+
+        let mut popup = AutocompletePopupState::new();
+        // Implicit refresh after whitespace stays closed.
+        popup.refresh(&editor, &catalog, false);
+        assert!(!popup.is_open());
+
+        // Explicit Ctrl+Space opens and caps at MAX_POPUP_ITEMS.
+        popup.refresh(&editor, &catalog, true);
+        assert!(popup.is_open());
+        assert_eq!(popup.items.len(), MAX_POPUP_ITEMS);
+        assert_eq!(popup.replace_range, editor.len_bytes()..editor.len_bytes());
+
+        // Wrap-around selection navigation works cleanly.
+        popup.select_prev();
+        assert_eq!(popup.selected, MAX_POPUP_ITEMS - 1);
+        popup.select_next();
+        assert_eq!(popup.selected, 0);
+
+        // Headless popup construction succeeds without panicking.
+        let tokens = theme();
+        let _el = render_autocomplete_popup(&popup, &tokens, |_, _, _| {});
+    }
+}

@@ -2511,6 +2511,7 @@ dependencies = [
  "async-channel 2.5.0",
  "db-core",
  "db-pg",
+ "db-sql",
  "gpui",
  "serde",
  "serde_json",
@@ -5261,7 +5262,10 @@ dependencies = [
 name = "ui-kit"
 version = "0.1.0"
 dependencies = [
+ "db-core",
+ "db-sql",
  "gpui",
+ "ropey",
 ]
 
 [[package]]

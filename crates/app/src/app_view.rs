@@ -6,20 +6,30 @@
 //!   that records `cold_start_ms`, steps profiles with `Q3` `ProfileInput::AppStart`,
 //!   and dispatches `RuntimeCommand::LoadProfiles` asynchronously to the Tokio thread.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use db_core::connection::{ConnOwner, ProfileEffect, ProfileState};
+use db_core::connection::{ConnOwner, ProfileEffect, ProfileState, SessionId};
 use db_core::driver::SslMode;
-use db_core::schema::{DatabaseInfo, ObjectKind, TablePrivileges};
+use db_core::schema::{DatabaseInfo, ObjectKind, SchemaCache, TablePrivileges};
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ThemeTokens, TreeAction, VirtualTreeElement, VirtualTreeState, theme};
+use ui_kit::{
+    SqlEditorAction, SqlEditorElement, SqlEditorState, ThemeTokens, TreeAction,
+    VirtualTreeElement, VirtualTreeState, theme,
+};
 
 use crate::credentials::{CredentialStore, default_credential_store};
+use crate::editor_tab::{
+    ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction, RunScope,
+    SchemaCacheCatalog, SqlFileBindings, render_autocomplete_popup,
+    render_connection_picker_banner, render_editor_toolbar, render_result_tabs_panel,
+    render_unsafe_dml_dialog,
+};
 use crate::profiles::{
     ConnectionProfile, PasswordPolicy, ProfileRuntimeState, ProfileStore, generate_profile_id,
 };
@@ -34,12 +44,31 @@ enum ActiveField {
     None,
     SchemaFilter,
     PromptPassword,
+    SqlFilePath,
     FormName,
     FormHost,
     FormPort,
     FormDatabase,
     FormUsername,
     FormPassword,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MainViewMode {
+    SqlEditor,
+    DdlViewer,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilePathDialogMode {
+    Open,
+    Save,
+}
+
+#[derive(Debug, Clone)]
+struct FilePathDialogState {
+    mode: FilePathDialogMode,
+    path: String,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +194,13 @@ pub struct InvokeDbView {
     password_prompt: Option<PasswordPromptState>,
     ddl_viewer: Option<DdlViewerState>,
 
+    main_mode: MainViewMode,
+    editor_tabs: Vec<EditorTab>,
+    active_editor_tab: usize,
+    next_editor_tab_id: u64,
+    file_bindings: SqlFileBindings,
+    file_dialog: Option<FilePathDialogState>,
+
     status_message: String,
 }
 
@@ -210,6 +246,11 @@ impl InvokeDbView {
 
         let tree_state = cx.new(|_| VirtualTreeState::new());
         let focus_handle = cx.focus_handle();
+        let initial_editor = cx.new(|cx| SqlEditorState::new(cx.focus_handle(), ""));
+        let initial_tab = EditorTab::new(
+            EditorTabCore::new(EditorTabId(1), "Query 1", None),
+            initial_editor,
+        );
 
         Self {
             app_start,
@@ -227,6 +268,12 @@ impl InvokeDbView {
             profile_form: None,
             password_prompt: None,
             ddl_viewer: None,
+            main_mode: MainViewMode::SqlEditor,
+            editor_tabs: vec![initial_tab],
+            active_editor_tab: 0,
+            next_editor_tab_id: 2,
+            file_bindings: SqlFileBindings::new(),
+            file_dialog: None,
             status_message: "Ready — no auto-connect on startup".into(),
         }
     }
@@ -246,6 +293,7 @@ impl InvokeDbView {
         }
 
         let _ = self.runtime.try_send(RuntimeCommand::LoadProfiles);
+        let _ = self.runtime.try_send(RuntimeCommand::LoadFileBindings);
         self.status_message = format!("Ready ({elapsed:.1} ms cold start)");
         cx.notify();
     }
@@ -327,7 +375,15 @@ impl InvokeDbView {
                     self.status_message =
                         format!("Connected to {name} in {elapsed_ms:.1} ms — loading catalog...");
                 }
-                self.active_profile_id = Some(profile_id);
+                self.active_profile_id = Some(profile_id.clone());
+                // Auto-bind initial empty SQL tab if it has no connection yet.
+                if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab)
+                    && tab.core.profile_id.is_none()
+                    && tab.core.file_path.is_none()
+                {
+                    tab.core.profile_id = Some(profile_id);
+                }
+                self.sync_editor_schema_caches(cx);
                 self.rebuild_schema_tree(cx);
             }
             RuntimeEvent::ProfileConnectFailed { profile_id, error } => {
@@ -425,6 +481,7 @@ impl InvokeDbView {
                 if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
                     self.rebuild_schema_tree(cx);
                 }
+                self.sync_editor_schema_caches(cx);
             }
             RuntimeEvent::MetadataError { profile_id, error } => {
                 if let Some(rt) = self.profile_mut(&profile_id) {
@@ -473,6 +530,110 @@ impl InvokeDbView {
                     viewer.error = Some(error.clone());
                 }
                 self.status_message = format!("DDL error ({schema}.{object_name}): {error}");
+            }
+            RuntimeEvent::FileBindingsLoaded(bindings) => {
+                self.file_bindings = bindings;
+            }
+            RuntimeEvent::FileBindingsSaved => {}
+            RuntimeEvent::FileBindingsError { error } => {
+                self.status_message = format!("SQL file bindings error: {error}");
+            }
+            RuntimeEvent::SqlFileOpened {
+                tab_id,
+                path,
+                content,
+            } => {
+                if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                    let bindings = self.file_bindings.clone();
+                    let title_before = path.display().to_string();
+                    tab.editor.update(cx, |editor, cx| {
+                        tab.core.open_file_loaded(editor, path, content, &bindings);
+                        cx.notify();
+                    });
+                    self.status_message = format!("Opened {title_before}");
+                    self.sync_editor_schema_caches(cx);
+                }
+            }
+            RuntimeEvent::SqlFileSaved { tab_id, path } => {
+                let mut bindings_changed = false;
+                if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                    let display = path.display().to_string();
+                    tab.editor.update(cx, |editor, cx| {
+                        bindings_changed =
+                            tab.core.mark_file_saved(editor, path, &mut self.file_bindings);
+                        cx.notify();
+                    });
+                    self.status_message = format!("Saved {display}");
+                }
+                if bindings_changed {
+                    let _ = self
+                        .runtime
+                        .try_send(RuntimeCommand::SaveFileBindings(self.file_bindings.clone()));
+                }
+            }
+            RuntimeEvent::SqlFileError { tab_id: _, error } => {
+                self.status_message = error;
+            }
+            RuntimeEvent::TabSessionOpened { tab_id, profile_id } => {
+                if let Some(rt) = self.profile_mut(&profile_id) {
+                    let _ = rt.open_tab_session(SessionId(tab_id));
+                }
+            }
+            RuntimeEvent::TabSessionClosed { tab_id, profile_id } => {
+                if let Some(rt) = self.profile_mut(&profile_id) {
+                    let _ = rt.close_tab_session(SessionId(tab_id));
+                }
+            }
+            RuntimeEvent::QuerySchema {
+                tab_id,
+                result_tab_id,
+                columns,
+            } => {
+                if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                    tab.core.on_query_schema(result_tab_id, columns);
+                }
+            }
+            RuntimeEvent::QueryPage {
+                tab_id,
+                result_tab_id,
+                page,
+                eof,
+                elapsed_ms,
+            } => {
+                if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                    tab.core
+                        .on_query_page(result_tab_id, page, eof, Some(elapsed_ms));
+                }
+            }
+            RuntimeEvent::QueryAffectedRows {
+                tab_id,
+                result_tab_id,
+                affected_rows,
+                elapsed_ms,
+            } => {
+                if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                    tab.core
+                        .on_query_affected_rows(result_tab_id, affected_rows, Some(elapsed_ms));
+                }
+            }
+            RuntimeEvent::QueryError {
+                tab_id,
+                result_tab_id,
+                error,
+            } => {
+                if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                    tab.core.on_query_error(result_tab_id, error.clone());
+                }
+                self.status_message = format!("Query error: {error}");
+            }
+            RuntimeEvent::QueryCancelled {
+                tab_id,
+                result_tab_id,
+            } => {
+                if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                    tab.core.on_query_cancelled(result_tab_id);
+                }
+                self.status_message = "Query cancelled".into();
             }
         }
     }
@@ -813,6 +974,7 @@ impl InvokeDbView {
         kind: ObjectKind,
         cx: &mut Context<Self>,
     ) {
+        self.main_mode = MainViewMode::DdlViewer;
         self.ddl_viewer = Some(DdlViewerState {
             profile_id: profile_id.to_string(),
             schema: schema.clone(),
@@ -831,6 +993,335 @@ impl InvokeDbView {
         });
         self.status_message = format!("Loading DDL for {schema}.{object_name}...");
         cx.notify();
+    }
+
+    fn sync_editor_schema_caches(&mut self, cx: &mut Context<Self>) {
+        let mut caches: std::collections::HashMap<String, Arc<SchemaCache>> =
+            std::collections::HashMap::new();
+        for rt in &self.profiles {
+            if rt.is_connected() || rt.schema_cache.table_count() > 0 {
+                caches.insert(rt.profile.id.clone(), Arc::new(rt.schema_cache.clone()));
+            }
+        }
+        for tab in &self.editor_tabs {
+            let cache = tab
+                .core
+                .profile_id
+                .as_ref()
+                .and_then(|pid| caches.get(pid).cloned());
+            tab.editor.update(cx, |editor, cx| {
+                editor.set_schema_cache(cache);
+                cx.notify();
+            });
+        }
+    }
+
+    fn open_new_editor_tab(&mut self, cx: &mut Context<Self>) {
+        let id = EditorTabId(self.next_editor_tab_id);
+        self.next_editor_tab_id += 1;
+        let title = format!("Query {}", id.0);
+        let bound = self.active_profile_id.clone();
+        let editor = cx.new(|cx| SqlEditorState::new(cx.focus_handle(), ""));
+        self.editor_tabs
+            .push(EditorTab::new(EditorTabCore::new(id, title, bound), editor));
+        self.active_editor_tab = self.editor_tabs.len() - 1;
+        self.main_mode = MainViewMode::SqlEditor;
+        self.sync_editor_schema_caches(cx);
+        cx.notify();
+    }
+
+    fn close_editor_tab(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.editor_tabs.len() <= 1 || index >= self.editor_tabs.len() {
+            return;
+        }
+        let removed = self.editor_tabs.remove(index);
+        let _ = self.runtime.try_send(RuntimeCommand::CloseTabSession {
+            tab_id: removed.core.id.0,
+        });
+        if self.active_editor_tab >= self.editor_tabs.len() {
+            self.active_editor_tab = self.editor_tabs.len().saturating_sub(1);
+        }
+        cx.notify();
+    }
+
+    fn catalog_for_profile(&self, profile_id: Option<&str>) -> SchemaCacheCatalog {
+        profile_id
+            .and_then(|pid| self.profiles.iter().find(|p| p.profile.id == pid))
+            .map(|rt| SchemaCacheCatalog::from_schema_cache(&rt.schema_cache))
+            .unwrap_or_default()
+    }
+
+    fn refresh_active_autocomplete(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
+            return;
+        };
+        let catalog = self.catalog_for_profile(tab.core.profile_id.as_deref());
+        let editor_entity = tab.editor.clone();
+        if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+            let editor_ref = editor_entity.read(cx);
+            tab.core.autocomplete.refresh(editor_ref, &catalog, explicit);
+        }
+        cx.notify();
+    }
+
+    fn accept_active_autocomplete(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
+            return;
+        };
+        let editor_entity = tab.editor.clone();
+        editor_entity.update(cx, |editor, cx| {
+            tab.core.autocomplete.accept_index(index, editor);
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    fn format_active_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
+            return;
+        };
+        let editor_entity = tab.editor.clone();
+        editor_entity.update(cx, |editor, cx| {
+            tab.core.format_document(editor);
+            cx.notify();
+        });
+        if let Some(msg) = tab.core.status_message.clone() {
+            self.status_message = msg;
+        }
+        cx.notify();
+    }
+
+    fn run_active_editor(&mut self, scope: RunScope, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
+            return;
+        };
+        let editor_entity = tab.editor.clone();
+        let dispatch = {
+            let editor_ref = editor_entity.read(cx);
+            self.editor_tabs[self.active_editor_tab]
+                .core
+                .start_execution(editor_ref, scope)
+        };
+        if let Some(statements) = dispatch {
+            self.dispatch_editor_statements(statements, cx);
+        } else if let Some(msg) = self.editor_tabs[self.active_editor_tab]
+            .core
+            .status_message
+            .clone()
+        {
+            self.status_message = msg;
+        }
+        cx.notify();
+    }
+
+    fn confirm_unsafe_dml(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
+            return;
+        };
+        if let Some(statements) = tab.core.confirm_unsafe_execution() {
+            self.dispatch_editor_statements(statements, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_unsafe_dml(&mut self, cx: &mut Context<Self>) {
+        if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+            tab.core.cancel_unsafe_execution();
+            if let Some(msg) = tab.core.status_message.clone() {
+                self.status_message = msg;
+            }
+        }
+        cx.notify();
+    }
+
+    fn dispatch_editor_statements(
+        &mut self,
+        statements: Vec<(u64, String)>,
+        _cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
+            return;
+        };
+        let tab_id = tab.core.id.0;
+        let Some(profile_id) = tab.core.profile_id.clone() else {
+            tab.core.needs_connection_picker = true;
+            for (rtid, _) in &statements {
+                tab.core
+                    .on_query_error(*rtid, "Select a connection profile before running SQL".into());
+            }
+            self.status_message = "Select a connection for this SQL tab first".into();
+            return;
+        };
+        let Some(profile) = self
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == profile_id)
+            .map(|rt| rt.profile.clone())
+        else {
+            for (rtid, _) in &statements {
+                tab.core
+                    .on_query_error(*rtid, format!("Connection profile '{profile_id}' not found"));
+            }
+            self.status_message = "Bound connection profile no longer exists".into();
+            return;
+        };
+
+        let stmt_count = statements.len();
+        let _ = self.runtime.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id,
+            profile_id,
+            config: profile.config,
+            prompt_password: None,
+            policy: profile.password_policy,
+            statements,
+        });
+        self.status_message = format!("Executing {stmt_count} statement(s)...");
+    }
+
+    fn bind_active_tab_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
+        let mut bindings_changed = false;
+        if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+            bindings_changed = tab.core.bind_profile(profile_id, &mut self.file_bindings);
+        }
+        if bindings_changed {
+            let _ = self
+                .runtime
+                .try_send(RuntimeCommand::SaveFileBindings(self.file_bindings.clone()));
+        }
+        self.sync_editor_schema_caches(cx);
+        cx.notify();
+    }
+
+    fn open_file_dialog(
+        &mut self,
+        mode: FilePathDialogMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let default_path = self
+            .editor_tabs
+            .get(self.active_editor_tab)
+            .and_then(|t| t.core.file_path.as_ref())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.file_dialog = Some(FilePathDialogState {
+            mode,
+            path: default_path,
+        });
+        self.active_field = ActiveField::SqlFilePath;
+        window.focus(&self.focus_handle);
+        cx.notify();
+    }
+
+    fn save_active_sql_or_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
+            return;
+        };
+        if let Some(path) = tab.core.file_path.clone() {
+            let content = tab.editor.read(cx).text();
+            let _ = self.runtime.try_send(RuntimeCommand::SaveSqlFile {
+                tab_id: tab.core.id.0,
+                path,
+                content,
+            });
+            self.status_message = "Saving .sql file...".into();
+            cx.notify();
+        } else {
+            self.open_file_dialog(FilePathDialogMode::Save, window, cx);
+        }
+    }
+
+    fn submit_file_dialog(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = self.file_dialog.clone() else {
+            return;
+        };
+        let raw = dialog.path.trim();
+        if raw.is_empty() {
+            self.status_message = "Enter a .sql file path".into();
+            cx.notify();
+            return;
+        }
+        let path = PathBuf::from(raw);
+        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
+            return;
+        };
+        let tab_id = tab.core.id.0;
+        match dialog.mode {
+            FilePathDialogMode::Open => {
+                let _ = self
+                    .runtime
+                    .try_send(RuntimeCommand::OpenSqlFile { tab_id, path });
+                self.status_message = format!("Opening {raw}...");
+            }
+            FilePathDialogMode::Save => {
+                let content = tab.editor.read(cx).text();
+                let _ = self.runtime.try_send(RuntimeCommand::SaveSqlFile {
+                    tab_id,
+                    path,
+                    content,
+                });
+                self.status_message = format!("Saving {raw}...");
+            }
+        }
+        self.file_dialog = None;
+        self.active_field = ActiveField::None;
+        cx.notify();
+    }
+
+    fn handle_editor_action(
+        &mut self,
+        action: SqlEditorAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.active_field = ActiveField::None;
+        match action {
+            SqlEditorAction::TextChanged => {
+                self.refresh_active_autocomplete(false, cx);
+            }
+            SqlEditorAction::TriggerAutocomplete => {
+                self.refresh_active_autocomplete(true, cx);
+            }
+            SqlEditorAction::CursorMoved => {
+                if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+                    tab.core.autocomplete.dismiss();
+                }
+                cx.notify();
+            }
+            SqlEditorAction::RunAtCursor => {
+                self.run_active_editor(RunScope::AtCursor, cx);
+            }
+            SqlEditorAction::FormatDocument => {
+                self.format_active_editor(cx);
+            }
+            SqlEditorAction::SaveFile => {
+                self.save_active_sql_or_prompt(window, cx);
+            }
+        }
+    }
+
+    fn handle_toolbar_action(
+        &mut self,
+        action: EditorToolbarAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            EditorToolbarAction::RunAtCursor => self.run_active_editor(RunScope::AtCursor, cx),
+            EditorToolbarAction::RunSelection => self.run_active_editor(RunScope::Selection, cx),
+            EditorToolbarAction::RunAll => self.run_active_editor(RunScope::All, cx),
+            EditorToolbarAction::FormatSql => self.format_active_editor(cx),
+            EditorToolbarAction::OpenFile => {
+                self.open_file_dialog(FilePathDialogMode::Open, window, cx)
+            }
+            EditorToolbarAction::SaveFile => self.save_active_sql_or_prompt(window, cx),
+            EditorToolbarAction::PickConnection => {
+                if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+                    tab.core.needs_connection_picker = !tab.core.needs_connection_picker;
+                }
+                cx.notify();
+            }
+        }
     }
 
     fn refresh_current_ddl(&mut self, cx: &mut Context<Self>) {
@@ -859,6 +1350,7 @@ impl InvokeDbView {
             ActiveField::None => None,
             ActiveField::SchemaFilter => Some(&mut self.schema_filter),
             ActiveField::PromptPassword => self.password_prompt.as_mut().map(|p| &mut p.password),
+            ActiveField::SqlFilePath => self.file_dialog.as_mut().map(|d| &mut d.path),
             ActiveField::FormName => self.profile_form.as_mut().map(|f| &mut f.name),
             ActiveField::FormHost => self.profile_form.as_mut().map(|f| &mut f.host),
             ActiveField::FormPort => self.profile_form.as_mut().map(|f| &mut f.port),
@@ -878,7 +1370,9 @@ impl InvokeDbView {
 
         match key {
             "escape" => {
-                if self.password_prompt.is_some() {
+                if self.file_dialog.is_some() {
+                    self.file_dialog = None;
+                } else if self.password_prompt.is_some() {
                     self.password_prompt = None;
                 } else if self.profile_form.is_some() {
                     self.profile_form = None;
@@ -891,7 +1385,9 @@ impl InvokeDbView {
                 return;
             }
             "enter" => {
-                if self.active_field == ActiveField::PromptPassword {
+                if self.active_field == ActiveField::SqlFilePath {
+                    self.submit_file_dialog(cx);
+                } else if self.active_field == ActiveField::PromptPassword {
                     self.submit_password_prompt(cx);
                 } else if matches!(
                     self.active_field,
@@ -1162,6 +1658,15 @@ impl InvokeDbView {
                             .text_color(t.text_muted)
                             .child(cold_pill),
                     )
+                    .child(self.render_button(
+                        "btn-new-sql-tab",
+                        "+ New SQL",
+                        t.bg_surface_elevated,
+                        t.bg_hover,
+                        t.text_primary,
+                        |this, _window, cx| this.open_new_editor_tab(cx),
+                        cx,
+                    ))
                     .child(self.render_button(
                         "btn-new-connection",
                         "+ New Connection",
@@ -1801,43 +2306,314 @@ impl InvokeDbView {
             .child(label)
     }
 
+    fn render_file_path_bar(&self, dialog: &FilePathDialogState, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.tokens;
+        let action_label = match dialog.mode {
+            FilePathDialogMode::Open => "Open",
+            FilePathDialogMode::Save => "Save",
+        };
+        let prompt_label = match dialog.mode {
+            FilePathDialogMode::Open => "Open .sql path:",
+            FilePathDialogMode::Save => "Save .sql path:",
+        };
+        div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(t.spacing_sm))
+            .px(px(t.spacing_md))
+            .py(px(t.spacing_xs + 2.0))
+            .bg(t.bg_surface_elevated)
+            .border_b_1()
+            .border_color(t.border_default)
+            .child(
+                div()
+                    .text_size(px(t.text_xs))
+                    .text_color(t.text_secondary)
+                    .child(prompt_label),
+            )
+            .child(
+                div().flex_1().child(self.render_input_field(
+                    "input-sql-file-path",
+                    "",
+                    &dialog.path,
+                    "path/to/query.sql",
+                    false,
+                    ActiveField::SqlFilePath,
+                    cx,
+                )),
+            )
+            .child(self.render_button(
+                "btn-sql-file-confirm",
+                action_label,
+                t.accent,
+                t.accent_hover,
+                t.text_primary,
+                |this, _window, cx| this.submit_file_dialog(cx),
+                cx,
+            ))
+            .child(self.render_button(
+                "btn-sql-file-cancel",
+                "Cancel",
+                t.bg_surface,
+                t.bg_hover,
+                t.text_secondary,
+                |this, _window, cx| {
+                    this.file_dialog = None;
+                    this.active_field = ActiveField::None;
+                    cx.notify();
+                },
+                cx,
+            ))
+    }
+
+    fn render_sql_editor_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = &self.tokens;
+        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
+            return div().flex_1().bg(t.bg_app).into_any_element();
+        };
+
+        // Editor tab strip
+        let mut tab_bar = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(2.0))
+            .h(px(30.0))
+            .px(px(t.spacing_sm))
+            .bg(t.bg_sidebar)
+            .border_b_1()
+            .border_color(t.border_subtle);
+
+        for (idx, item) in self.editor_tabs.iter().enumerate() {
+            let is_active = idx == self.active_editor_tab;
+            let dirty = item.editor.read(cx).is_dirty();
+            let title = if dirty {
+                format!("{} •", item.core.title)
+            } else {
+                item.core.title.clone()
+            };
+            let bg = if is_active { t.bg_app } else { t.bg_sidebar };
+            let text_col = if is_active {
+                t.text_primary
+            } else {
+                t.text_muted
+            };
+            let can_close = self.editor_tabs.len() > 1;
+            let mut pill = div()
+                .id(("sql-tab", item.core.id.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.0))
+                .h(px(26.0))
+                .px(px(10.0))
+                .rounded_t(px(t.radius_sm))
+                .bg(bg)
+                .text_size(px(t.text_xs))
+                .text_color(text_col)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _ev, _window, cx| {
+                        this.active_editor_tab = idx;
+                        this.main_mode = MainViewMode::SqlEditor;
+                        cx.notify();
+                    }),
+                )
+                .child(title);
+            if can_close {
+                pill = pill.child(
+                    div()
+                        .id(("sql-tab-close", item.core.id.0))
+                        .px(px(3.0))
+                        .text_color(t.text_muted)
+                        .hover(|s| s.text_color(t.text_primary))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _ev, _window, cx| {
+                                this.close_editor_tab(idx, cx);
+                            }),
+                        )
+                        .child("×"),
+                );
+            }
+            tab_bar = tab_bar.child(pill);
+        }
+
+        if self.ddl_viewer.is_some() {
+            tab_bar = tab_bar.child(div().ml_auto().child(self.render_button(
+                "btn-switch-ddl",
+                "View DDL",
+                t.bg_surface_elevated,
+                t.bg_hover,
+                t.text_secondary,
+                |this, _window, cx| {
+                    this.main_mode = MainViewMode::DdlViewer;
+                    cx.notify();
+                },
+                cx,
+            )));
+        }
+
+        let editor_read = tab.editor.read(cx);
+        let has_selection = !editor_read.selection_range().is_empty();
+        let is_dirty = editor_read.is_dirty();
+        let cursor_pos = editor_read.cursor_screen_position();
+
+        let bound_label = tab.core.profile_id.as_deref().and_then(|pid| {
+            self.profiles
+                .iter()
+                .find(|p| p.profile.id == pid)
+                .map(|p| p.profile.name.as_str())
+        });
+
+        let view_for_toolbar = cx.entity().clone();
+        let toolbar = render_editor_toolbar(
+            &tab.core,
+            bound_label,
+            has_selection,
+            is_dirty,
+            t,
+            move |action, window, cx| {
+                view_for_toolbar.update(cx, |this, cx| {
+                    this.handle_toolbar_action(action, window, cx);
+                });
+            },
+        );
+
+        let conn_options: Vec<ConnectionOption> = self
+            .profiles
+            .iter()
+            .map(|rt| ConnectionOption {
+                id: rt.profile.id.clone(),
+                label: rt.profile.name.clone(),
+                connected: rt.is_connected(),
+            })
+            .collect();
+        let view_for_picker = cx.entity().clone();
+        let conn_banner = render_connection_picker_banner(
+            &tab.core,
+            &conn_options,
+            t,
+            move |pid, _window, cx| {
+                view_for_picker.update(cx, |this, cx| {
+                    this.bind_active_tab_profile(pid, cx);
+                });
+            },
+        );
+
+        let view_for_editor = cx.entity().clone();
+        let editor_el = SqlEditorElement::new(
+            ("sql-editor", tab.core.id.0),
+            tab.editor.clone(),
+            move |action, window, cx| {
+                view_for_editor.update(cx, |this, cx| {
+                    this.handle_editor_action(action, window, cx);
+                });
+            },
+        );
+
+        let mut editor_pane = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .min_h(px(180.0))
+            .w_full()
+            .bg(t.bg_app)
+            .child(editor_el);
+
+        if tab.core.autocomplete.is_open() {
+            let view_for_ac = cx.entity().clone();
+            let popup = render_autocomplete_popup(
+                &tab.core.autocomplete,
+                t,
+                move |idx, _window, cx| {
+                    view_for_ac.update(cx, |this, cx| {
+                        this.accept_active_autocomplete(idx, cx);
+                    });
+                },
+            );
+            let popup_top = cursor_pos.map_or(px(36.0), |p| px((f32::from(p.y) + 22.0).max(24.0)));
+            let popup_left = cursor_pos.map_or(px(64.0), |p| px(f32::from(p.x).max(48.0)));
+            editor_pane = editor_pane.child(
+                div()
+                    .absolute()
+                    .top(popup_top)
+                    .left(popup_left)
+                    .child(popup),
+            );
+        }
+
+        let view_for_results = cx.entity().clone();
+        let results_panel = render_result_tabs_panel(&tab.core, t, move |idx, _window, cx| {
+            view_for_results.update(cx, |this, cx| {
+                if let Some(tab) = this.editor_tabs.get_mut(this.active_editor_tab) {
+                    tab.core.select_result_tab(idx);
+                }
+                cx.notify();
+            });
+        });
+
+        let mut workspace = div()
+            .relative()
+            .flex()
+            .flex_1()
+            .flex_col()
+            .min_w(px(0.0))
+            .h_full()
+            .bg(t.bg_app)
+            .child(tab_bar)
+            .child(toolbar)
+            .when_some(self.file_dialog.as_ref(), |col, dialog| {
+                col.child(self.render_file_path_bar(dialog, cx))
+            })
+            .child(conn_banner)
+            .child(editor_pane)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .h(px(240.0))
+                    .w_full()
+                    .child(results_panel),
+            );
+
+        if let Some(ref unsafe_dialog) = tab.core.pending_unsafe_confirm {
+            let view_confirm = cx.entity().clone();
+            let view_cancel = cx.entity().clone();
+            let modal = render_unsafe_dml_dialog(
+                unsafe_dialog,
+                t,
+                move |_window, cx| {
+                    view_confirm.update(cx, |this, cx| this.confirm_unsafe_dml(cx));
+                },
+                move |_window, cx| {
+                    view_cancel.update(cx, |this, cx| this.cancel_unsafe_dml(cx));
+                },
+            );
+            workspace = workspace.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+                    .child(modal),
+            );
+        }
+
+        workspace.into_any_element()
+    }
+
     fn render_main_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.main_mode == MainViewMode::SqlEditor || self.ddl_viewer.is_none() {
+            return self.render_sql_editor_workspace(cx).into_any_element();
+        }
         let t = &self.tokens;
         let Some(ref viewer) = self.ddl_viewer else {
-            let connected = self.active_profile().is_some_and(ProfileRuntimeState::is_connected);
-            let title = if connected {
-                "Select an object in the Schema Browser"
-            } else {
-                "Welcome to Invoke DB"
-            };
-            let subtitle = if connected {
-                "Click any table, view, materialized view, or function to inspect its DDL and privileges."
-            } else {
-                "Create or select a PostgreSQL profile on the left and click Connect. No automatic connections are opened on startup."
-            };
-            return div()
-                .flex()
-                .flex_1()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(t.spacing_sm))
-                .p(px(t.spacing_lg))
-                .bg(t.bg_app)
-                .child(
-                    div()
-                        .text_size(px(t.text_lg))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_primary)
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.text_sm))
-                        .text_color(t.text_muted)
-                        .child(subtitle),
-                )
-                .into_any_element();
+            return self.render_sql_editor_workspace(cx).into_any_element();
         };
 
         let privileges: Option<TablePrivileges> = self
@@ -1905,6 +2681,18 @@ impl InvokeDbView {
                             .child(format!("{ms:.1} ms")),
                     )
                 })
+                .child(self.render_button(
+                    "btn-back-to-editor",
+                    "← SQL Editor",
+                    t.bg_surface_elevated,
+                    t.bg_hover,
+                    t.text_secondary,
+                    |this, _window, cx| {
+                        this.main_mode = MainViewMode::SqlEditor;
+                        cx.notify();
+                    },
+                    cx,
+                ))
                 .child(self.render_button(
                     "btn-refresh-ddl",
                     "Refresh DDL",
@@ -2077,7 +2865,7 @@ impl Render for InvokeDbView {
                     .child(
                         div()
                             .text_color(t.text_muted)
-                            .child("PostgreSQL · Phase 1"),
+                            .child("PostgreSQL · Phase 2"),
                     ),
             )
     }

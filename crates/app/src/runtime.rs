@@ -7,16 +7,21 @@
 //! via `ev_rx.recv().await`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
-use db_core::driver::{ConnectionConfig, Credentials, DbDriver, MetadataSession};
+use db_core::driver::{ConnectionConfig, Credentials, DbDriver, DbError, DbSession, MetadataSession};
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaInfo, TableInfo};
-use db_pg::PgDriver;
+use db_core::storage::{ColumnMeta, ResultPage};
+use db_pg::{INITIAL_PAGE_ROWS, PgDriver};
 
 use crate::credentials::CredentialStore;
+use crate::editor_tab::{
+    SqlFileBindingStore, SqlFileBindings, read_sql_file, write_sql_file,
+};
 use crate::profiles::{ConnectionProfile, PasswordPolicy, ProfileStore};
 
 /// Bounded capacity for UI -> Tokio commands.
@@ -55,6 +60,28 @@ pub enum RuntimeCommand {
     },
     DisconnectProfile {
         profile_id: String,
+    },
+    LoadFileBindings,
+    SaveFileBindings(SqlFileBindings),
+    OpenSqlFile {
+        tab_id: u64,
+        path: PathBuf,
+    },
+    SaveSqlFile {
+        tab_id: u64,
+        path: PathBuf,
+        content: String,
+    },
+    ExecuteStatements {
+        tab_id: u64,
+        profile_id: String,
+        config: ConnectionConfig,
+        prompt_password: Option<String>,
+        policy: PasswordPolicy,
+        statements: Vec<(u64, String)>,
+    },
+    CloseTabSession {
+        tab_id: u64,
     },
     Shutdown,
 }
@@ -123,6 +150,59 @@ pub enum RuntimeEvent {
         schema: String,
         object_name: String,
         error: String,
+    },
+    FileBindingsLoaded(SqlFileBindings),
+    FileBindingsSaved,
+    FileBindingsError {
+        error: String,
+    },
+    SqlFileOpened {
+        tab_id: u64,
+        path: PathBuf,
+        content: String,
+    },
+    SqlFileSaved {
+        tab_id: u64,
+        path: PathBuf,
+    },
+    SqlFileError {
+        tab_id: u64,
+        error: String,
+    },
+    TabSessionOpened {
+        tab_id: u64,
+        profile_id: String,
+    },
+    TabSessionClosed {
+        tab_id: u64,
+        profile_id: String,
+    },
+    QuerySchema {
+        tab_id: u64,
+        result_tab_id: u64,
+        columns: Vec<ColumnMeta>,
+    },
+    QueryPage {
+        tab_id: u64,
+        result_tab_id: u64,
+        page: ResultPage,
+        eof: bool,
+        elapsed_ms: f64,
+    },
+    QueryAffectedRows {
+        tab_id: u64,
+        result_tab_id: u64,
+        affected_rows: u64,
+        elapsed_ms: f64,
+    },
+    QueryError {
+        tab_id: u64,
+        result_tab_id: u64,
+        error: String,
+    },
+    QueryCancelled {
+        tab_id: u64,
+        result_tab_id: u64,
     },
 }
 
@@ -208,7 +288,11 @@ async fn worker_main(
     profile_store: ProfileStore,
     driver: Arc<dyn DbDriver>,
 ) {
+    let binding_store = SqlFileBindingStore::with_path(
+        profile_store.path().with_file_name("sql_file_bindings.json"),
+    );
     let mut metadata_sessions: HashMap<String, Box<dyn MetadataSession>> = HashMap::new();
+    let mut tab_sessions: HashMap<u64, (String, Box<dyn DbSession>)> = HashMap::new();
 
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
@@ -513,7 +597,266 @@ async fn worker_main(
                     break;
                 }
             }
+            RuntimeCommand::LoadFileBindings => {
+                let ev = match binding_store.load() {
+                    Ok(bindings) => RuntimeEvent::FileBindingsLoaded(bindings),
+                    Err(err) => RuntimeEvent::FileBindingsError {
+                        error: err.to_string(),
+                    },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
+            RuntimeCommand::SaveFileBindings(bindings) => {
+                let ev = match binding_store.save(&bindings) {
+                    Ok(()) => RuntimeEvent::FileBindingsSaved,
+                    Err(err) => RuntimeEvent::FileBindingsError {
+                        error: err.to_string(),
+                    },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
+            RuntimeCommand::OpenSqlFile { tab_id, path } => {
+                let ev = match read_sql_file(&path) {
+                    Ok(content) => RuntimeEvent::SqlFileOpened {
+                        tab_id,
+                        path,
+                        content,
+                    },
+                    Err(err) => RuntimeEvent::SqlFileError {
+                        tab_id,
+                        error: format!("Failed to open {}: {err}", path.display()),
+                    },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
+            RuntimeCommand::SaveSqlFile {
+                tab_id,
+                path,
+                content,
+            } => {
+                let ev = match write_sql_file(&path, &content) {
+                    Ok(()) => RuntimeEvent::SqlFileSaved { tab_id, path },
+                    Err(err) => RuntimeEvent::SqlFileError {
+                        tab_id,
+                        error: format!("Failed to save {}: {err}", path.display()),
+                    },
+                };
+                if !emit(&ev_tx, ev).await {
+                    break;
+                }
+            }
+            RuntimeCommand::ExecuteStatements {
+                tab_id,
+                profile_id,
+                config,
+                prompt_password,
+                policy,
+                statements,
+            } => {
+                // Close prior tab session if bound profile changed.
+                let needs_open = match tab_sessions.get(&tab_id) {
+                    Some((existing_pid, _)) if existing_pid == &profile_id => false,
+                    Some(_) => {
+                        if let Some((old_pid, old_session)) = tab_sessions.remove(&tab_id) {
+                            let _ = old_session.close().await;
+                            if !emit(
+                                &ev_tx,
+                                RuntimeEvent::TabSessionClosed {
+                                    tab_id,
+                                    profile_id: old_pid,
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        true
+                    }
+                    None => true,
+                };
+
+                if needs_open {
+                    let password = match (prompt_password, policy) {
+                        (Some(pw), _) => Some(pw),
+                        (None, PasswordPolicy::Save) => match cred_store.get_password(&profile_id) {
+                            Ok(pw) => pw,
+                            Err(err) => {
+                                let mut broken = false;
+                                for (result_tab_id, _) in statements {
+                                    if !emit(
+                                        &ev_tx,
+                                        RuntimeEvent::QueryError {
+                                            tab_id,
+                                            result_tab_id,
+                                            error: format!("Credential lookup failed: {err}"),
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        broken = true;
+                                        break;
+                                    }
+                                }
+                                if broken {
+                                    break;
+                                }
+                                continue;
+                            }
+                        },
+                        (None, PasswordPolicy::AlwaysAsk) => None,
+                    };
+
+                    let creds = Credentials { password };
+                    match driver.open_session(&config, &creds).await {
+                        Ok(session) => {
+                            tab_sessions.insert(tab_id, (profile_id.clone(), session));
+                            if !emit(
+                                &ev_tx,
+                                RuntimeEvent::TabSessionOpened {
+                                    tab_id,
+                                    profile_id: profile_id.clone(),
+                                },
+                            )
+                            .await
+                            {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let mut broken = false;
+                            let err_msg = err.to_string();
+                            for (result_tab_id, _) in statements {
+                                if !emit(
+                                    &ev_tx,
+                                    RuntimeEvent::QueryError {
+                                        tab_id,
+                                        result_tab_id,
+                                        error: err_msg.clone(),
+                                    },
+                                )
+                                .await
+                                {
+                                    broken = true;
+                                    break;
+                                }
+                            }
+                            if broken {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
+                }
+
+                let mut channel_closed = false;
+                for (result_tab_id, sql) in statements {
+                    let Some((_, session)) = tab_sessions.get_mut(&tab_id) else {
+                        break;
+                    };
+                    let started = Instant::now();
+                    match session.execute_query(&sql, INITIAL_PAGE_ROWS).await {
+                        Ok(result) => {
+                            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                            if let Some(schema) = result.schema
+                                && !emit(
+                                    &ev_tx,
+                                    RuntimeEvent::QuerySchema {
+                                        tab_id,
+                                        result_tab_id,
+                                        columns: schema.columns,
+                                    },
+                                )
+                                .await
+                            {
+                                channel_closed = true;
+                                break;
+                            }
+                            if let Some(batch) = result.first_page {
+                                if !emit(
+                                    &ev_tx,
+                                    RuntimeEvent::QueryPage {
+                                        tab_id,
+                                        result_tab_id,
+                                        page: batch.page,
+                                        eof: batch.eof,
+                                        elapsed_ms,
+                                    },
+                                )
+                                .await
+                                {
+                                    channel_closed = true;
+                                    break;
+                                }
+                            } else if let Some(affected_rows) = result.affected_rows
+                                && !emit(
+                                    &ev_tx,
+                                    RuntimeEvent::QueryAffectedRows {
+                                        tab_id,
+                                        result_tab_id,
+                                        affected_rows,
+                                        elapsed_ms,
+                                    },
+                                )
+                                .await
+                            {
+                                channel_closed = true;
+                                break;
+                            }
+                        }
+                        Err(DbError::Cancelled) => {
+                            if !emit(
+                                &ev_tx,
+                                RuntimeEvent::QueryCancelled {
+                                    tab_id,
+                                    result_tab_id,
+                                },
+                            )
+                            .await
+                            {
+                                channel_closed = true;
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            if !emit(
+                                &ev_tx,
+                                RuntimeEvent::QueryError {
+                                    tab_id,
+                                    result_tab_id,
+                                    error: err.to_string(),
+                                },
+                            )
+                            .await
+                            {
+                                channel_closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if channel_closed {
+                    break;
+                }
+            }
+            RuntimeCommand::CloseTabSession { tab_id } => {
+                if let Some((profile_id, session)) = tab_sessions.remove(&tab_id) {
+                    let _ = session.close().await;
+                    if !emit(&ev_tx, RuntimeEvent::TabSessionClosed { tab_id, profile_id }).await {
+                        break;
+                    }
+                }
+            }
             RuntimeCommand::Shutdown => {
+                for (_, (_, session)) in tab_sessions.drain() {
+                    let _ = session.close().await;
+                }
                 metadata_sessions.clear();
                 break;
             }
@@ -527,8 +870,12 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
 
-    use db_core::driver::{BoxFuture, DbEngine, DbError, DbSession, SslMode};
+    use db_core::driver::{
+        BoxFuture, CancelHandle, DbEngine, DbError, DbSession, PageBatch, QuerySchema, SslMode,
+        StatementResult,
+    };
     use db_core::schema::{ColumnInfo, TablePrivileges};
+    use db_core::storage::ColumnData;
 
     use crate::credentials::InMemoryCredStore;
     use crate::profiles::generate_profile_id;
@@ -596,6 +943,99 @@ mod tests {
         }
     }
 
+    struct NoopCancel;
+
+    impl CancelHandle for NoopCancel {
+        fn cancel(&self) -> BoxFuture<'_, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct FakeDbSession;
+
+    impl DbSession for FakeDbSession {
+        fn engine(&self) -> DbEngine {
+            DbEngine::Postgres
+        }
+
+        fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+            Arc::new(NoopCancel)
+        }
+
+        fn execute_query<'a>(
+            &'a mut self,
+            sql: &'a str,
+            _initial_page_size: usize,
+        ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
+            let trimmed = sql.trim().to_ascii_uppercase();
+            Box::pin(async move {
+                if trimmed.starts_with("SELECT") {
+                    let mut col = ColumnData::new_int64(1);
+                    col.push_i64(Some(42));
+                    Ok(StatementResult {
+                        affected_rows: None,
+                        schema: Some(QuerySchema {
+                            columns: vec![ColumnMeta {
+                                name: "val".into(),
+                                type_name: "int8".into(),
+                                type_oid: 20,
+                            }],
+                        }),
+                        first_page: Some(PageBatch {
+                            page: ResultPage {
+                                row_count: 1,
+                                columns: vec![col],
+                            },
+                            eof: true,
+                        }),
+                    })
+                } else {
+                    Ok(StatementResult {
+                        affected_rows: Some(3),
+                        schema: None,
+                        first_page: None,
+                    })
+                }
+            })
+        }
+
+        fn fetch_next_page<'a>(
+            &'a mut self,
+            _page_size: usize,
+        ) -> BoxFuture<'a, Result<PageBatch, DbError>> {
+            Box::pin(async {
+                Ok(PageBatch {
+                    page: ResultPage::default(),
+                    eof: true,
+                })
+            })
+        }
+
+        fn release_portal<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn begin_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn commit_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn rollback_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ping<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
     struct FakeDriver {
         expected_password: Option<String>,
     }
@@ -608,9 +1048,17 @@ mod tests {
         fn open_session<'a>(
             &'a self,
             _config: &'a ConnectionConfig,
-            _creds: &'a Credentials,
+            creds: &'a Credentials,
         ) -> BoxFuture<'a, Result<Box<dyn DbSession>, DbError>> {
-            Box::pin(async { Err(DbError::Unsupported("not used".into())) })
+            let expected = self.expected_password.clone();
+            let got = creds.password.clone();
+            Box::pin(async move {
+                if got == expected {
+                    Ok(Box::new(FakeDbSession) as Box<dyn DbSession>)
+                } else {
+                    Err(DbError::AuthenticationFailed)
+                }
+            })
         }
 
         fn open_metadata_session<'a>(
@@ -734,5 +1182,113 @@ mod tests {
         rt.shutdown();
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn runtime_executes_multi_statement_and_sql_file_bindings() {
+        let dir = std::env::temp_dir().join(format!(
+            "invoke-db-rt-p2-{}-{}",
+            std::process::id(),
+            generate_profile_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store_path = dir.join("profiles.json");
+        let sql_path = dir.join("report.sql");
+
+        let store = ProfileStore::new(&store_path);
+        let profile = ConnectionProfile::new_postgres(
+            "prof-p2",
+            "Analytics",
+            "localhost",
+            5432,
+            "appdb",
+            "postgres",
+            SslMode::Disable,
+            PasswordPolicy::Save,
+        );
+
+        let creds = Arc::new(InMemoryCredStore::new());
+        creds.set_password("prof-p2", "pw").unwrap();
+        let driver = Arc::new(FakeDriver {
+            expected_password: Some("pw".into()),
+        });
+        let mut rt = AppRuntimeHandle::spawn_with_driver(creds, store, driver);
+
+        // Save and open .sql file off main thread
+        assert!(rt.try_send(RuntimeCommand::SaveSqlFile {
+            tab_id: 1,
+            path: sql_path.clone(),
+            content: "SELECT 42; UPDATE users SET active = true WHERE id = 1;".into(),
+        }));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::SqlFileSaved { tab_id: 1, .. }
+        ));
+
+        assert!(rt.try_send(RuntimeCommand::OpenSqlFile {
+            tab_id: 1,
+            path: sql_path.clone(),
+        }));
+        match rt.ev_rx.recv_blocking().unwrap() {
+            RuntimeEvent::SqlFileOpened {
+                tab_id: 1, content, ..
+            } => assert!(content.contains("SELECT 42")),
+            other => panic!("expected SqlFileOpened, got {other:?}"),
+        }
+
+        // Save and reload file bindings
+        let mut bindings = SqlFileBindings::new();
+        bindings.set(&sql_path, "prof-p2");
+        assert!(rt.try_send(RuntimeCommand::SaveFileBindings(bindings.clone())));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::FileBindingsSaved
+        ));
+        assert!(rt.try_send(RuntimeCommand::LoadFileBindings));
+        match rt.ev_rx.recv_blocking().unwrap() {
+            RuntimeEvent::FileBindingsLoaded(loaded) => {
+                assert_eq!(loaded.get(&sql_path), Some("prof-p2"));
+            }
+            other => panic!("expected FileBindingsLoaded, got {other:?}"),
+        }
+
+        // Execute 2 statements -> lazy TabSessionOpened + separate result tab events
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 1,
+            profile_id: "prof-p2".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::Save,
+            statements: vec![
+                (10, "SELECT 42".into()),
+                (11, "UPDATE users SET active = true WHERE id = 1".into()),
+            ],
+        }));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::TabSessionOpened { tab_id: 1, ref profile_id } if profile_id == "prof-p2"
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QuerySchema { tab_id: 1, result_tab_id: 10, ref columns } if columns.len() == 1
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QueryPage { tab_id: 1, result_tab_id: 10, ref page, eof: true, .. } if page.row_count == 1
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QueryAffectedRows { tab_id: 1, result_tab_id: 11, affected_rows: 3, .. }
+        ));
+
+        // Close tab session
+        assert!(rt.try_send(RuntimeCommand::CloseTabSession { tab_id: 1 }));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::TabSessionClosed { tab_id: 1, ref profile_id } if profile_id == "prof-p2"
+        ));
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
