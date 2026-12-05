@@ -1,9 +1,13 @@
 //! Integration test suite for live database engines (`DATABASE_URL`, `MYSQL_URL`, and real SQLite).
 
 #[cfg(test)]
+pub mod backup_it;
+#[cfg(test)]
 pub mod diff_it;
 #[cfg(test)]
 pub mod explain_it;
+#[cfg(test)]
+pub mod import_it;
 #[cfg(test)]
 pub mod monitor_it;
 #[cfg(test)]

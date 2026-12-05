@@ -2,6 +2,7 @@
 //! Connection Manager, Schema Browser, and DDL viewer.
 
 pub mod app_view;
+pub mod backup_ui;
 pub mod credentials;
 pub mod diff_ui;
 pub mod editor_tab;
@@ -10,6 +11,7 @@ pub mod explain_ui;
 pub mod export_ui;
 pub mod grid_panel;
 pub mod history;
+pub mod import_ui;
 pub mod monitor_ui;
 pub mod param_ui;
 pub mod profiles;

@@ -41,6 +41,10 @@ async-channel = "2.5"
 futures-util = "0.3"
 ropey = "1"
 proptest = "1"
+# --- Phase 8: import / export XLSX ---
+csv = "1.4"
+rust_xlsxwriter = { version = "0.105", features = ["constant_memory"] }
+calamine = "0.39"
 # --- SSH tunnel (Phase 5, db-transport) ---
 # `ring` crypto backend (no cmake/NASM needed, unlike the default aws-lc-rs).
 russh = { version = "0.66.0", default-features = false, features = ["ring", "flate2", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }

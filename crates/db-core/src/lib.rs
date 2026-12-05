@@ -1,12 +1,14 @@
 //! Core headless, OS-agnostic domain models, Sans-I/O state machines (`Q1`-`Q3`),
 //! columnar result storage, indexed in-memory schema cache, and database driver traits.
 
+pub mod backup;
 pub mod connection;
 pub mod diff;
 pub mod driver;
 pub mod edit_queue;
 pub mod explain;
 pub mod export;
+pub mod import;
 pub mod monitor;
 pub mod schema;
 pub mod session;

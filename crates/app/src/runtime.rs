@@ -7,8 +7,6 @@
 //! via `ev_rx.recv().await`.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
@@ -20,8 +18,12 @@ use db_core::driver::{
     MetadataSession, NamedParam, TextQueryOptions, TextResult,
 };
 use db_core::export::{
-    ExportOptions, ExportStats, StreamingExporter, build_table_export_select_sql,
+    ExportOptions, ExportStats, FileExporter, build_table_export_select_sql,
 };
+use db_core::backup::{
+    BackupError, BackupEvent, BackupJob, BackupReport, CancelToken, ToolKind, run_job,
+};
+use db_core::import::{ImportFailure, ImportOutcome, ImportPreview, ImportReport, run_import_file};
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaInfo, TableInfo};
 use db_core::storage::{ColumnMeta, ResultPage};
 use db_mysql::MysqlDriver;
@@ -34,6 +36,8 @@ use crate::editor_tab::{
     SqlFileBindingStore, SqlFileBindings, read_sql_file, write_sql_file,
 };
 use crate::history::{QueryHistory, QueryHistoryStore};
+use crate::backup_ui::{BackupRunSpec, DetectedTool, detect_tool_blocking};
+use crate::import_ui::{ImportEvent, ImportJob, PreviewRequest};
 use crate::profiles::{ConnectionProfile, PasswordPolicy, ProfileStore};
 use crate::ssh_tunnels::{SharedTunnelRegistry, TunnelEntry, TunnelRegistry, lock_registry};
 use crate::ssh_ui::{
@@ -178,6 +182,35 @@ pub enum RuntimeCommand {
         table: String,
         path: PathBuf,
         options: ExportOptions,
+    },
+    /// Read the first rows of an import file (blocking pool, never the worker).
+    PreviewImport {
+        request: PreviewRequest,
+    },
+    /// Run a CSV/JSON import on its own session and thread (Phase 8).
+    RunImport {
+        profile_id: String,
+        config: ConnectionConfig,
+        prompt_password: Option<String>,
+        policy: PasswordPolicy,
+        job: ImportJob,
+    },
+    /// Locate a backup client tool and probe its version (blocking pool).
+    BackupDetectTool {
+        kind: ToolKind,
+        explicit: Option<PathBuf>,
+        server_version: Option<String>,
+    },
+    /// Run `pg_dump` / `mysqldump` / restore on the blocking pool (Phase 8).
+    /// The job's endpoint and password are filled in here (SSH local
+    /// forward, credential store); the UI never sees the password.
+    RunBackup {
+        profile_id: String,
+        config: ConnectionConfig,
+        prompt_password: Option<String>,
+        policy: PasswordPolicy,
+        spec: BackupRunSpec,
+        cancel: CancelToken,
     },
     Shutdown,
 }
@@ -357,6 +390,26 @@ pub enum RuntimeEvent {
     },
     ExportFailed {
         error: String,
+    },
+    ImportPreviewLoaded {
+        request: PreviewRequest,
+        result: Result<ImportPreview, String>,
+    },
+    Import {
+        profile_id: String,
+        event: ImportEvent,
+    },
+    BackupToolDetected {
+        kind: ToolKind,
+        result: Result<DetectedTool, String>,
+    },
+    Backup {
+        profile_id: String,
+        event: BackupEvent,
+    },
+    BackupFinished {
+        profile_id: String,
+        result: Result<BackupReport, BackupError>,
     },
 }
 
@@ -1565,6 +1618,117 @@ async fn worker_main(
                     break;
                 }
             }
+            RuntimeCommand::PreviewImport { request } => {
+                let ev_tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let req = request.clone();
+                    let result = tokio::task::spawn_blocking(move || req.run())
+                        .await
+                        .unwrap_or_else(|e| Err(format!("preview task failed: {e}")));
+                    let _ = ev_tx
+                        .send(RuntimeEvent::ImportPreviewLoaded { request, result })
+                        .await;
+                });
+            }
+            RuntimeCommand::RunImport {
+                profile_id,
+                config,
+                prompt_password,
+                policy,
+                job,
+            } => {
+                let prepared = match lookup_password(&cred_store, &profile_id, prompt_password, policy)
+                {
+                    Ok(password) => {
+                        let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
+                        resolved.map(|config| (config, Credentials { password }))
+                    }
+                    Err(error) => Err(error),
+                };
+                match prepared {
+                    Ok((config, creds)) => {
+                        spawn_import_thread(driver.clone(), config, creds, profile_id, job, ev_tx.clone());
+                    }
+                    Err(error) => {
+                        let report = import_failed_before_start(error);
+                        let ev = RuntimeEvent::Import {
+                            profile_id,
+                            event: ImportEvent::Finished(report),
+                        };
+                        if !emit(&ev_tx, ev).await {
+                            break;
+                        }
+                    }
+                }
+            }
+            RuntimeCommand::BackupDetectTool {
+                kind,
+                explicit,
+                server_version,
+            } => {
+                let ev_tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let result = tokio::task::spawn_blocking(move || {
+                        detect_tool_blocking(kind, explicit.as_deref(), server_version.as_deref())
+                    })
+                    .await
+                    .unwrap_or_else(|e| Err(format!("tool detection failed: {e}")));
+                    let _ = ev_tx
+                        .send(RuntimeEvent::BackupToolDetected { kind, result })
+                        .await;
+                });
+            }
+            RuntimeCommand::RunBackup {
+                profile_id,
+                config,
+                prompt_password,
+                policy,
+                mut spec,
+                cancel,
+            } => {
+                let prepared = lookup_password(&cred_store, &profile_id, prompt_password, policy)
+                    .and_then(|password| {
+                        let config = lock_registry(&tunnels).resolve(&profile_id, config)?;
+                        Ok((config, password))
+                    });
+                match prepared.and_then(|(config, password)| {
+                    route_backup_job(&mut spec.job, &config, password)
+                }) {
+                    Ok(()) => {
+                        let ev_tx = ev_tx.clone();
+                        tokio::task::spawn_blocking(move || {
+                            let pid = profile_id.clone();
+                            let tx = ev_tx.clone();
+                            let result =
+                                run_job(&spec.job, &spec.program, spec.flavor, &cancel, |event| {
+                                    let ev = RuntimeEvent::Backup {
+                                        profile_id: pid.clone(),
+                                        event,
+                                    };
+                                    // Logs must not be lost; progress is advisory.
+                                    if matches!(ev, RuntimeEvent::Backup { event: BackupEvent::Log(_), .. }) {
+                                        let _ = tx.send_blocking(ev);
+                                    } else {
+                                        let _ = tx.try_send(ev);
+                                    }
+                                });
+                            let _ = ev_tx.send_blocking(RuntimeEvent::BackupFinished {
+                                profile_id,
+                                result,
+                            });
+                        });
+                    }
+                    Err(error) => {
+                        let ev = RuntimeEvent::BackupFinished {
+                            profile_id,
+                            result: Err(BackupError::InvalidRequest(error)),
+                        };
+                        if !emit(&ev_tx, ev).await {
+                            break;
+                        }
+                    }
+                }
+            }
             RuntimeCommand::Shutdown => {
                 tab_cancels.clear();
                 for (_, (_, session)) in tab_sessions.drain() {
@@ -1589,7 +1753,9 @@ async fn close_tunnel(tunnels: &SharedTunnelRegistry, profile_id: &str) -> bool 
     let entry = lock_registry(tunnels).remove(profile_id);
     match entry {
         Some(entry) => {
-            entry.forward.close();
+            // Wait for the listener to drop so the port is released before
+            // ProfileDisconnected / SshTunnelClosed is reported.
+            entry.forward.close_and_wait().await;
             let _ = entry.tunnel.close().await;
             true
         }
@@ -1719,21 +1885,135 @@ async fn open_ssh_tunnel_task(
     }
 }
 
+/// Point a backup/restore job at the resolved endpoint (direct or the SSH
+/// tunnel's local forward) and attach the password.
+fn route_backup_job(
+    job: &mut BackupJob,
+    config: &ConnectionConfig,
+    password: Option<String>,
+) -> Result<(), String> {
+    let target = match job {
+        BackupJob::Backup(req) => &mut req.target,
+        BackupJob::Restore(req) => &mut req.target,
+    };
+    let endpoint = config
+        .endpoint
+        .as_ref()
+        .ok_or_else(|| "Profile has no host/port".to_string())?;
+    target.host = endpoint.host.clone();
+    target.port = endpoint.port;
+    target.password = password.filter(|p| !p.is_empty());
+    Ok(())
+}
+
+/// Report for an import that failed before any row was sent (connect, credentials,
+/// tunnel); nothing was written.
+fn import_failed_before_start(message: String) -> ImportReport {
+    ImportReport {
+        outcome: ImportOutcome::Failed(ImportFailure::Database {
+            message,
+            first_row: None,
+            last_row: None,
+        }),
+        rows_read: 0,
+        rows_inserted: 0,
+        rows_skipped: 0,
+        batches: 0,
+        errors: Vec::new(),
+        errors_total: 0,
+        deleted_existing: None,
+        warnings: Vec::new(),
+        rollback_error: None,
+        elapsed_ms: 0,
+    }
+}
+
+/// Stored / prompted DB password for a profile.
+fn lookup_password(
+    cred_store: &Arc<dyn CredentialStore>,
+    profile_id: &str,
+    prompt_password: Option<String>,
+    policy: PasswordPolicy,
+) -> Result<Option<String>, String> {
+    match (prompt_password, policy) {
+        (Some(pw), _) => Ok(Some(pw)),
+        (None, PasswordPolicy::Save) => cred_store
+            .get_password(profile_id)
+            .map_err(|e| format!("Credential lookup failed: {e}")),
+        (None, PasswordPolicy::AlwaysAsk) => Ok(None),
+    }
+}
+
+/// Imports read the file synchronously, so they get their own thread and
+/// runtime instead of blocking the sequential worker loop.
+fn spawn_import_thread(
+    driver: Arc<dyn DbDriver>,
+    config: ConnectionConfig,
+    creds: Credentials,
+    profile_id: String,
+    job: ImportJob,
+    ev_tx: async_channel::Sender<RuntimeEvent>,
+) {
+    let spawned = thread::Builder::new()
+        .name("invoke-db-import".into())
+        .spawn({
+            let ev_tx = ev_tx.clone();
+            let profile_id = profile_id.clone();
+            move || {
+                let finish = |report: ImportReport| {
+                    let _ = ev_tx.send_blocking(RuntimeEvent::Import {
+                        profile_id: profile_id.clone(),
+                        event: ImportEvent::Finished(report),
+                    });
+                };
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => return finish(import_failed_before_start(e.to_string())),
+                };
+                rt.block_on(async {
+                    let mut session = match driver.open_session(&config, &creds).await {
+                        Ok(session) => session,
+                        Err(e) => return finish(import_failed_before_start(e.to_string())),
+                    };
+                    let progress_tx = ev_tx.clone();
+                    let progress_pid = profile_id.clone();
+                    let mut on_progress = move |p| {
+                        // Progress is advisory: drop it when the UI is behind.
+                        let _ = progress_tx.try_send(RuntimeEvent::Import {
+                            profile_id: progress_pid.clone(),
+                            event: ImportEvent::Progress(p),
+                        });
+                    };
+                    let report =
+                        run_import_file(&mut *session, &job.plan, &job.cancel, &mut on_progress)
+                            .await;
+                    let discard = report.rollback_error.is_some();
+                    finish(report);
+                    if !discard {
+                        let _ = session.close().await;
+                    }
+                });
+            }
+        });
+    if let Err(e) = spawned {
+        let _ = ev_tx.try_send(RuntimeEvent::Import {
+            profile_id,
+            event: ImportEvent::Finished(import_failed_before_start(e.to_string())),
+        });
+    }
+}
+
 fn export_pages_to_file(
-    path: &PathBuf,
+    path: &std::path::Path,
     columns: Vec<ColumnMeta>,
     pages: &[ResultPage],
     options: ExportOptions,
 ) -> Result<ExportStats, String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create export dir: {e}"))?;
-    }
-    let file = File::create(path).map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
-    let writer = BufWriter::new(file);
-    let mut exporter =
-        StreamingExporter::new(writer, columns, options).map_err(|e| e.to_string())?;
+    let mut exporter = FileExporter::create(path, columns, options)
+        .map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
     for page in pages {
         exporter.write_page(page).map_err(|e| e.to_string())?;
     }
@@ -1745,7 +2025,7 @@ async fn stream_table_export_to_file(
     config: &ConnectionConfig,
     creds: &Credentials,
     select_sql: &str,
-    path: &PathBuf,
+    path: &std::path::Path,
     options: ExportOptions,
 ) -> Result<ExportStats, String> {
     let mut session = driver
@@ -1758,15 +2038,8 @@ async fn stream_table_export_to_file(
         .map_err(|e| e.to_string())?;
     let columns = first.schema.map(|s| s.columns).unwrap_or_default();
 
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create export dir: {e}"))?;
-    }
-    let file = File::create(path).map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
-    let writer = BufWriter::new(file);
-    let mut exporter =
-        StreamingExporter::new(writer, columns, options).map_err(|e| e.to_string())?;
+    let mut exporter = FileExporter::create(path, columns, options)
+        .map_err(|e| format!("Failed to create {}: {e}", path.display()))?;
 
     let mut eof = true;
     if let Some(batch) = first.first_page {
@@ -2287,6 +2560,31 @@ mod tests {
                 assert!(text.contains("id,label"));
                 assert!(text.contains("1,Alpha"));
                 assert!(text.contains("2,\"Beta, \"\"Quoted\"\"\""));
+            }
+            other => panic!("expected ExportCompleted, got {other:?}"),
+        }
+
+        // Phase 8: the same table streamed to an .xlsx workbook.
+        let xlsx_path = dir.join("items.xlsx");
+        let mut xlsx_opts =
+            ExportOptions::for_format(db_core::export::ExportFormat::Xlsx, DbEngine::Sqlite);
+        xlsx_opts.table_name = Some("items".into());
+        assert!(rt.try_send(RuntimeCommand::ExportSchemaTable {
+            profile_id: "sqlite-1".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::AlwaysAsk,
+            schema: "main".into(),
+            table: "items".into(),
+            path: xlsx_path.clone(),
+            options: xlsx_opts,
+        }));
+        match rt.ev_rx.recv_blocking().unwrap() {
+            RuntimeEvent::ExportCompleted { stats, .. } => {
+                assert_eq!(stats.rows_written, 2);
+                let bytes = fs::read(&xlsx_path).unwrap();
+                assert!(bytes.starts_with(b"PK"), "xlsx is a zip package");
+                assert_eq!(stats.bytes_written, bytes.len());
             }
             other => panic!("expected ExportCompleted, got {other:?}"),
         }

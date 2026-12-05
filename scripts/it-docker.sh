@@ -38,6 +38,32 @@ wait_for() {
     return 1
 }
 
+# The host has no pg_dump / mysqldump. These shims run the client tools from
+# the already-pulled DB images in throw-away idb-it-tool-* containers on the
+# host network (so 127.0.0.1:<port> and SSH local forwards work). Only
+# stdin/stdout/stderr, exit codes and files under $TMPDIR (mounted at the same
+# path) cross the boundary; PG*/MYSQL_PWD env vars are forwarded.
+BIN_DIR="$ROOT/target/it-bin"
+write_tool_shims() {
+    mkdir -p "$BIN_DIR"
+    local tool image
+    for tool in pg_dump pg_restore psql mysqldump mysql; do
+        case "$tool" in
+            pg_*|psql) image="$PG_IMAGE" ;;
+            *) image="$MY_IMAGE" ;;
+        esac
+        cat > "$BIN_DIR/$tool" <<SHIM
+#!/usr/bin/env bash
+tmp="\${TMPDIR:-/tmp}"
+exec docker run --rm -i --name "idb-it-tool-\$\$-\$RANDOM" --network host --memory 256m \\
+    --user "\$(id -u):\$(id -g)" -v "\$tmp:\$tmp" -e TMPDIR="\$tmp" -e HOME="\$tmp" \\
+    -e PGPASSWORD -e PGSSLMODE -e PGCONNECT_TIMEOUT -e PGAPPNAME -e MYSQL_PWD \\
+    --entrypoint $tool $image "\$@"
+SHIM
+        chmod 755 "$BIN_DIR/$tool"
+    done
+}
+
 up() {
     mkdir -p "$ROOT/target"
     if [ -f "$ENV_FILE" ] && running idb-it-pg && running idb-it-mysql && running idb-it-sshd; then
@@ -91,11 +117,20 @@ export SSH_TEST_PORT='$SSH_PORT'
 export SSH_TEST_USER='tunnel'
 export SSH_TEST_PASSWORD='$ssh_pw'
 ENV
+    write_tool_shims
+    cat >> "$ENV_FILE" <<ENV
+export IDB_PG_DUMP='$BIN_DIR/pg_dump'
+export IDB_PG_RESTORE='$BIN_DIR/pg_restore'
+export IDB_PSQL='$BIN_DIR/psql'
+export IDB_MYSQLDUMP='$BIN_DIR/mysqldump'
+export IDB_MYSQL='$BIN_DIR/mysql'
+ENV
     echo "Wrote $ENV_FILE  (source it, then: cargo test -p integration)"
 }
 
 down() {
     docker rm -f idb-it-pg idb-it-mysql idb-it-sshd >/dev/null 2>&1 || true
+    docker ps -aq --filter name=^idb-it-tool- | xargs -r docker rm -f >/dev/null 2>&1 || true
     rm -f "$ENV_FILE"
     echo "idb-it containers removed"
 }

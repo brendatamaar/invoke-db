@@ -217,3 +217,213 @@ async fn mysql_tools_through_runtime() {
     let schema = config.database.clone();
     exercise("mysql", config, creds, &schema).await;
 }
+
+/// Phase 8: the import dialog state driven through the real runtime
+/// (`PreviewImport` → `RunImport` on its own thread) into SQLite.
+#[tokio::test]
+async fn sqlite_import_through_runtime() {
+    use invoke_db_app::import_ui::{
+        ImportDialogAction, ImportDialogState, ImportEffect, ImportEvent,
+    };
+
+    let dir = std::env::temp_dir().join(format!("invoke-db-importrt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db_path = dir.join("db.sqlite");
+    let csv_path = dir.join("people.csv");
+    std::fs::write(
+        &csv_path,
+        "id,name,score\n1,Ana,1.5\n2,\"Budi, Jr\",\n3,Citra,7\n",
+    )
+    .unwrap();
+    let config = ConnectionConfig {
+        engine: DbEngine::Sqlite,
+        endpoint: None,
+        file_path: Some(db_path.to_string_lossy().into_owned()),
+        database: String::new(),
+        username: String::new(),
+        ssl_mode: SslMode::Disable,
+        connect_timeout_ms: 5_000,
+        read_only: false,
+    };
+    let rt = AppRuntimeHandle::spawn(
+        Arc::new(InMemoryCredStore::new()),
+        ProfileStore::new(dir.join("profiles.json")),
+    );
+    assert!(rt.try_send(RuntimeCommand::ConnectProfile {
+        profile_id: PROFILE.into(),
+        config: config.clone(),
+        prompt_password: None,
+        policy: PasswordPolicy::AlwaysAsk,
+    }));
+    loop {
+        match next_event(&rt).await {
+            RuntimeEvent::ProfileConnected { .. } => break,
+            RuntimeEvent::ProfileConnectFailed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    run_sql(
+        &rt,
+        "CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, score REAL)",
+    )
+    .await;
+    assert!(rt.try_send(RuntimeCommand::LoadSchemaTables {
+        profile_id: PROFILE.into(),
+        schema: "main".into(),
+    }));
+    let table = loop {
+        if let RuntimeEvent::TablesLoaded { tables, .. } = next_event(&rt).await {
+            break tables
+                .into_iter()
+                .find(|t| t.name == "people")
+                .expect("people");
+        }
+    };
+
+    let mut dialog = ImportDialogState::for_table("sqlite", DbEngine::Sqlite, &table);
+    dialog.path = csv_path.to_string_lossy().into_owned();
+    let ImportEffect::LoadPreview(request) = dialog.apply(ImportDialogAction::LoadPreview) else {
+        panic!("preview request expected");
+    };
+    assert!(rt.try_send(RuntimeCommand::PreviewImport { request }));
+    loop {
+        if let RuntimeEvent::ImportPreviewLoaded { result, .. } = next_event(&rt).await {
+            dialog.apply_preview(result);
+            break;
+        }
+    }
+    let ImportEffect::Start(job) = dialog.apply(ImportDialogAction::Start) else {
+        panic!("start expected: {:?}", dialog.error);
+    };
+    assert!(rt.try_send(RuntimeCommand::RunImport {
+        profile_id: PROFILE.into(),
+        config,
+        prompt_password: None,
+        policy: PasswordPolicy::AlwaysAsk,
+        job: *job,
+    }));
+    loop {
+        if let RuntimeEvent::Import { event, .. } = next_event(&rt).await {
+            let finished = matches!(event, ImportEvent::Finished(_));
+            dialog.apply_event(event);
+            if finished {
+                break;
+            }
+        }
+    }
+    let report = dialog.report().expect("report");
+    assert!(report.committed(), "{report:?}");
+    assert_eq!(report.rows_inserted, 3);
+
+    assert!(rt.try_send(RuntimeCommand::RunToolQuery {
+        request_id: 1,
+        profile_id: PROFILE.into(),
+        sql: "SELECT name, score FROM people ORDER BY id".into(),
+        opts: TextQueryOptions::default(),
+    }));
+    let RuntimeEvent::ToolQueryResult { result, .. } = next_tool_result(&rt).await else {
+        unreachable!();
+    };
+    let rows = result.unwrap();
+    assert_eq!(rows.get(1, "name"), Some("Budi, Jr"));
+    assert_eq!(rows.get(1, "score"), None, "empty → NULL");
+    assert_eq!(
+        rows.get(2, "score").and_then(|v| v.parse::<f64>().ok()),
+        Some(7.0)
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Phase 8: backup dialog → `BackupDetectTool` → `RunBackup` through the real
+/// runtime against Postgres (needs `DATABASE_URL` and the `IDB_PG_DUMP` shim).
+#[tokio::test]
+async fn pg_backup_through_runtime() {
+    use db_core::backup::BackupOutcome;
+    use invoke_db_app::backup_ui::{
+        BackupDialogAction, BackupDialogEffect, BackupDialogState, BackupField, BackupMode,
+    };
+
+    let (Some(url), Some(_)) = (
+        std::env::var("DATABASE_URL").ok().filter(|v| !v.is_empty()),
+        std::env::var("IDB_PG_DUMP").ok().filter(|v| !v.is_empty()),
+    ) else {
+        eprintln!(
+            "[integration::tool_runtime_it] skipping pg backup: DATABASE_URL / IDB_PG_DUMP not set"
+        );
+        return;
+    };
+    let (config, creds) = db_pg::connection_config_from_url(&url).unwrap();
+    let dir = std::env::temp_dir().join(format!("invoke-db-backuprt-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("dump.sql");
+
+    let rt = AppRuntimeHandle::spawn(
+        Arc::new(InMemoryCredStore::new()),
+        ProfileStore::new(dir.join("profiles.json")),
+    );
+    let mut dialog = BackupDialogState::new(
+        "pg",
+        &config,
+        BackupMode::Backup,
+        std::time::SystemTime::now(),
+    );
+    dialog.set_field(BackupField::OutputPath, out.to_string_lossy());
+    let mut effect = dialog.initial_effect();
+    if effect.is_none() {
+        effect = dialog.handle_action(BackupDialogAction::DetectTool);
+    }
+    if let Some(BackupDialogEffect::DetectTool {
+        kind,
+        explicit,
+        server_version,
+    }) = effect
+    {
+        assert!(rt.try_send(RuntimeCommand::BackupDetectTool {
+            kind,
+            explicit,
+            server_version,
+        }));
+        loop {
+            if let RuntimeEvent::BackupToolDetected { kind, result } = next_event(&rt).await {
+                dialog.apply_tool_detected(kind, result);
+                break;
+            }
+        }
+    }
+    let effect = dialog.handle_action(BackupDialogAction::Start);
+    assert_eq!(
+        effect,
+        Some(BackupDialogEffect::Start),
+        "{:?}",
+        dialog.error
+    );
+    // The UI never holds the password: the runtime injects it.
+    let spec = dialog
+        .prepare_run(&config, &Credentials::default())
+        .expect("run spec");
+    assert!(rt.try_send(RuntimeCommand::RunBackup {
+        profile_id: PROFILE.into(),
+        config,
+        prompt_password: creds.password,
+        policy: PasswordPolicy::AlwaysAsk,
+        spec,
+        cancel: db_core::backup::CancelToken::new(),
+    }));
+    let mut logs = 0;
+    let report = loop {
+        match tokio::time::timeout(Duration::from_secs(120), rt.ev_rx.recv())
+            .await
+            .expect("backup timeout")
+            .unwrap()
+        {
+            RuntimeEvent::Backup { .. } => logs += 1,
+            RuntimeEvent::BackupFinished { result, .. } => break result.expect("ran"),
+            _ => {}
+        }
+    };
+    assert_eq!(report.outcome, BackupOutcome::Succeeded, "{:?}", report.log);
+    assert!(logs > 0, "progress / log events streamed");
+    let dump = std::fs::read_to_string(&out).unwrap();
+    assert!(dump.contains("PostgreSQL database dump"));
+    let _ = std::fs::remove_dir_all(&dir);
+}

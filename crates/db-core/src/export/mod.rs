@@ -2,6 +2,7 @@
 //! from query results or schema browser tables.
 
 mod formatters;
+pub mod xlsx;
 
 use std::io::Write;
 
@@ -28,6 +29,8 @@ pub enum ExportFormat {
     Json,
     SqlInsert,
     Markdown,
+    /// Excel workbook, written by [`xlsx::XlsxExporter`] (Phase 8).
+    Xlsx,
 }
 
 impl ExportFormat {
@@ -38,6 +41,7 @@ impl ExportFormat {
             Self::Json => "JSON",
             Self::SqlInsert => "SQL INSERT",
             Self::Markdown => "Markdown",
+            Self::Xlsx => "Excel (XLSX)",
         }
     }
 
@@ -48,12 +52,24 @@ impl ExportFormat {
             Self::Json => "json",
             Self::SqlInsert => "sql",
             Self::Markdown => "md",
+            Self::Xlsx => "xlsx",
         }
     }
 
     /// All supported export formats in UI display order.
-    pub const fn all() -> [Self; 4] {
-        [Self::Csv, Self::Json, Self::SqlInsert, Self::Markdown]
+    pub const fn all() -> [Self; 5] {
+        [
+            Self::Csv,
+            Self::Xlsx,
+            Self::Json,
+            Self::SqlInsert,
+            Self::Markdown,
+        ]
+    }
+
+    /// Text formats are produced by [`StreamingExporter`]; XLSX by [`xlsx::XlsxExporter`].
+    pub const fn is_text(self) -> bool {
+        !matches!(self, Self::Xlsx)
     }
 }
 
@@ -77,6 +93,9 @@ pub struct ExportOptions {
     pub engine: DbEngine,
     pub null_text: String,
     pub pretty_json: bool,
+    /// Workbook options, used only by [`ExportFormat::Xlsx`].
+    #[serde(default)]
+    pub xlsx: xlsx::XlsxOptions,
 }
 
 impl ExportOptions {
@@ -84,7 +103,10 @@ impl ExportOptions {
     pub fn for_format(format: ExportFormat, engine: DbEngine) -> Self {
         let null_text = match format {
             ExportFormat::Markdown => "NULL".to_string(),
-            ExportFormat::Csv | ExportFormat::Json | ExportFormat::SqlInsert => String::new(),
+            ExportFormat::Csv
+            | ExportFormat::Json
+            | ExportFormat::SqlInsert
+            | ExportFormat::Xlsx => String::new(),
         };
         Self {
             format,
@@ -96,6 +118,7 @@ impl ExportOptions {
             engine,
             null_text,
             pretty_json: true,
+            xlsx: xlsx::XlsxOptions::default(),
         }
     }
 }
@@ -164,6 +187,57 @@ pub fn build_table_export_select_sql(
     }
 }
 
+/// Exporter writing any [`ExportFormat`] to a file: text formats stream through
+/// [`StreamingExporter`], XLSX through [`xlsx::XlsxExporter`].
+///
+/// Dropping it before [`Self::finish`] (cancel / error) leaves an XLSX
+/// destination untouched; a text file may be left partially written.
+pub enum FileExporter {
+    Text(Box<StreamingExporter<std::io::BufWriter<std::fs::File>>>),
+    Xlsx(Box<xlsx::XlsxExporter>),
+}
+
+impl FileExporter {
+    /// Create the exporter for `options.format`; parent directories are created.
+    pub fn create(
+        path: &std::path::Path,
+        columns: Vec<ColumnMeta>,
+        options: ExportOptions,
+    ) -> Result<Self, ExportError> {
+        if !options.format.is_text() {
+            let xlsx = options.xlsx.clone();
+            return Ok(Self::Xlsx(Box::new(xlsx::XlsxExporter::create(
+                path, &columns, &options, &xlsx,
+            )?)));
+        }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::File::create(path)?;
+        Ok(Self::Text(Box::new(StreamingExporter::new(
+            std::io::BufWriter::new(file),
+            columns,
+            options,
+        )?)))
+    }
+
+    pub fn write_page(&mut self, page: &ResultPage) -> Result<usize, ExportError> {
+        match self {
+            Self::Text(e) => e.write_page(page),
+            Self::Xlsx(e) => e.write_page(page),
+        }
+    }
+
+    pub fn finish(self) -> Result<ExportStats, ExportError> {
+        match self {
+            Self::Text(e) => e.finish(),
+            Self::Xlsx(e) => e.finish(),
+        }
+    }
+}
+
 /// Incremental, constant-memory multi-format exporter that streams [`ResultPage`] chunks
 /// directly into any [`std::io::Write`] sink without buffering the full dataset.
 pub struct StreamingExporter<W: Write> {
@@ -183,6 +257,12 @@ impl<W: Write> StreamingExporter<W> {
         columns: Vec<ColumnMeta>,
         options: ExportOptions,
     ) -> Result<Self, ExportError> {
+        if !options.format.is_text() {
+            return Err(ExportError::InvalidConfig(format!(
+                "{} is not a streaming text format; use FileExporter",
+                options.format.label()
+            )));
+        }
         if options.format == ExportFormat::Csv
             && matches!(options.csv_delimiter, b'"' | b'\r' | b'\n')
         {
@@ -201,7 +281,7 @@ impl<W: Write> StreamingExporter<W> {
         match options.format {
             ExportFormat::Csv => write_csv_preamble(&mut counting, &columns, &options)?,
             ExportFormat::Markdown => write_markdown_preamble(&mut counting, &columns)?,
-            ExportFormat::Json | ExportFormat::SqlInsert => {}
+            ExportFormat::Json | ExportFormat::SqlInsert | ExportFormat::Xlsx => {}
         }
 
         Ok(Self {
@@ -265,6 +345,7 @@ impl<W: Write> StreamingExporter<W> {
                         &mut self.scratch,
                     )?;
                 }
+                ExportFormat::Xlsx => unreachable!("rejected in StreamingExporter::new"),
                 ExportFormat::Markdown => {
                     write_markdown_row(
                         &mut self.writer,
@@ -403,7 +484,9 @@ mod tests {
     #[test]
     fn export_format_metadata_is_complete() {
         let all = ExportFormat::all();
-        assert_eq!(all.len(), 4);
+        assert_eq!(ExportFormat::Xlsx.extension(), "xlsx");
+        assert!(!ExportFormat::Xlsx.is_text());
+        assert_eq!(all.len(), 5);
         assert_eq!(ExportFormat::Csv.label(), "CSV");
         assert_eq!(ExportFormat::Csv.extension(), "csv");
         assert_eq!(ExportFormat::Json.label(), "JSON");

@@ -1,6 +1,7 @@
 //! Phase 4 Export UI modal & multi-engine profile switcher helpers.
 
 pub mod engine_switcher;
+pub mod xlsx;
 
 use std::rc::Rc;
 
@@ -18,7 +19,7 @@ pub use engine_switcher::{
 };
 
 /// Known export file extensions automatically swapped when switching formats.
-const KNOWN_EXPORT_EXTENSIONS: [&str; 4] = [".csv", ".json", ".sql", ".md"];
+const KNOWN_EXPORT_EXTENSIONS: [&str; 5] = [".csv", ".json", ".sql", ".md", ".xlsx"];
 
 /// UI state for the Phase 4 streaming export modal.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub struct ExportDialogState {
     pub progress_rows: usize,
     pub error: Option<String>,
     pub last_stats: Option<ExportStats>,
+    /// Options shown when [`ExportFormat::Xlsx`] is selected.
+    pub xlsx: xlsx::XlsxDialogState,
 }
 
 impl ExportDialogState {
@@ -61,6 +64,7 @@ impl ExportDialogState {
             progress_rows: 0,
             error: None,
             last_stats: None,
+            xlsx: xlsx::XlsxDialogState::default(),
         }
     }
 
@@ -90,6 +94,7 @@ impl ExportDialogState {
             progress_rows: 0,
             error: None,
             last_stats: None,
+            xlsx: xlsx::XlsxDialogState::default(),
         }
     }
 
@@ -99,6 +104,12 @@ impl ExportDialogState {
         opts.include_bom = self.include_bom && self.format == ExportFormat::Csv;
         opts.schema_name = self.schema_name.clone();
         opts.table_name = self.table_name.clone();
+        if self.format == ExportFormat::Xlsx {
+            self.xlsx.apply_to_export_options(&mut opts);
+            // An invalid sheet name blocks the Export button, so this is the
+            // validated value; fall back to defaults defensively.
+            opts.xlsx = self.xlsx.to_xlsx_options().unwrap_or_default();
+        }
         opts
     }
 
@@ -147,6 +158,8 @@ pub enum ExportDialogAction {
     FocusPath,
     ConfirmExport,
     Cancel,
+    /// XLSX options section (only shown for [`ExportFormat::Xlsx`]).
+    Xlsx(xlsx::XlsxOptionsAction),
 }
 
 fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
@@ -215,6 +228,7 @@ fn disabled_modal_button(
 pub fn render_export_modal(
     dialog: &ExportDialogState,
     path_focused: bool,
+    sheet_name_focused: bool,
     tokens: &ThemeTokens,
     on_action: impl Fn(ExportDialogAction, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -414,6 +428,16 @@ pub fn render_export_modal(
                 .on_click(make_cb(ExportDialogAction::ToggleBom));
         }
         card = card.child(bom_toggle);
+    } else if dialog.format == ExportFormat::Xlsx {
+        let cb = Rc::clone(&on_action);
+        card = card.child(xlsx::render_xlsx_options(
+            &dialog.xlsx,
+            dialog.table_name.as_deref(),
+            sheet_name_focused,
+            dialog.exporting,
+            tokens,
+            move |action, window, cx| cb(ExportDialogAction::Xlsx(action), window, cx),
+        ));
     } else if dialog.format == ExportFormat::SqlInsert {
         let target_table = match (&dialog.schema_name, &dialog.table_name) {
             (Some(s), Some(t)) if !s.is_empty() => format!("{s}.{t}"),
@@ -543,7 +567,9 @@ pub fn render_export_modal(
     }
 
     // Footer buttons
-    let can_export = !dialog.exporting && !dialog.output_path.trim().is_empty();
+    let can_export = !dialog.exporting
+        && !dialog.output_path.trim().is_empty()
+        && (dialog.format != ExportFormat::Xlsx || dialog.xlsx.is_valid());
     let export_btn = if can_export {
         button_base("export-btn-confirm", "Export", ButtonVariant::Primary, tokens)
             .on_click(make_cb(ExportDialogAction::ConfirmExport))
@@ -710,22 +736,22 @@ mod tests {
             let mut dialog =
                 ExportDialogState::for_schema_table(DbEngine::Postgres, "public", "users");
             dialog.set_format(fmt);
-            let _el = render_export_modal(&dialog, true, &tokens, |_, _, _| {});
+            let _el = render_export_modal(&dialog, true, false, &tokens, |_, _, _| {});
 
             dialog.exporting = true;
             dialog.progress_rows = 1_500;
-            let _busy = render_export_modal(&dialog, false, &tokens, |_, _, _| {});
+            let _busy = render_export_modal(&dialog, false, false, &tokens, |_, _, _| {});
 
             dialog.exporting = false;
             dialog.error = Some("disk full".to_string());
-            let _err = render_export_modal(&dialog, false, &tokens, |_, _, _| {});
+            let _err = render_export_modal(&dialog, false, false, &tokens, |_, _, _| {});
 
             dialog.error = None;
             dialog.last_stats = Some(ExportStats {
                 rows_written: 1_500,
                 bytes_written: 94_208,
             });
-            let _done = render_export_modal(&dialog, false, &tokens, |_, _, _| {});
+            let _done = render_export_modal(&dialog, false, false, &tokens, |_, _, _| {});
         }
 
         for engine in SUPPORTED_ENGINES {
@@ -814,5 +840,26 @@ mod tests {
         assert!(rows[1]["score"].is_null());
         assert!(rows[1]["label"].is_null());
         assert!(rows[1]["raw"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod xlsx_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn xlsx_format_swaps_extension_and_carries_options() {
+        let mut dialog = ExportDialogState::for_schema_table(DbEngine::Postgres, "public", "users");
+        dialog.set_format(ExportFormat::Xlsx);
+        assert_eq!(dialog.output_path, "users.xlsx");
+        dialog.xlsx.sheet_name = "Users".into();
+        dialog.xlsx.typed_dates = false;
+        let opts = dialog.to_export_options();
+        assert_eq!(opts.format, ExportFormat::Xlsx);
+        assert_eq!(opts.xlsx.sheet_name, "Users");
+        assert!(!opts.xlsx.typed_dates);
+        assert_eq!(opts.null_text, "");
+        dialog.set_format(ExportFormat::Csv);
+        assert_eq!(dialog.output_path, "users.csv");
     }
 }

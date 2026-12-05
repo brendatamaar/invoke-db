@@ -69,7 +69,9 @@ use crate::schema_tree::{
     schema_node_id,
 };
 
+mod data_tools;
 mod tools;
+use data_tools::DataTools;
 use tools::ToolViews;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,6 +82,8 @@ enum ActiveField {
     PromptPassword,
     SqlFilePath,
     ExportPath,
+    /// Sheet name of the XLSX export options.
+    ExportSheetName,
     FormName,
     FormHost,
     FormPort,
@@ -392,6 +396,8 @@ pub struct InvokeDbView {
     export_dialog: Option<ExportDialogState>,
     /// Phase 7 tool views.
     tools: ToolViews,
+    /// Phase 8 import / backup dialogs.
+    data_tools: DataTools,
 
     status_message: String,
 }
@@ -478,6 +484,7 @@ impl InvokeDbView {
             close_tab_prompt: None,
             export_dialog: None,
             tools: ToolViews::default(),
+            data_tools: DataTools::default(),
             status_message: "Ready — no auto-connect on startup".into(),
         }
     }
@@ -638,8 +645,14 @@ impl InvokeDbView {
             }
             RuntimeEvent::SshTunnelClosed { .. } => {}
             event @ RuntimeEvent::ToolQueryResult { .. } => self.on_tool_query_event(event),
+            event @ (RuntimeEvent::ImportPreviewLoaded { .. }
+            | RuntimeEvent::Import { .. }
+            | RuntimeEvent::BackupToolDetected { .. }
+            | RuntimeEvent::Backup { .. }
+            | RuntimeEvent::BackupFinished { .. }) => self.on_data_tool_event(event),
             RuntimeEvent::ProfileDisconnected { profile_id } => {
                 self.close_tool_views_for(&profile_id);
+                self.close_data_tools_for(&profile_id);
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     let _ = rt.teardown_complete();
                     rt.reset_metadata_state();
@@ -2735,9 +2748,21 @@ impl InvokeDbView {
                 window.focus(&self.focus_handle);
                 cx.notify();
             }
+            ExportDialogAction::Xlsx(xlsx_action) => {
+                if let Some(dialog) = &mut self.export_dialog
+                    && !dialog.xlsx.apply(xlsx_action)
+                {
+                    self.active_field = ActiveField::ExportSheetName;
+                    window.focus(&self.focus_handle);
+                }
+                cx.notify();
+            }
             ExportDialogAction::Cancel => {
                 self.export_dialog = None;
-                if self.active_field == ActiveField::ExportPath {
+                if matches!(
+                    self.active_field,
+                    ActiveField::ExportPath | ActiveField::ExportSheetName
+                ) {
                     self.active_field = ActiveField::None;
                 }
                 cx.notify();
@@ -2825,6 +2850,9 @@ impl InvokeDbView {
             ActiveField::PromptPassword => self.password_prompt.as_mut().map(|p| &mut p.password),
             ActiveField::SqlFilePath => self.file_dialog.as_mut().map(|d| &mut d.path),
             ActiveField::ExportPath => self.export_dialog.as_mut().map(|d| &mut d.output_path),
+            ActiveField::ExportSheetName => {
+                self.export_dialog.as_mut().map(|d| &mut d.xlsx.sheet_name)
+            }
             ActiveField::FormName => self.profile_form.as_mut().map(|f| &mut f.name),
             ActiveField::FormHost => self.profile_form.as_mut().map(|f| &mut f.host),
             ActiveField::FormPort => self.profile_form.as_mut().map(|f| &mut f.port),
@@ -2854,6 +2882,9 @@ impl InvokeDbView {
             if event.keystroke.key.as_str() == "escape" {
                 self.resolve_host_key_modal(HostKeyModalAction::Reject, cx);
             }
+            return;
+        }
+        if self.handle_data_tool_key(event, cx) {
             return;
         }
         if self.active_field == ActiveField::None {
@@ -3254,6 +3285,15 @@ impl InvokeDbView {
                             this.history_open = !this.history_open;
                             cx.notify();
                         },
+                        cx,
+                    ))
+                    .child(self.render_button(
+                        "btn-backup",
+                        "Backup",
+                        t.bg_surface_elevated,
+                        t.bg_hover,
+                        t.text_primary,
+                        |this, _window, cx| this.open_backup(cx),
                         cx,
                     ))
                     .child(self.render_button(
@@ -4710,6 +4750,24 @@ impl InvokeDbView {
                     },
                     cx,
                 ))
+                .when(viewer.kind == ObjectKind::Table, |row| {
+                    row.child(self.render_button(
+                        "btn-import-schema-table",
+                        "Import Data",
+                        t.bg_surface_elevated,
+                        t.bg_hover,
+                        t.text_primary,
+                        {
+                            let pid = viewer.profile_id.clone();
+                            let schema = viewer.schema.clone();
+                            let table = viewer.object_name.clone();
+                            move |this, _window, cx| {
+                                this.open_import_for_table(&pid, &schema, &table, cx);
+                            }
+                        },
+                        cx,
+                    ))
+                })
                 .child(self.render_button(
                     "btn-refresh-ddl",
                     "Refresh DDL",
@@ -4966,6 +5024,7 @@ impl Render for InvokeDbView {
             let modal = render_export_modal(
                 export_dialog,
                 self.active_field == ActiveField::ExportPath,
+                self.active_field == ActiveField::ExportSheetName,
                 t,
                 move |action, window, cx| {
                     v_export.update(cx, |this, cx| {
@@ -4983,6 +5042,10 @@ impl Render for InvokeDbView {
                     .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
                     .child(modal),
             );
+        }
+
+        for modal in self.render_data_tool_modals(cx) {
+            root = root.child(modal);
         }
 
         if let Some((_, ref prompt)) = self.close_tab_prompt {

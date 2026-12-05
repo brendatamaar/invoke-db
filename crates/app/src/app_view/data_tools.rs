@@ -1,0 +1,402 @@
+//! Phase 8 data tools (CSV/JSON import, backup/restore) wired into the shell.
+
+use gpui::{AnyElement, Context, IntoElement, KeyDownEvent, ParentElement, Styled, Window, div};
+
+use db_core::backup::CancelToken;
+use db_core::driver::{Credentials, DbEngine};
+use db_core::schema::ObjectKind;
+
+use crate::backup_ui::{
+    BackupDialogAction, BackupDialogEffect, BackupDialogState, BackupMode, render_backup_modal,
+};
+
+use crate::import_ui::{ImportDialogAction, ImportDialogState, ImportEffect, render_import_modal};
+use crate::runtime::{RuntimeCommand, RuntimeEvent};
+
+use super::InvokeDbView;
+
+pub(super) struct ImportSession {
+    profile_id: String,
+    dialog: ImportDialogState,
+}
+
+pub(super) struct BackupSession {
+    profile_id: String,
+    dialog: BackupDialogState,
+    /// Present while a job runs.
+    cancel: Option<CancelToken>,
+}
+
+/// State of the open Phase 8 dialogs.
+#[derive(Default)]
+pub(super) struct DataTools {
+    import: Option<ImportSession>,
+    backup: Option<BackupSession>,
+}
+
+fn modal_backdrop(modal: AnyElement) -> AnyElement {
+    div()
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+        .child(modal)
+        .into_any_element()
+}
+
+impl InvokeDbView {
+    // ----------------------------------------------------------------- Import
+
+    pub(super) fn open_import_for_table(
+        &mut self,
+        profile_id: &str,
+        schema: &str,
+        table: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id) else {
+            return;
+        };
+        if !rt.is_connected() {
+            self.status_message = "Connect the profile before importing".into();
+            cx.notify();
+            return;
+        }
+        let Some(info) = rt
+            .schema_cache
+            .get_table(schema, table)
+            .filter(|t| t.kind == ObjectKind::Table)
+        else {
+            self.status_message = format!("{schema}.{table} is not a loaded table");
+            cx.notify();
+            return;
+        };
+        let dialog =
+            ImportDialogState::for_table(rt.profile.name.clone(), rt.profile.config.engine, info);
+        self.data_tools.import = Some(ImportSession {
+            profile_id: profile_id.to_string(),
+            dialog,
+        });
+        cx.notify();
+    }
+
+    fn handle_import_action(&mut self, action: ImportDialogAction, cx: &mut Context<Self>) {
+        let Some(session) = self.data_tools.import.as_mut() else {
+            return;
+        };
+        match session.dialog.apply(action) {
+            ImportEffect::None | ImportEffect::Cancel => {}
+            ImportEffect::LoadPreview(request) => {
+                let _ = self
+                    .runtime
+                    .try_send(RuntimeCommand::PreviewImport { request });
+            }
+            ImportEffect::Start(job) => {
+                let profile_id = session.profile_id.clone();
+                let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id) else {
+                    return;
+                };
+                let sent = self.runtime.try_send(RuntimeCommand::RunImport {
+                    profile_id,
+                    config: rt.profile.config.clone(),
+                    prompt_password: None,
+                    policy: rt.profile.password_policy,
+                    job: *job,
+                });
+                self.status_message = if sent {
+                    "Importing...".into()
+                } else {
+                    "Runtime busy — import not started".into()
+                };
+            }
+            ImportEffect::Close => self.data_tools.import = None,
+        }
+        cx.notify();
+    }
+
+    /// Keystrokes for the backup dialog's text fields. Returns `true` when consumed.
+    fn handle_backup_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let Some(session) = self.data_tools.backup.as_mut() else {
+            return false;
+        };
+        if session.dialog.focused.is_none() {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        match key {
+            "escape" | "enter" => session.dialog.focused = None,
+            "backspace" => session.dialog.backspace(),
+            "v" if mods.control || mods.platform => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    session.dialog.type_text(&clean);
+                }
+            }
+            _ if mods.control || mods.alt || mods.platform => return true,
+            _ => {
+                if let Some(text) = event.keystroke.key_char.as_ref() {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        session.dialog.type_text(&clean);
+                    }
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    /// Keystrokes for the import / backup dialogs' text fields. Returns `true` when consumed.
+    pub(super) fn handle_data_tool_key(
+        &mut self,
+        event: &KeyDownEvent,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.handle_backup_key(event, cx) {
+            return true;
+        }
+        let Some(session) = self.data_tools.import.as_mut() else {
+            return false;
+        };
+        if session.dialog.focused.is_none() {
+            return false;
+        }
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+        match key {
+            "escape" => session.dialog.focused = None,
+            "enter" => {
+                session.dialog.focused = None;
+                self.handle_import_action(ImportDialogAction::LoadPreview, cx);
+                return true;
+            }
+            "backspace" => session.dialog.backspace(),
+            "v" if mods.control || mods.platform => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    session.dialog.type_text(&clean);
+                }
+            }
+            _ if mods.control || mods.alt || mods.platform => return true,
+            _ => {
+                if let Some(text) = event.keystroke.key_char.as_ref() {
+                    let clean: String = text.chars().filter(|c| !c.is_control()).collect();
+                    if !clean.is_empty() {
+                        session.dialog.type_text(&clean);
+                    }
+                }
+            }
+        }
+        cx.notify();
+        true
+    }
+
+    // ---------------------------------------------------------- Backup/restore
+
+    pub(super) fn open_backup(&mut self, cx: &mut Context<Self>) {
+        if self
+            .data_tools
+            .backup
+            .as_ref()
+            .is_some_and(|b| b.dialog.is_running())
+        {
+            cx.notify();
+            return;
+        }
+        let Some(rt) = self.active_profile().filter(|rt| rt.is_connected()) else {
+            self.status_message = "Connect a Postgres or MySQL profile first".into();
+            cx.notify();
+            return;
+        };
+        if rt.profile.config.engine == DbEngine::Sqlite {
+            self.status_message =
+                "SQLite has no pg_dump/mysqldump — copy the database file instead".into();
+            cx.notify();
+            return;
+        }
+        let mut dialog = BackupDialogState::new(
+            rt.profile.name.clone(),
+            &rt.profile.config,
+            BackupMode::Backup,
+            std::time::SystemTime::now(),
+        );
+        let profile_id = rt.profile.id.clone();
+        let effect = dialog.initial_effect();
+        self.data_tools.backup = Some(BackupSession {
+            profile_id,
+            dialog,
+            cancel: None,
+        });
+        if let Some(effect) = effect {
+            self.run_backup_effect(effect);
+        }
+        cx.notify();
+    }
+
+    fn handle_backup_action(&mut self, action: BackupDialogAction, cx: &mut Context<Self>) {
+        let Some(session) = self.data_tools.backup.as_mut() else {
+            return;
+        };
+        if let Some(effect) = session.dialog.handle_action(action) {
+            self.run_backup_effect(effect);
+        }
+        cx.notify();
+    }
+
+    fn run_backup_effect(&mut self, effect: BackupDialogEffect) {
+        let Some(session) = self.data_tools.backup.as_mut() else {
+            return;
+        };
+        match effect {
+            BackupDialogEffect::DetectTool {
+                kind,
+                explicit,
+                server_version,
+            } => {
+                let _ = self.runtime.try_send(RuntimeCommand::BackupDetectTool {
+                    kind,
+                    explicit,
+                    server_version,
+                });
+            }
+            BackupDialogEffect::Start => {
+                let Some(rt) = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.profile.id == session.profile_id)
+                else {
+                    return;
+                };
+                // The runtime fills in the tunnel endpoint and the password.
+                let Ok(spec) = session
+                    .dialog
+                    .prepare_run(&rt.profile.config, &Credentials::default())
+                else {
+                    return;
+                };
+                let cancel = CancelToken::new();
+                session.cancel = Some(cancel.clone());
+                let _ = self.runtime.try_send(RuntimeCommand::RunBackup {
+                    profile_id: session.profile_id.clone(),
+                    config: rt.profile.config.clone(),
+                    prompt_password: None,
+                    policy: rt.profile.password_policy,
+                    spec,
+                    cancel,
+                });
+                self.status_message = "Backup / restore running...".into();
+            }
+            BackupDialogEffect::Cancel => {
+                if let Some(cancel) = &session.cancel {
+                    cancel.cancel();
+                }
+            }
+            BackupDialogEffect::Close => self.data_tools.backup = None,
+        }
+    }
+
+    // --------------------------------------------------------- Runtime events
+
+    pub(super) fn on_data_tool_event(&mut self, event: RuntimeEvent) {
+        match event {
+            RuntimeEvent::ImportPreviewLoaded { request, result } => {
+                if let Some(session) = self.data_tools.import.as_mut()
+                    && session.dialog.path.trim() == request.path.to_string_lossy()
+                    && session.dialog.source == request.options
+                {
+                    session.dialog.apply_preview(result);
+                }
+            }
+            RuntimeEvent::BackupToolDetected { kind, result } => {
+                if let Some(session) = self.data_tools.backup.as_mut() {
+                    session.dialog.apply_tool_detected(kind, result);
+                }
+            }
+            RuntimeEvent::Backup { profile_id, event } => {
+                if let Some(session) = self.data_tools.backup.as_mut()
+                    && session.profile_id == profile_id
+                {
+                    session.dialog.apply_event(event);
+                }
+            }
+            RuntimeEvent::BackupFinished { profile_id, result } => {
+                self.status_message = match &result {
+                    Ok(report) => format!("Backup / restore finished: {:?}", report.outcome),
+                    Err(e) => format!("Backup / restore failed: {e}"),
+                };
+                if let Some(session) = self.data_tools.backup.as_mut()
+                    && session.profile_id == profile_id
+                {
+                    session.cancel = None;
+                    session.dialog.apply_finished(result);
+                }
+            }
+            RuntimeEvent::Import { profile_id, event } => {
+                if let crate::import_ui::ImportEvent::Finished(report) = &event {
+                    self.status_message = if report.committed() {
+                        format!("Import committed: {} row(s)", report.rows_inserted)
+                    } else {
+                        "Import rolled back".into()
+                    };
+                }
+                if let Some(session) = self.data_tools.import.as_mut()
+                    && session.profile_id == profile_id
+                {
+                    session.dialog.apply_event(event);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A profile went away: a finished/idle import dialog for it is closed;
+    /// a running one stays open to show its rollback result.
+    pub(super) fn close_data_tools_for(&mut self, profile_id: &str) {
+        if self
+            .data_tools
+            .import
+            .as_ref()
+            .is_some_and(|s| s.profile_id == profile_id && !s.dialog.is_running())
+        {
+            self.data_tools.import = None;
+        }
+        if self
+            .data_tools
+            .backup
+            .as_ref()
+            .is_some_and(|s| s.profile_id == profile_id && !s.dialog.is_running())
+        {
+            self.data_tools.backup = None;
+        }
+    }
+
+    // --------------------------------------------------------------- Render
+
+    pub(super) fn render_data_tool_modals(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut modals = Vec::new();
+        if let Some(session) = &self.data_tools.import {
+            let view = cx.entity().clone();
+            modals.push(modal_backdrop(render_import_modal(
+                &session.dialog,
+                &self.tokens,
+                move |action, _window: &mut Window, cx| {
+                    view.update(cx, |this, cx| this.handle_import_action(action, cx));
+                },
+            )));
+        }
+        if let Some(session) = &self.data_tools.backup {
+            let view = cx.entity().clone();
+            modals.push(modal_backdrop(render_backup_modal(
+                &session.dialog,
+                &self.tokens,
+                move |action, _window: &mut Window, cx| {
+                    view.update(cx, |this, cx| this.handle_backup_action(action, cx));
+                },
+            )));
+        }
+        modals
+    }
+}

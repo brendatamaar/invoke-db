@@ -760,6 +760,17 @@ impl LocalForward {
         }
     }
 
+    /// Like [`Self::close`], but returns only once the accept task is gone,
+    /// i.e. the local port is really released.
+    pub async fn close_and_wait(&self) {
+        self.stop.send_replace(true);
+        let task = self.task.lock().ok().and_then(|mut t| t.take());
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     /// `true` once the forward stopped (closed, or its tunnel went away).
     pub fn is_closed(&self) -> bool {
         *self.stop.borrow()
