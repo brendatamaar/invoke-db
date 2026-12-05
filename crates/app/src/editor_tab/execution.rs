@@ -2,6 +2,7 @@
 //! and the `B2` unsafe-DML confirmation guard (`UPDATE`/`DELETE` without a
 //! top-level `WHERE`).
 
+use db_core::driver::NamedParam;
 use db_core::session::{
     QueryId, SessionCore, SessionInput, SessionMode, SessionState, step as step_session,
 };
@@ -12,6 +13,17 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
 };
 use ui_kit::{ButtonVariant, SqlEditorState, ThemeTokens, button_base};
+
+use crate::param_ui::HistoryParamValues;
+
+/// Statements ready to send to the runtime, plus their `:name` bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExecutionDispatch {
+    /// `(result_tab_id, sql)` per statement; `${name}` already substituted.
+    pub statements: Vec<(u64, String)>,
+    /// `:name` bindings (empty for parameter-free SQL).
+    pub params: Vec<NamedParam>,
+}
 
 /// Which portion of the SQL editor buffer to execute.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -160,6 +172,9 @@ pub struct QueryResultTab {
     pub status: ResultTabStatus,
     pub elapsed_ms: Option<f64>,
     pub error: Option<String>,
+    /// Parameter values to record in Query History; `Some` only when the
+    /// connection's "save parameter values" toggle was on for this run.
+    pub history_params: Option<HistoryParamValues>,
 }
 
 impl QueryResultTab {
@@ -183,6 +198,7 @@ impl QueryResultTab {
             status: ResultTabStatus::Running,
             elapsed_ms: None,
             error: None,
+            history_params: None,
         }
     }
 
@@ -301,6 +317,10 @@ impl QueryResultTab {
 pub struct UnsafeDmlDialog {
     pub statements: Vec<PlannedStatement>,
     pub unsafe_indices: Vec<usize>,
+    /// `:name` bindings carried through confirmation (empty without params).
+    pub params: Vec<NamedParam>,
+    /// Query History parameter values (see [`QueryResultTab::history_params`]).
+    pub history_params: Option<HistoryParamValues>,
 }
 
 impl UnsafeDmlDialog {
@@ -580,6 +600,8 @@ mod tests {
         let dialog = UnsafeDmlDialog {
             statements,
             unsafe_indices,
+            params: Vec::new(),
+            history_params: None,
         };
         assert_eq!(dialog.flagged_statements().len(), 2);
         assert_eq!(dialog.flagged_statements()[0].sql, "DELETE FROM temp_rows");

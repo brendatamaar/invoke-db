@@ -17,7 +17,7 @@ use std::time::Instant;
 use async_channel::{Receiver, Sender};
 use db_core::driver::{
     BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbDriver, DbEngine, DbError, DbSession,
-    MetadataSession,
+    MetadataSession, NamedParam,
 };
 use db_core::export::{
     ExportOptions, ExportStats, StreamingExporter, build_table_export_select_sql,
@@ -35,6 +35,14 @@ use crate::editor_tab::{
 };
 use crate::history::{QueryHistory, QueryHistoryStore};
 use crate::profiles::{ConnectionProfile, PasswordPolicy, ProfileStore};
+use crate::ssh_tunnels::{SharedTunnelRegistry, TunnelEntry, TunnelRegistry, lock_registry};
+use crate::ssh_ui::{
+    AppHostKeyVerifier, CredentialSshSecrets, HostKeyUiRequest, KnownHostsStore,
+    SharedKnownHosts, SshProfileSettings, SshSecretPromptRequest, secret_kind_for_hop,
+    shared_known_hosts,
+};
+use db_core::driver::Endpoint;
+use db_transport::ssh::{SshError, SshTunnel, default_agent_provider};
 
 /// Bounded capacity for UI -> Tokio commands.
 pub const COMMAND_CHANNEL_CAPACITY: usize = 64;
@@ -73,6 +81,20 @@ pub enum RuntimeCommand {
     DisconnectProfile {
         profile_id: String,
     },
+    /// `Q3` `StartSshHandshake`: open the ONE shared SSH tunnel of a profile
+    /// (host keys verified for every hop, no bypass) and an automatic local
+    /// forward to `target`. DB connections are opened afterwards, only once
+    /// the UI's `Q3` core reached `Connected`.
+    OpenSshTunnel {
+        profile_id: String,
+        profile_name: String,
+        settings: SshProfileSettings,
+        target: Endpoint,
+    },
+    /// `Q3` `CloseSshTunnel` / `AbortSshHandshake`.
+    CloseSshTunnel {
+        profile_id: String,
+    },
     LoadFileBindings,
     SaveFileBindings(SqlFileBindings),
     OpenSqlFile {
@@ -84,6 +106,12 @@ pub enum RuntimeCommand {
         path: PathBuf,
         content: String,
     },
+    /// Run `statements` (`(result_tab_id, sql)`) on the tab's session.
+    ///
+    /// `sql` has `${name}` already substituted. When `params` is non-empty each
+    /// statement goes through `DbSession::execute_query_with_params` with the
+    /// full binding list (drivers bind the `:name`s the statement uses and
+    /// ignore the rest); otherwise `execute_query` is used unchanged.
     ExecuteStatements {
         tab_id: u64,
         profile_id: String,
@@ -91,6 +119,7 @@ pub enum RuntimeCommand {
         prompt_password: Option<String>,
         policy: PasswordPolicy,
         statements: Vec<(u64, String)>,
+        params: Vec<NamedParam>,
     },
     CloseTabSession {
         tab_id: u64,
@@ -173,6 +202,27 @@ pub enum RuntimeEvent {
         error: String,
     },
     ProfileDisconnected {
+        profile_id: String,
+    },
+    /// Host-key verification traffic for the modal / `Q3` core.
+    SshHostKey(HostKeyUiRequest),
+    /// Password / passphrase prompt for an SSH hop.
+    SshSecretPrompt(SshSecretPromptRequest),
+    /// Every hop verified + authenticated; local forward listening.
+    SshTunnelEstablished {
+        profile_id: String,
+        local_endpoint: Endpoint,
+        elapsed_ms: f64,
+    },
+    SshTunnelFailed {
+        profile_id: String,
+        error: String,
+    },
+    /// Involuntary loss of the SSH connection (`Q3` `TunnelNetworkDrop`).
+    SshTunnelDropped {
+        profile_id: String,
+    },
+    SshTunnelClosed {
         profile_id: String,
     },
     DatabasesLoaded {
@@ -435,6 +485,35 @@ async fn worker_main(
     let mut tab_sessions: HashMap<u64, (String, Box<dyn DbSession>)> = HashMap::new();
     let mut tab_cancels: HashMap<u64, Arc<dyn CancelHandle>> = HashMap::new();
 
+    // --- Phase 5: SSH tunnels -------------------------------------------------
+    let tunnels: SharedTunnelRegistry = Arc::new(std::sync::Mutex::new(TunnelRegistry::new()));
+    // Loaded lazily here (worker thread, after the first frame). A corrupt file
+    // is an error, never "empty": that would turn a mismatch into a prompt.
+    let known_hosts: Result<SharedKnownHosts, String> =
+        KnownHostsStore::load(KnownHostsStore::path_next_to(profile_store.path()))
+            .map(shared_known_hosts)
+            .map_err(|e| e.to_string());
+    let (host_key_tx, host_key_rx) = async_channel::unbounded::<HostKeyUiRequest>();
+    let (secret_tx, secret_rx) = async_channel::unbounded::<SshSecretPromptRequest>();
+    {
+        let host_ev_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            while let Ok(req) = host_key_rx.recv().await {
+                if host_ev_tx.send(RuntimeEvent::SshHostKey(req)).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let secret_ev_tx = ev_tx.clone();
+        tokio::spawn(async move {
+            while let Ok(req) = secret_rx.recv().await {
+                if secret_ev_tx.send(RuntimeEvent::SshSecretPrompt(req)).await.is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     while let Ok(cmd) = cmd_rx.recv().await {
         match cmd {
             RuntimeCommand::LoadProfiles => {
@@ -514,6 +593,18 @@ async fn worker_main(
                     (None, PasswordPolicy::AlwaysAsk) => None,
                 };
 
+                let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
+                let config = match resolved {
+                    Ok(config) => config,
+                    Err(error) => {
+                        if !emit(&ev_tx, RuntimeEvent::ProfileConnectFailed { profile_id, error })
+                            .await
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let creds = Credentials { password };
                 let started = Instant::now();
                 let mut session = match driver.open_metadata_session(&config, &creds).await {
@@ -734,6 +825,11 @@ async fn worker_main(
             }
             RuntimeCommand::DisconnectProfile { profile_id } => {
                 metadata_sessions.remove(&profile_id);
+                // Q3 InvNoCloseTunnelWithActiveSessions: only tear the tunnel
+                // down once no tab session of this profile is left.
+                if !tab_sessions.values().any(|(pid, _)| pid == &profile_id) {
+                    close_tunnel(&tunnels, &profile_id).await;
+                }
                 if !emit(&ev_tx, RuntimeEvent::ProfileDisconnected { profile_id }).await {
                     break;
                 }
@@ -799,6 +895,7 @@ async fn worker_main(
                 prompt_password,
                 policy,
                 statements,
+                params,
             } => {
                 // Close prior tab session if bound profile changed.
                 let needs_open = match tab_sessions.get(&tab_id) {
@@ -854,6 +951,32 @@ async fn worker_main(
                         (None, PasswordPolicy::AlwaysAsk) => None,
                     };
 
+                    let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
+                let config = match resolved {
+                        Ok(config) => config,
+                        Err(error) => {
+                            let mut broken = false;
+                            for (result_tab_id, _) in statements {
+                                if !emit(
+                                    &ev_tx,
+                                    RuntimeEvent::QueryError {
+                                        tab_id,
+                                        result_tab_id,
+                                        error: error.clone(),
+                                    },
+                                )
+                                .await
+                                {
+                                    broken = true;
+                                    break;
+                                }
+                            }
+                            if broken {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
                     let creds = Credentials { password };
                     match driver.open_session(&config, &creds).await {
                         Ok(session) => {
@@ -904,7 +1027,14 @@ async fn worker_main(
                         break;
                     };
                     let started = Instant::now();
-                    match session.execute_query(&sql, INITIAL_PAGE_ROWS).await {
+                    let outcome = if params.is_empty() {
+                        session.execute_query(&sql, INITIAL_PAGE_ROWS).await
+                    } else {
+                        session
+                            .execute_query_with_params(&sql, &params, INITIAL_PAGE_ROWS)
+                            .await
+                    };
+                    match outcome {
                         Ok(result) => {
                             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                             if let Some(schema) = result.schema
@@ -1316,6 +1446,16 @@ async fn worker_main(
                     }
                 };
 
+                let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
+                let config = match resolved {
+                    Ok(config) => config,
+                    Err(error) => {
+                        if !emit(&ev_tx, RuntimeEvent::ExportFailed { error }).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
                 let res = stream_table_export_to_file(
                     &driver,
                     &config,
@@ -1333,14 +1473,203 @@ async fn worker_main(
                     break;
                 }
             }
+            RuntimeCommand::OpenSshTunnel {
+                profile_id,
+                profile_name,
+                settings,
+                target,
+            } => {
+                let known_hosts = match &known_hosts {
+                    Ok(store) => store.clone(),
+                    Err(error) => {
+                        let error = format!("known_hosts.json is unreadable: {error}");
+                        if !emit(&ev_tx, RuntimeEvent::SshTunnelFailed { profile_id, error }).await {
+                            break;
+                        }
+                        continue;
+                    }
+                };
+                // Never two tunnels for one profile (InvSingleSharedTunnelPerProfile).
+                close_tunnel(&tunnels, &profile_id).await;
+                // Runs as its own task so the worker stays responsive while the
+                // user answers the host-key / secret prompts.
+                tokio::spawn(open_ssh_tunnel_task(
+                    profile_id,
+                    profile_name,
+                    settings,
+                    target,
+                    SshTaskDeps {
+                        tunnels: tunnels.clone(),
+                        known_hosts,
+                        cred_store: cred_store.clone(),
+                        host_key_tx: host_key_tx.clone(),
+                        secret_tx: secret_tx.clone(),
+                        ev_tx: ev_tx.clone(),
+                    },
+                ));
+            }
+            RuntimeCommand::CloseSshTunnel { profile_id } => {
+                if tab_sessions.values().any(|(pid, _)| pid == &profile_id) {
+                    // Refuse: Q3 never closes a tunnel under active sessions.
+                    continue;
+                }
+                metadata_sessions.remove(&profile_id);
+                if close_tunnel(&tunnels, &profile_id).await
+                    && !emit(&ev_tx, RuntimeEvent::SshTunnelClosed { profile_id }).await
+                {
+                    break;
+                }
+            }
             RuntimeCommand::Shutdown => {
                 tab_cancels.clear();
                 for (_, (_, session)) in tab_sessions.drain() {
                     let _ = session.close().await;
                 }
                 metadata_sessions.clear();
+                let ids: Vec<String> = {
+                    let reg = lock_registry(&tunnels);
+                    reg.profile_ids().map(str::to_string).collect()
+                };
+                for id in ids {
+                    close_tunnel(&tunnels, &id).await;
+                }
                 break;
             }
+        }
+    }
+}
+
+/// Remove and close the profile's tunnel. Returns `true` if one existed.
+async fn close_tunnel(tunnels: &SharedTunnelRegistry, profile_id: &str) -> bool {
+    let entry = lock_registry(tunnels).remove(profile_id);
+    match entry {
+        Some(entry) => {
+            entry.forward.close();
+            let _ = entry.tunnel.close().await;
+            true
+        }
+        None => false,
+    }
+}
+
+struct SshTaskDeps {
+    tunnels: SharedTunnelRegistry,
+    known_hosts: SharedKnownHosts,
+    cred_store: Arc<dyn CredentialStore>,
+    host_key_tx: Sender<HostKeyUiRequest>,
+    secret_tx: Sender<SshSecretPromptRequest>,
+    ev_tx: Sender<RuntimeEvent>,
+}
+
+/// How often a live tunnel is checked for an involuntary drop.
+const TUNNEL_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+
+async fn open_ssh_tunnel_task(
+    profile_id: String,
+    profile_name: String,
+    settings: SshProfileSettings,
+    target: Endpoint,
+    deps: SshTaskDeps,
+) {
+    let started = Instant::now();
+    let config = settings.tunnel.clone();
+    let secrets = CredentialSshSecrets::new(
+        profile_id.clone(),
+        profile_name.clone(),
+        deps.cred_store.clone(),
+        settings.secret_policies.clone(),
+        deps.secret_tx.clone(),
+    );
+    let verifier = AppHostKeyVerifier::new(
+        profile_id.clone(),
+        profile_name,
+        config.hops.len(),
+        deps.known_hosts.clone(),
+        deps.host_key_tx.clone(),
+    );
+    let result = SshTunnel::connect(
+        config.clone(),
+        secrets.clone().into_shared(),
+        verifier.into_shared(),
+        default_agent_provider(),
+    )
+    .await;
+
+    let tunnel = match result {
+        Ok(tunnel) => tunnel,
+        Err(err) => {
+            // A rejected saved secret must not be retried forever.
+            if let SshError::AuthFailed { hop_index, .. } = &err
+                && let Some(hop) = config.hops.get(*hop_index)
+                && let Some(kind) = secret_kind_for_hop(hop)
+            {
+                let _ = secrets.forget(hop, kind);
+            }
+            let _ = deps
+                .ev_tx
+                .send(RuntimeEvent::SshTunnelFailed {
+                    profile_id,
+                    error: err.to_string(),
+                })
+                .await;
+            return;
+        }
+    };
+
+    let forward = match tunnel.local_forward(&target).await {
+        Ok(forward) => forward,
+        Err(err) => {
+            let _ = tunnel.close().await;
+            let _ = deps
+                .ev_tx
+                .send(RuntimeEvent::SshTunnelFailed {
+                    profile_id,
+                    error: format!("local port forward failed: {err}"),
+                })
+                .await;
+            return;
+        }
+    };
+    let local_endpoint = forward.local_endpoint.clone();
+    lock_registry(&deps.tunnels).insert(
+        profile_id.clone(),
+        TunnelEntry {
+            tunnel: tunnel.clone(),
+            forward,
+        },
+    );
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    if deps
+        .ev_tx
+        .send(RuntimeEvent::SshTunnelEstablished {
+            profile_id: profile_id.clone(),
+            local_endpoint,
+            elapsed_ms,
+        })
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    // Watch for an involuntary drop until the entry is replaced or closed.
+    loop {
+        tokio::time::sleep(TUNNEL_WATCH_INTERVAL).await;
+        let dropped = {
+            let reg = lock_registry(&deps.tunnels);
+            if !reg.holds(&profile_id, &tunnel) {
+                return;
+            }
+            reg.get(&profile_id).is_some_and(|e| !e.is_live())
+        };
+        if dropped {
+            // Keep the (dead) entry registered: resolve() fails closed until
+            // the UI acknowledges with CloseSshTunnel / DisconnectProfile.
+            let _ = deps
+                .ev_tx
+                .send(RuntimeEvent::SshTunnelDropped { profile_id })
+                .await;
+            return;
         }
     }
 }
@@ -1808,6 +2137,7 @@ mod tests {
             config: profile.config.clone(),
             prompt_password: None,
             policy: PasswordPolicy::Save,
+            params: Vec::new(),
             statements: vec![
                 (10, "SELECT 42".into()),
                 (11, "UPDATE users SET active = true WHERE id = 1".into()),
@@ -1870,6 +2200,7 @@ mod tests {
             config: profile.config.clone(),
             prompt_password: None,
             policy: PasswordPolicy::AlwaysAsk,
+            params: Vec::new(),
             statements: vec![
                 (1, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT)".into()),
                 (2, "INSERT INTO items (id, label) VALUES (1, 'Alpha'), (2, 'Beta, \"Quoted\"')".into()),
@@ -1913,6 +2244,103 @@ mod tests {
                 assert!(text.contains("2,\"Beta, \"\"Quoted\"\"\""));
             }
             other => panic!("expected ExportCompleted, got {other:?}"),
+        }
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn execute_statements_with_params_binds_through_sqlite_driver() {
+        use db_core::driver::ParamValue;
+
+        let dir = std::env::temp_dir().join(format!(
+            "invoke-db-rt-params-{}-{}",
+            std::process::id(),
+            generate_profile_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let profile = ConnectionProfile::new_sqlite(
+            "sqlite-p",
+            "Params SQLite",
+            dir.join("p.sqlite").to_string_lossy().into_owned(),
+            false,
+        );
+        let store = ProfileStore::new(dir.join("profiles.json"));
+        let mut rt = AppRuntimeHandle::spawn(Arc::new(InMemoryCredStore::new()), store);
+        let text = |s: &str| ParamValue::Text(s.to_string());
+
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 9,
+            profile_id: "sqlite-p".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::AlwaysAsk,
+            statements: vec![
+                (1, "CREATE TABLE t (id INTEGER, label TEXT)".into()),
+                (
+                    2,
+                    "INSERT INTO t VALUES (:id, :label), (:id + 1, ':label')".into()
+                ),
+                (
+                    3,
+                    "SELECT count(*) FROM t WHERE id = :id AND label IS NOT :nothing".into()
+                ),
+                (4, "SELECT :missing".into()),
+            ],
+            params: vec![
+                ("id".into(), text("41")),
+                ("label".into(), text("x")),
+                ("nothing".into(), ParamValue::Null),
+            ],
+        }));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::TabSessionOpened { tab_id: 9, .. }
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QueryAffectedRows {
+                result_tab_id: 1,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QueryAffectedRows {
+                result_tab_id: 2,
+                affected_rows: 2,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rt.ev_rx.recv_blocking().unwrap(),
+            RuntimeEvent::QuerySchema {
+                result_tab_id: 3,
+                ..
+            }
+        ));
+        match rt.ev_rx.recv_blocking().unwrap() {
+            RuntimeEvent::QueryPage {
+                result_tab_id: 3,
+                page,
+                eof: true,
+                ..
+            } => {
+                assert_eq!(page.row_count, 1);
+                let mut cell = String::new();
+                page.columns[0].format_cell(0, 64, &mut cell);
+                assert_eq!(cell, "1", "`id = :id` matched the INTEGER column");
+            }
+            other => panic!("expected QueryPage, got {other:?}"),
+        }
+        match rt.ev_rx.recv_blocking().unwrap() {
+            RuntimeEvent::QueryError {
+                result_tab_id: 4,
+                error,
+                ..
+            } => assert!(error.contains(":missing"), "{error}"),
+            other => panic!("expected QueryError, got {other:?}"),
         }
 
         rt.shutdown();

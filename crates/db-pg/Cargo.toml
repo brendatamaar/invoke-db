@@ -12,6 +12,7 @@ db-sql = { workspace = true }
 tokio = { workspace = true }
 tokio-postgres = { workspace = true }
 postgres-types = { workspace = true }
+bytes = "1"
 async-channel = { workspace = true }
 futures-util = { workspace = true }
 thiserror = { workspace = true }

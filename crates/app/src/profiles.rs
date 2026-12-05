@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use db_core::connection::{
+    Fingerprint,
     ProfileCore, ProfileEffect, ProfileInput, ProfileState, SessionId, TransportKind, step,
 };
 use db_core::driver::{ConnectionConfig, DbEngine, Endpoint, SslMode};
@@ -22,6 +23,8 @@ use db_core::schema::SchemaCache;
 use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+
+use crate::ssh_ui::SshProfileSettings;
 
 static NEXT_PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -63,6 +66,14 @@ pub struct ConnectionProfile {
     pub password_policy: PasswordPolicy,
     #[serde(default = "default_transport_kind")]
     pub transport_kind: TransportKind,
+    /// Per-connection "save parameter values in Query History" toggle
+    /// (PRD § Query history). Defaults to `false`; absent in older JSON.
+    #[serde(default)]
+    pub save_param_values: bool,
+    /// Optional SSH tunnel (Phase 5, `Q3`). `Some` ⇒ the profile connects
+    /// through a shared [`db_transport::ssh::SshTunnel`]; absent in older JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshProfileSettings>,
 }
 
 const fn default_transport_kind() -> TransportKind {
@@ -70,6 +81,27 @@ const fn default_transport_kind() -> TransportKind {
 }
 
 impl ConnectionProfile {
+    /// Transport actually used: SSH whenever SSH settings are present
+    /// (network engines only; SQLite is always a local file).
+    pub fn effective_transport_kind(&self) -> TransportKind {
+        if self.uses_ssh() {
+            TransportKind::SshTunnel
+        } else {
+            TransportKind::Direct
+        }
+    }
+
+    /// `true` when this profile must connect through an SSH tunnel.
+    pub fn uses_ssh(&self) -> bool {
+        self.ssh.is_some() && self.config.engine != DbEngine::Sqlite
+    }
+
+    /// Set (or clear) the SSH settings and keep `transport_kind` consistent.
+    pub fn set_ssh(&mut self, ssh: Option<SshProfileSettings>) {
+        self.ssh = ssh;
+        self.transport_kind = self.effective_transport_kind();
+    }
+
     /// Construct a new direct PostgreSQL connection profile.
     #[allow(clippy::too_many_arguments)]
     pub fn new_postgres(
@@ -97,6 +129,8 @@ impl ConnectionProfile {
             },
             password_policy,
             transport_kind: TransportKind::Direct,
+            save_param_values: false,
+            ssh: None,
         }
     }
 
@@ -127,6 +161,8 @@ impl ConnectionProfile {
             },
             password_policy,
             transport_kind: TransportKind::Direct,
+            save_param_values: false,
+            ssh: None,
         }
     }
 
@@ -162,6 +198,8 @@ impl ConnectionProfile {
             },
             password_policy: PasswordPolicy::AlwaysAsk,
             transport_kind: TransportKind::Direct,
+            save_param_values: false,
+            ssh: None,
         }
     }
 
@@ -327,7 +365,16 @@ impl ProfileRuntimeState {
 
     /// Begin connecting this profile using its configured [`TransportKind`].
     pub fn connect(&mut self) -> Vec<ProfileEffect> {
-        self.step(ProfileInput::ConnectProfile(self.profile.transport_kind))
+        self.step(ProfileInput::ConnectProfile(
+            self.profile.effective_transport_kind(),
+        ))
+    }
+
+    /// Load the persisted known-hosts pin of the entry hop into the `Q3` core
+    /// (Quint `pinnedFingerprint` survives across connects). Called right
+    /// before feeding `ReceiveHostKey` for the entry hop.
+    pub fn seed_pinned_fingerprint(&mut self, fingerprint: Fingerprint) {
+        self.core.pinned_fingerprint = fingerprint;
     }
 
     /// Open the dedicated metadata connection for the Schema Browser.
@@ -525,4 +572,120 @@ mod tests {
         assert_eq!(rt.core.profile_state, ProfileState::Disconnected);
         assert_eq!(rt.active_connection_count(), 0);
     }
+
+    #[test]
+    fn save_param_values_defaults_off_and_old_json_still_loads() {
+        let p = ConnectionProfile::new_sqlite("s-1", "S", "/tmp/x.sqlite", false);
+        assert!(!p.save_param_values);
+
+        // Profile JSON written before Phase 6 has no `save_param_values` key.
+        let mut value = serde_json::to_value(&p).unwrap();
+        value.as_object_mut().unwrap().remove("save_param_values");
+        let old: ConnectionProfile = serde_json::from_value(value).unwrap();
+        assert!(!old.save_param_values);
+
+        let mut on = p.clone();
+        on.save_param_values = true;
+        let json = serde_json::to_string(&on).unwrap();
+        assert!(json.contains("\"save_param_values\":true"));
+        let back: ConnectionProfile = serde_json::from_str(&json).unwrap();
+        assert!(back.save_param_values);
+    }
+
+    // ---- Phase 5: SSH profiles + Q3 tunnel flow ---------------------------------
+
+    fn ssh_settings() -> SshProfileSettings {
+        use db_transport::ssh::{SshAuthMethod, SshHop, SshTunnelConfig};
+        SshProfileSettings {
+            tunnel: SshTunnelConfig::single(SshHop::new(
+                "bastion.example",
+                22,
+                "ops",
+                SshAuthMethod::Agent,
+            )),
+            secret_policies: Vec::new(),
+        }
+    }
+
+    fn pg_profile() -> ConnectionProfile {
+        ConnectionProfile::new_postgres(
+            "p-ssh",
+            "PG via bastion",
+            "10.0.0.5",
+            5432,
+            "app",
+            "app",
+            SslMode::Prefer,
+            PasswordPolicy::Save,
+        )
+    }
+
+    #[test]
+    fn old_profile_json_without_ssh_still_loads_and_is_direct() {
+        let mut v = serde_json::to_value(pg_profile()).unwrap();
+        v.as_object_mut().unwrap().remove("ssh");
+        let loaded: ConnectionProfile = serde_json::from_value(v).unwrap();
+        assert!(loaded.ssh.is_none());
+        assert_eq!(loaded.effective_transport_kind(), TransportKind::Direct);
+        // Direct profiles do not even serialize the field.
+        assert!(!serde_json::to_string(&loaded).unwrap().contains("\"ssh\""));
+    }
+
+    #[test]
+    fn set_ssh_switches_transport_and_roundtrips() {
+        let mut p = pg_profile();
+        p.set_ssh(Some(ssh_settings()));
+        assert_eq!(p.transport_kind, TransportKind::SshTunnel);
+        let back: ConnectionProfile =
+            serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back, p);
+        p.set_ssh(None);
+        assert_eq!(p.transport_kind, TransportKind::Direct);
+        // SQLite is a local file: SSH settings never apply.
+        let mut lite = ConnectionProfile::new_sqlite("l", "Lite", ":memory:", false);
+        lite.set_ssh(Some(ssh_settings()));
+        assert_eq!(lite.effective_transport_kind(), TransportKind::Direct);
+    }
+
+    #[test]
+    fn ssh_profile_q3_flow_gates_metadata_on_verified_tunnel() {
+        let mut p = pg_profile();
+        p.set_ssh(Some(ssh_settings()));
+        let mut rt = ProfileRuntimeState::new(p);
+        let _ = rt.on_app_start();
+        assert_eq!(rt.connect(), vec![ProfileEffect::StartSshHandshake]);
+        // No DB connection before the tunnel is verified + established.
+        assert!(rt.open_metadata_conn().is_empty());
+        // TunnelEstablished without a verified host key is ignored (no bypass).
+        let _ = rt.step(ProfileInput::TunnelEstablished);
+        assert!(!rt.is_connected());
+        // First connect: prompt -> accept -> pin + confirm.
+        let fp = Fingerprint(42);
+        assert_eq!(
+            rt.step(ProfileInput::ReceiveHostKey(fp)),
+            vec![ProfileEffect::PromptHostFingerprint(fp)]
+        );
+        assert_eq!(
+            rt.step(ProfileInput::AcceptHostKey),
+            vec![ProfileEffect::PinHostKey(fp), ProfileEffect::ConfirmHostKey]
+        );
+        let _ = rt.step(ProfileInput::TunnelEstablished);
+        assert!(rt.is_connected());
+        assert!(rt.open_metadata_conn().contains(&ProfileEffect::OpenDbConnection(
+            db_core::connection::ConnOwner::MetadataConn
+        )));
+        // Disconnect closes metadata AND the tunnel.
+        let effects = rt.request_disconnect();
+        assert!(effects.contains(&ProfileEffect::CloseSshTunnel));
+        let _ = rt.teardown_complete();
+        assert_eq!(rt.core.tunnel_count, 0);
+        // Reconnect with a pinned key that changed: hard abort, no prompt.
+        let _ = rt.connect();
+        rt.seed_pinned_fingerprint(fp);
+        let effects = rt.step(ProfileInput::ReceiveHostKey(Fingerprint(7)));
+        assert!(effects.contains(&ProfileEffect::AbortSshHandshake));
+        assert!(effects.contains(&ProfileEffect::NotifyHostKeyMismatch(Fingerprint(7))));
+        assert_eq!(rt.core.profile_state, ProfileState::Disconnected);
+    }
+
 }

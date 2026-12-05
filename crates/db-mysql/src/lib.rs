@@ -5,6 +5,7 @@
 pub mod ddl;
 pub mod decoder;
 pub mod metadata;
+pub mod params;
 pub mod session;
 
 use db_core::driver::{
@@ -26,6 +27,7 @@ pub use metadata::{
     TablePrivilegeRow, UserPrivilegeRow, aggregate_mysql_privileges, parse_current_roles,
     parse_mysql_grantee,
 };
+pub use params::{resolve_mysql_params, to_mysql_value};
 pub use session::{MysqlCancelHandle, MysqlSession};
 
 /// Adaptive initial page size for TTFR < 100 ms.

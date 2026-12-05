@@ -15,7 +15,8 @@ pub use connection::{
 };
 pub use driver::{
     BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbDriver, DbEngine, DbError, DbSession,
-    Endpoint, MetadataSession, PageBatch, QuerySchema, SslMode, StatementResult,
+    Endpoint, MetadataSession, NamedParam, PageBatch, ParamValue, QuerySchema, SslMode,
+    StatementResult,
 };
 pub use edit_queue::{
     CommitFailure, EditQueueEffect, EditQueueInput, EditQueueState, GridEditState, PendingEdits,

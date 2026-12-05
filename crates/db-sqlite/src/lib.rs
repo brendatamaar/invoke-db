@@ -5,6 +5,7 @@
 pub mod ddl;
 pub mod decoder;
 pub mod metadata;
+pub mod params;
 pub mod session;
 
 use std::fs;
@@ -20,6 +21,7 @@ use rusqlite::{Connection, OpenFlags};
 
 pub use decoder::map_sqlite_error;
 pub use metadata::SqliteMetadataSession;
+pub use params::resolve_sqlite_params;
 pub use session::{SqliteCancelHandle, SqliteSession};
 
 pub const INITIAL_PAGE_ROWS: usize = 100;

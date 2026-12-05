@@ -10,16 +10,17 @@ use std::time::Duration;
 
 use db_core::driver::{
     BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbEngine, DbError, DbSession, Endpoint,
-    PageBatch, QuerySchema, SslMode, StatementResult,
+    NamedParam, PageBatch, QuerySchema, SslMode, StatementResult,
 };
 use db_transport::Transport;
-use postgres_types::Type;
+use postgres_types::{ToSql, Type};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{CancelToken, Client, NoTls, Portal, Transaction};
 
 use crate::decoder::{columns_meta_from_pg, decode_pg_rows, map_pg_error, map_transport_error};
+use crate::params::{TextParam, resolve_pg_params};
 
 /// Build a `tokio_postgres::Config` and extract the target [`Endpoint`] from [`ConnectionConfig`] + [`Credentials`].
 pub(crate) fn build_pg_config(
@@ -182,6 +183,8 @@ impl CancelHandle for PgCancelHandle {
 enum ActorCmd {
     ExecuteQuery {
         sql: String,
+        /// Positional text-format bind values (`params[n - 1]` binds `$n`).
+        params: Vec<TextParam>,
         initial_page_size: usize,
         reply: oneshot::Sender<Result<StatementResult, DbError>>,
     },
@@ -248,6 +251,25 @@ impl PgSession {
         })
     }
 
+    async fn run_execute(
+        &self,
+        sql: String,
+        params: Vec<TextParam>,
+        initial_page_size: usize,
+    ) -> Result<StatementResult, DbError> {
+        self.cancel_state
+            .cancel_requested
+            .store(false, Ordering::SeqCst);
+        let _guard = InFlightGuard::enter(&self.cancel_state.in_flight);
+        self.send_cmd(|reply| ActorCmd::ExecuteQuery {
+            sql,
+            params,
+            initial_page_size,
+            reply,
+        })
+        .await
+    }
+
     async fn send_cmd<T>(
         &self,
         make_cmd: impl FnOnce(oneshot::Sender<Result<T, DbError>>) -> ActorCmd,
@@ -277,17 +299,24 @@ impl DbSession for PgSession {
         initial_page_size: usize,
     ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
         Box::pin(async move {
-            self.cancel_state
-                .cancel_requested
-                .store(false, Ordering::SeqCst);
-            let _guard = InFlightGuard::enter(&self.cancel_state.in_flight);
-            let sql = sql.to_string();
-            self.send_cmd(|reply| ActorCmd::ExecuteQuery {
-                sql,
-                initial_page_size,
-                reply,
-            })
-            .await
+            self.run_execute(sql.to_string(), Vec::new(), initial_page_size)
+                .await
+        })
+    }
+
+    fn execute_query_with_params<'a>(
+        &'a mut self,
+        sql: &'a str,
+        params: &'a [NamedParam],
+        initial_page_size: usize,
+    ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
+        Box::pin(async move {
+            // Missing values are rejected here, before the server is contacted.
+            let (sql, values) = match resolve_pg_params(sql, params)? {
+                Some(resolved) => resolved,
+                None => (sql.to_string(), Vec::new()),
+            };
+            self.run_execute(sql, values, initial_page_size).await
         })
     }
 
@@ -406,20 +435,34 @@ async fn session_actor(
             },
             ActorCmd::ExecuteQuery {
                 sql,
+                params,
                 initial_page_size,
                 reply,
             } => {
-                pending_cmd =
-                    run_autocommit_query(&mut client, &sql, initial_page_size, reply, &mut rx, &cancel_state)
-                        .await;
+                pending_cmd = run_autocommit_query(
+                    &mut client,
+                    &sql,
+                    &params,
+                    initial_page_size,
+                    reply,
+                    &mut rx,
+                    &cancel_state,
+                )
+                .await;
             }
         }
     }
 }
 
+/// Borrow positional text params as the `&[&dyn ToSql]` slice tokio-postgres expects.
+fn bind_refs(params: &[TextParam]) -> Vec<&(dyn ToSql + Sync)> {
+    params.iter().map(|p| p as &(dyn ToSql + Sync)).collect()
+}
+
 async fn run_autocommit_query(
     client: &mut Client,
     sql: &str,
+    params: &[TextParam],
     initial_page_size: usize,
     reply: oneshot::Sender<Result<StatementResult, DbError>>,
     rx: &mut mpsc::Receiver<ActorCmd>,
@@ -433,11 +476,13 @@ async fn run_autocommit_query(
         }
     };
 
+    let binds = bind_refs(params);
+
     // Non-SELECT statements (0 result columns: INSERT/UPDATE/DELETE/CREATE/DROP)
     // execute directly without forcing BEGIN READ ONLY.
     if stmt.columns().is_empty() {
         let res = client
-            .execute(&stmt, &[])
+            .execute(&stmt, &binds)
             .await
             .map(|affected| StatementResult {
                 affected_rows: Some(affected),
@@ -460,7 +505,7 @@ async fn run_autocommit_query(
         }
     };
 
-    let portal = match tx.bind(&stmt, &[]).await {
+    let portal = match tx.bind(&stmt, &binds).await {
         Ok(p) => p,
         Err(e) => {
             let _ = tx.rollback().await;
@@ -586,10 +631,12 @@ async fn run_explicit_tx(
         match cmd {
             ActorCmd::ExecuteQuery {
                 sql,
+                params,
                 initial_page_size,
                 reply,
             } => {
                 active_portal = None;
+                let binds = bind_refs(&params);
 
                 let stmt = match tx.prepare(&sql).await {
                     Ok(s) => s,
@@ -601,7 +648,7 @@ async fn run_explicit_tx(
 
                 if stmt.columns().is_empty() {
                     let res = tx
-                        .execute(&stmt, &[])
+                        .execute(&stmt, &binds)
                         .await
                         .map(|affected| StatementResult {
                             affected_rows: Some(affected),
@@ -617,7 +664,7 @@ async fn run_explicit_tx(
                     stmt.columns().iter().map(|c| c.type_().clone()).collect();
                 let col_meta = columns_meta_from_pg(stmt.columns());
 
-                let portal = match tx.bind(&stmt, &[]).await {
+                let portal = match tx.bind(&stmt, &binds).await {
                     Ok(p) => p,
                     Err(e) => {
                         let _ = reply.send(Err(map_err_or_cancel(&e, cancel_state)));

@@ -6,12 +6,12 @@
 //!   that records `cold_start_ms`, steps profiles with `Q3` `ProfileInput::AppStart`,
 //!   and dispatches `RuntimeCommand::LoadProfiles` asynchronously to the Tokio thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use db_core::connection::{ConnOwner, ProfileEffect, ProfileState, SessionId};
+use db_core::connection::{ConnOwner, ProfileEffect, ProfileInput, ProfileState, SessionId};
 use db_core::driver::{DbEngine, SslMode};
 use db_core::export::ExportSource;
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaCache, TablePrivileges};
@@ -30,9 +30,10 @@ use ui_kit::{
 
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::editor_tab::{
-    ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction, ResultTabStatus,
-    RunScope, SchemaCacheCatalog, SqlFileBindings, render_autocomplete_popup,
-    render_connection_picker_banner, render_editor_toolbar, render_unsafe_dml_dialog,
+    ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction,
+    ExecutionDispatch, ResultTabStatus, RunScope, SchemaCacheCatalog, SqlFileBindings,
+    render_autocomplete_popup, render_connection_picker_banner, render_editor_toolbar,
+    render_unsafe_dml_dialog,
 };
 use crate::export_ui::{
     ExportDialogAction, ExportDialogState, default_database_for_engine, default_port_for_engine,
@@ -49,10 +50,20 @@ use crate::history::{
     confirm_close_with_commit, confirm_close_with_rollback, render_close_tab_prompt_modal,
     render_history_panel, request_close_tab,
 };
+use crate::param_ui::{
+    HistoryParamValues, ParamContext, ParamFieldId, ParamFormAction, render_param_form,
+};
 use crate::profiles::{
     ConnectionProfile, PasswordPolicy, ProfileRuntimeState, ProfileStore, generate_profile_id,
 };
 use crate::runtime::{AppRuntimeHandle, RuntimeCommand, RuntimeEvent};
+use crate::ssh_ui::{
+    AgentStatus, HostKeyModalAction, HostKeyModalState, HostKeyUiRequest, SshField,
+    SshFormAction, SshProfileFormState, SshSecretPromptAction, SshSecretPromptState,
+    q3_receive_host_key, render_host_key_modal, render_ssh_profile_form,
+    render_ssh_secret_prompt,
+};
+use db_transport::ssh::HostKeyVerdict;
 use crate::schema_tree::{
     FolderKind, NodeTarget, build_schema_tree, database_node_id, folder_node_id, parse_node_id,
     schema_node_id,
@@ -73,6 +84,12 @@ enum ActiveField {
     FormUsername,
     FormPassword,
     FormFilePath,
+    /// Input of the parameter form of the active editor tab.
+    ParamField(ParamFieldId),
+    /// SSH tunnel section of the profile form (Phase 5).
+    Ssh(SshField),
+    /// Masked password / passphrase prompt of an SSH hop.
+    SshSecret,
 }
 
 /// Phase 3 per-tab state pairing 90 fps `VirtualGridState`, `Q2` `GridPanelState`,
@@ -203,6 +220,8 @@ struct ProfileFormState {
     ssl_mode: SslMode,
     password_policy: PasswordPolicy,
     validation_error: Option<String>,
+    /// SSH tunnel section (network engines only).
+    ssh: SshProfileFormState,
 }
 
 impl ProfileFormState {
@@ -221,6 +240,7 @@ impl ProfileFormState {
             ssl_mode: SslMode::Prefer,
             password_policy: PasswordPolicy::Save,
             validation_error: None,
+            ssh: SshProfileFormState::new(),
         }
     }
 
@@ -264,6 +284,7 @@ impl ProfileFormState {
             ssl_mode: profile.config.ssl_mode,
             password_policy: profile.password_policy,
             validation_error: None,
+            ssh: SshProfileFormState::from_settings(profile.ssh.as_ref()),
         }
     }
 }
@@ -338,6 +359,12 @@ pub struct InvokeDbView {
     profile_form: Option<ProfileFormState>,
     password_prompt: Option<PasswordPromptState>,
     ddl_viewer: Option<DdlViewerState>,
+    /// Pending mandatory host-key modals (front = shown). Phase 5.
+    host_key_modals: VecDeque<HostKeyModalState>,
+    /// Pending SSH password / passphrase prompts (front = shown).
+    ssh_secret_prompts: VecDeque<SshSecretPromptState>,
+    /// DB password typed before an SSH connect, used once the tunnel is up.
+    pending_db_passwords: HashMap<String, Option<String>>,
 
     main_mode: MainViewMode,
     editor_tabs: Vec<EditorTab>,
@@ -422,6 +449,9 @@ impl InvokeDbView {
             profile_form: None,
             password_prompt: None,
             ddl_viewer: None,
+            host_key_modals: VecDeque::new(),
+            ssh_secret_prompts: VecDeque::new(),
+            pending_db_passwords: HashMap::new(),
             main_mode: MainViewMode::SqlEditor,
             editor_tabs: vec![initial_tab],
             tab_extras,
@@ -504,6 +534,7 @@ impl InvokeDbView {
                 {
                     self.active_profile_id = Some(first.profile.id.clone());
                 }
+                self.mirror_save_param_flags();
                 self.status_message = if self.profiles.is_empty() {
                     "No saved profiles yet — click '+ New Connection'".into()
                 } else {
@@ -552,13 +583,45 @@ impl InvokeDbView {
                     rt.connecting = false;
                     rt.last_error = Some(error.clone());
                     // Roll Q3 cleanly back to Disconnected so active_count returns to 0.
-                    let _ = rt.request_disconnect();
+                    let effects = rt.request_disconnect();
                     let _ = rt.teardown_complete();
                     rt.reset_metadata_state();
+                    if effects.iter().any(|e| {
+                        matches!(
+                            e,
+                            ProfileEffect::CloseSshTunnel | ProfileEffect::AbortSshHandshake
+                        )
+                    }) {
+                        let _ = self.runtime.try_send(RuntimeCommand::CloseSshTunnel {
+                            profile_id: profile_id.clone(),
+                        });
+                    }
                 }
                 self.status_message = format!("Connect failed: {error}");
                 self.rebuild_schema_tree(cx);
             }
+            RuntimeEvent::SshHostKey(request) => self.handle_ssh_host_key_request(request),
+            RuntimeEvent::SshSecretPrompt(request) => {
+                self.ssh_secret_prompts
+                    .push_back(SshSecretPromptState::from_request(request));
+                if self.ssh_secret_prompts.len() == 1 {
+                    self.active_field = ActiveField::SshSecret;
+                }
+            }
+            RuntimeEvent::SshTunnelEstablished {
+                profile_id,
+                local_endpoint,
+                elapsed_ms,
+            } => self.on_ssh_tunnel_established(&profile_id, &local_endpoint, elapsed_ms),
+            RuntimeEvent::SshTunnelFailed { profile_id, error } => {
+                self.on_ssh_tunnel_failed(&profile_id, error);
+                self.rebuild_schema_tree(cx);
+            }
+            RuntimeEvent::SshTunnelDropped { profile_id } => {
+                self.on_ssh_tunnel_dropped(&profile_id);
+                self.rebuild_schema_tree(cx);
+            }
+            RuntimeEvent::SshTunnelClosed { .. } => {}
             RuntimeEvent::ProfileDisconnected { profile_id } => {
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     let _ = rt.teardown_complete();
@@ -826,7 +889,7 @@ impl InvokeDbView {
                     {
                         total_rows = rtab.table.row_count();
                         if eof {
-                            sql_for_history = Some(rtab.sql.clone());
+                            sql_for_history = Some((rtab.sql.clone(), rtab.history_params.clone()));
                         }
                     }
                 }
@@ -861,10 +924,12 @@ impl InvokeDbView {
                         }
                     }
                 }
-                if let (Some(pid), Some(sql)) = (profile_id_for_tab, sql_for_history) {
+                if let (Some(pid), Some((sql, hist_params))) = (profile_id_for_tab, sql_for_history)
+                {
                     self.record_query_history(
                         pid,
                         sql,
+                        hist_params,
                         Some(elapsed_ms),
                         Some(total_rows),
                         None,
@@ -878,7 +943,7 @@ impl InvokeDbView {
                 affected_rows,
                 elapsed_ms,
             } => {
-                let mut hist: Option<(String, String)> = None;
+                let mut hist: Option<(String, String, Option<HistoryParamValues>)> = None;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core
                         .on_query_affected_rows(result_tab_id, affected_rows, Some(elapsed_ms));
@@ -886,13 +951,14 @@ impl InvokeDbView {
                         tab.core.profile_id.clone(),
                         tab.core.result_tabs.iter().find(|r| r.id == result_tab_id),
                     ) {
-                        hist = Some((pid, rtab.sql.clone()));
+                        hist = Some((pid, rtab.sql.clone(), rtab.history_params.clone()));
                     }
                 }
-                if let Some((pid, sql)) = hist {
+                if let Some((pid, sql, hist_params)) = hist {
                     self.record_query_history(
                         pid,
                         sql,
+                        hist_params,
                         Some(elapsed_ms),
                         None,
                         Some(affected_rows),
@@ -905,18 +971,26 @@ impl InvokeDbView {
                 result_tab_id,
                 error,
             } => {
-                let mut hist: Option<(String, String)> = None;
+                let mut hist: Option<(String, String, Option<HistoryParamValues>)> = None;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core.on_query_error(result_tab_id, error.clone());
                     if let (Some(pid), Some(rtab)) = (
                         tab.core.profile_id.clone(),
                         tab.core.result_tabs.iter().find(|r| r.id == result_tab_id),
                     ) {
-                        hist = Some((pid, rtab.sql.clone()));
+                        hist = Some((pid, rtab.sql.clone(), rtab.history_params.clone()));
                     }
                 }
-                if let Some((pid, sql)) = hist {
-                    self.record_query_history(pid, sql, None, None, None, Some(error.clone()));
+                if let Some((pid, sql, hist_params)) = hist {
+                    self.record_query_history(
+                        pid,
+                        sql,
+                        hist_params,
+                        None,
+                        None,
+                        None,
+                        Some(error.clone()),
+                    );
                 }
                 self.status_message = format!("Query error: {error}");
             }
@@ -991,6 +1065,7 @@ impl InvokeDbView {
             }
             RuntimeEvent::QueryHistoryLoaded(history) => {
                 self.query_history = history;
+                self.mirror_save_param_flags();
             }
             RuntimeEvent::QueryHistorySaved => {}
             RuntimeEvent::QueryHistoryError { error } => {
@@ -1020,6 +1095,47 @@ impl InvokeDbView {
         }
     }
 
+    /// `ConnectionProfile::save_param_values` is the source of truth for the
+    /// per-connection "save parameter values in Query History" toggle; mirror it
+    /// into `QueryHistory` so `record` strips values when it is off.
+    fn mirror_save_param_flags(&mut self) {
+        for rt in &self.profiles {
+            self.query_history
+                .set_save_params(rt.profile.id.clone(), rt.profile.save_param_values);
+        }
+    }
+
+    /// Set the per-connection toggle, persisting both profiles and history.
+    fn set_save_param_values(&mut self, profile_id: &str, enabled: bool) {
+        let mut changed = false;
+        if let Some(rt) = self
+            .profiles
+            .iter_mut()
+            .find(|p| p.profile.id == profile_id)
+            && rt.profile.save_param_values != enabled
+        {
+            rt.profile.save_param_values = enabled;
+            changed = true;
+        }
+        if changed {
+            self.persist_profiles();
+        }
+        self.query_history
+            .set_save_params(profile_id.to_string(), enabled);
+        let _ = self
+            .runtime
+            .try_send(RuntimeCommand::SaveQueryHistory(self.query_history.clone()));
+    }
+
+    fn param_context_for_profile(&self, profile_id: Option<&str>) -> ParamContext {
+        profile_id
+            .and_then(|pid| self.profiles.iter().find(|p| p.profile.id == pid))
+            .map(|rt| {
+                ParamContext::for_engine(rt.profile.config.engine, rt.profile.save_param_values)
+            })
+            .unwrap_or_default()
+    }
+
     fn persist_profiles(&self) {
         let snapshot: Vec<ConnectionProfile> =
             self.profiles.iter().map(|rt| rt.profile.clone()).collect();
@@ -1030,7 +1146,9 @@ impl InvokeDbView {
 
     fn open_new_profile_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.password_prompt = None;
-        self.profile_form = Some(ProfileFormState::new_empty());
+        let mut form = ProfileFormState::new_empty();
+        form.ssh = form.ssh.with_agent(AgentStatus::probe_default());
+        self.profile_form = Some(form);
         self.active_field = ActiveField::FormName;
         window.focus(&self.focus_handle);
         cx.notify();
@@ -1044,7 +1162,9 @@ impl InvokeDbView {
     ) {
         if let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id) {
             self.password_prompt = None;
-            self.profile_form = Some(ProfileFormState::from_profile(&rt.profile));
+            let mut form = ProfileFormState::from_profile(&rt.profile);
+            form.ssh = form.ssh.with_agent(AgentStatus::probe_default());
+            self.profile_form = Some(form);
             self.active_field = ActiveField::FormName;
             window.focus(&self.focus_handle);
             cx.notify();
@@ -1064,8 +1184,30 @@ impl InvokeDbView {
             return;
         }
 
+        // SSH tunnel section (network engines only).
+        let ssh_settings = if form.engine == DbEngine::Sqlite {
+            None
+        } else {
+            let Some(f) = self.profile_form.as_mut() else {
+                return;
+            };
+            if !f.ssh.validate() {
+                f.validation_error = Some("Fix the highlighted SSH tunnel fields".into());
+                cx.notify();
+                return;
+            }
+            match f.ssh.to_settings() {
+                Ok(settings) => settings,
+                Err(err) => {
+                    f.validation_error = Some(format!("SSH tunnel: {err}"));
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
         let id = form.editing_id.unwrap_or_else(generate_profile_id);
-        let profile = match form.engine {
+        let mut profile = match form.engine {
             DbEngine::Sqlite => {
                 let file_path = form.file_path.trim().to_string();
                 if file_path.is_empty() {
@@ -1129,7 +1271,11 @@ impl InvokeDbView {
             }
         };
 
+        profile.set_ssh(ssh_settings);
+
         if let Some(existing) = self.profile_mut(&id) {
+            // Keep per-connection settings the form does not edit.
+            profile.save_param_values = existing.profile.save_param_values;
             existing.profile = profile;
         } else {
             let mut rt = ProfileRuntimeState::new(profile);
@@ -1254,7 +1400,36 @@ impl InvokeDbView {
         rt.last_error = None;
         rt.reset_metadata_state();
 
-        let _ = rt.connect();
+        let connect_effects = rt.connect();
+        if connect_effects
+            .iter()
+            .any(|e| matches!(e, ProfileEffect::StartSshHandshake))
+        {
+            // Q3 SshTunnel: the DB connection waits for TunnelEstablished.
+            let name = rt.profile.name.clone();
+            let settings = rt.profile.ssh.clone();
+            let target = rt.profile.config.endpoint.clone();
+            let (Some(settings), Some(target)) = (settings, target) else {
+                let _ = rt.request_disconnect();
+                rt.last_error = Some("SSH tunnel settings or DB endpoint missing".into());
+                self.status_message = format!("Cannot connect '{name}': SSH settings incomplete");
+                cx.notify();
+                return;
+            };
+            rt.connecting = true;
+            self.pending_db_passwords
+                .insert(profile_id.to_string(), prompt_password);
+            self.active_profile_id = Some(profile_id.to_string());
+            let _ = self.runtime.try_send(RuntimeCommand::OpenSshTunnel {
+                profile_id: profile_id.to_string(),
+                profile_name: name.clone(),
+                settings,
+                target,
+            });
+            self.status_message = format!("Opening SSH tunnel for {name}...");
+            cx.notify();
+            return;
+        }
         let effects = rt.open_metadata_conn();
         let should_open_meta = effects
             .iter()
@@ -1283,6 +1458,9 @@ impl InvokeDbView {
         };
         let name = rt.profile.name.clone();
         let effects = rt.request_disconnect();
+        let closes_metadata = effects
+            .iter()
+            .any(|e| matches!(e, ProfileEffect::CloseDbConnection(ConnOwner::MetadataConn)));
         for effect in effects {
             match effect {
                 ProfileEffect::RejectDisconnect(active_sessions) => {
@@ -1296,10 +1474,262 @@ impl InvokeDbView {
                     });
                     self.status_message = format!("Disconnecting from {name}...");
                 }
+                ProfileEffect::CloseSshTunnel if !closes_metadata => {
+                    // Tunnel up but metadata never opened: the runtime still
+                    // has to close the tunnel and report ProfileDisconnected.
+                    let _ = self.runtime.try_send(RuntimeCommand::DisconnectProfile {
+                        profile_id: profile_id.to_string(),
+                    });
+                    self.status_message = format!("Disconnecting from {name}...");
+                }
+                ProfileEffect::AbortSshHandshake => {
+                    self.abort_pending_ssh(profile_id);
+                    self.status_message = format!("SSH connect to {name} cancelled");
+                }
                 _ => {}
             }
         }
         cx.notify();
+    }
+
+    // =========================================================================
+    // Phase 5 — SSH tunnel (Q3) wiring
+    // =========================================================================
+
+    fn handle_ssh_form_action(
+        &mut self,
+        action: SshFormAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            SshFormAction::Focus(field) => {
+                self.active_field = ActiveField::Ssh(field);
+                window.focus(&self.focus_handle);
+            }
+            other => {
+                if let Some(form) = &mut self.profile_form {
+                    form.ssh.apply(other);
+                    form.validation_error = None;
+                    if let ActiveField::Ssh(field) = self.active_field {
+                        self.active_field = form
+                            .ssh
+                            .sanitize_focus(Some(field))
+                            .map_or(ActiveField::None, ActiveField::Ssh);
+                    }
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_ssh_secret_action(&mut self, action: SshSecretPromptAction, cx: &mut Context<Self>) {
+        let close = self
+            .ssh_secret_prompts
+            .front_mut()
+            .is_some_and(|p| p.apply(action));
+        if close {
+            // Dropping an answered prompt is a no-op; dropping one that is
+            // still pending cancels it.
+            self.ssh_secret_prompts.pop_front();
+            self.active_field = if self.ssh_secret_prompts.is_empty() {
+                ActiveField::None
+            } else {
+                ActiveField::SshSecret
+            };
+        }
+        cx.notify();
+    }
+
+    /// Host-key traffic from the verifier. The ENTRY hop is gated by the
+    /// `Q3` core (`ReceiveHostKey` → `PromptHostFingerprint` / `ConfirmHostKey`
+    /// / mismatch abort); jump hops go through the same mandatory modal.
+    fn handle_ssh_host_key_request(&mut self, request: HostKeyUiRequest) {
+        match request {
+            HostKeyUiRequest::Prompt(req) => {
+                if !req.is_entry_hop() {
+                    self.host_key_modals
+                        .push_back(HostKeyModalState::from_prompt(req));
+                    return;
+                }
+                let effects = match self.profile_mut(&req.profile_id) {
+                    Some(rt) => rt.step(q3_receive_host_key(&req.check.fingerprint)),
+                    None => Vec::new(),
+                };
+                if effects
+                    .iter()
+                    .any(|e| matches!(e, ProfileEffect::PromptHostFingerprint(_)))
+                {
+                    self.host_key_modals
+                        .push_back(HostKeyModalState::from_prompt(req));
+                } else if effects
+                    .iter()
+                    .any(|e| matches!(e, ProfileEffect::ConfirmHostKey))
+                {
+                    let _ = req.reply.send(HostKeyVerdict::Accept);
+                } else {
+                    // Core refused (stale attempt or pinned mismatch): no bypass.
+                    let _ = req.reply.send(HostKeyVerdict::Reject);
+                }
+            }
+            HostKeyUiRequest::Mismatch(notice) => {
+                if notice.check.hop_index == 0
+                    && let Some(rt) = self.profile_mut(&notice.profile_id)
+                {
+                    rt.seed_pinned_fingerprint(notice.pinned.to_core());
+                    let _ = rt.step(q3_receive_host_key(&notice.check.fingerprint));
+                    rt.connecting = false;
+                    rt.last_error = Some("SSH host key changed — connection refused".into());
+                }
+                self.status_message = format!(
+                    "Host key of {}:{} changed — connection refused",
+                    notice.check.host, notice.check.port
+                );
+                self.host_key_modals
+                    .push_back(HostKeyModalState::from_mismatch(notice));
+            }
+            HostKeyUiRequest::PersistFailed {
+                host_key, message, ..
+            } => {
+                self.status_message =
+                    format!("Accepted host key for {host_key} could not be saved: {message}");
+            }
+            HostKeyUiRequest::EntryTrusted {
+                profile_id,
+                fingerprint,
+            } => {
+                if let Some(rt) = self.profile_mut(&profile_id) {
+                    rt.seed_pinned_fingerprint(fingerprint.to_core());
+                    let _ = rt.step(q3_receive_host_key(&fingerprint));
+                }
+            }
+        }
+    }
+
+    fn resolve_host_key_modal(&mut self, action: HostKeyModalAction, cx: &mut Context<Self>) {
+        let Some(mut modal) = self.host_key_modals.pop_front() else {
+            return;
+        };
+        let mut action = action;
+        if !modal.is_mismatch() && modal.hop_index == 0 {
+            let input = if action == HostKeyModalAction::Accept {
+                ProfileInput::AcceptHostKey
+            } else {
+                ProfileInput::RejectHostKey
+            };
+            let confirmed = self
+                .profile_mut(&modal.profile_id)
+                .map(|rt| rt.step(input))
+                .is_some_and(|effects| effects.contains(&ProfileEffect::ConfirmHostKey));
+            if action == HostKeyModalAction::Accept && !confirmed {
+                action = HostKeyModalAction::Reject;
+            }
+        }
+        let verdict = modal.resolve(action);
+        if verdict == HostKeyVerdict::Reject && !modal.is_mismatch() {
+            self.status_message = format!("Host key of {} rejected", modal.endpoint());
+        }
+        cx.notify();
+    }
+
+    /// Drop every pending SSH modal of `profile_id` (dropping = Reject/cancel).
+    fn abort_pending_ssh(&mut self, profile_id: &str) {
+        self.host_key_modals
+            .retain(|m| m.profile_id != profile_id || m.is_mismatch());
+        let before = self.ssh_secret_prompts.len();
+        self.ssh_secret_prompts.retain(|p| p.profile_id != profile_id);
+        if self.ssh_secret_prompts.len() != before && self.ssh_secret_prompts.is_empty() {
+            self.active_field = ActiveField::None;
+        }
+        self.pending_db_passwords.remove(profile_id);
+        let _ = self.runtime.try_send(RuntimeCommand::CloseSshTunnel {
+            profile_id: profile_id.to_string(),
+        });
+    }
+
+    fn on_ssh_tunnel_established(
+        &mut self,
+        profile_id: &str,
+        local_endpoint: &db_core::driver::Endpoint,
+        elapsed_ms: f64,
+    ) {
+        let prompt_password = self.pending_db_passwords.remove(profile_id).flatten();
+        let Some(rt) = self.profile_mut(profile_id) else {
+            return;
+        };
+        let _ = rt.step(ProfileInput::TunnelEstablished);
+        if !rt.is_connected() {
+            // Q3 ignored TunnelEstablished (host key not verified / aborted):
+            // never use this tunnel.
+            rt.connecting = false;
+            let _ = self.runtime.try_send(RuntimeCommand::CloseSshTunnel {
+                profile_id: profile_id.to_string(),
+            });
+            return;
+        }
+        let effects = rt.open_metadata_conn();
+        let name = rt.profile.name.clone();
+        if effects
+            .iter()
+            .any(|e| matches!(e, ProfileEffect::OpenDbConnection(ConnOwner::MetadataConn)))
+        {
+            let config = rt.profile.config.clone();
+            let policy = rt.profile.password_policy;
+            let _ = self.runtime.try_send(RuntimeCommand::ConnectProfile {
+                profile_id: profile_id.to_string(),
+                config,
+                prompt_password,
+                policy,
+            });
+        }
+        self.status_message = format!(
+            "SSH tunnel for {name} ready on {local_endpoint} in {elapsed_ms:.0} ms — connecting..."
+        );
+    }
+
+    fn on_ssh_tunnel_failed(&mut self, profile_id: &str, error: String) {
+        self.host_key_modals
+            .retain(|m| m.profile_id != profile_id || m.is_mismatch());
+        self.pending_db_passwords.remove(profile_id);
+        let Some(rt) = self.profile_mut(profile_id) else {
+            return;
+        };
+        rt.connecting = false;
+        // ConnectingTunnel / AwaitingHostFingerprint → Disconnected (abort).
+        let _ = rt.request_disconnect();
+        if rt.last_error.is_none() {
+            rt.last_error = Some(error.clone());
+        }
+        let name = rt.profile.name.clone();
+        self.status_message = format!("SSH tunnel for {name} failed: {error}");
+    }
+
+    fn on_ssh_tunnel_dropped(&mut self, profile_id: &str) {
+        let Some(rt) = self.profile_mut(profile_id) else {
+            return;
+        };
+        let effects = rt.step(ProfileInput::TunnelNetworkDrop);
+        rt.reset_metadata_state();
+        rt.last_error = Some("SSH tunnel dropped".into());
+        let name = rt.profile.name.clone();
+        let mut lost = 0usize;
+        for effect in effects {
+            if let ProfileEffect::NotifyProfileDropped(sids) = effect {
+                lost = sids.len();
+                for SessionId(tab_id) in sids {
+                    let _ = self
+                        .runtime
+                        .try_send(RuntimeCommand::CloseTabSession { tab_id });
+                }
+            }
+        }
+        // Release the dead tunnel entry once the sessions above are closed.
+        let _ = self.runtime.try_send(RuntimeCommand::CloseSshTunnel {
+            profile_id: profile_id.to_string(),
+        });
+        self.status_message = format!(
+            "SSH tunnel for {name} dropped — {lost} tab session(s) lost; reconnect to continue"
+        );
     }
 
     fn handle_tree_action(&mut self, action: TreeAction, cx: &mut Context<Self>) {
@@ -1535,10 +1965,15 @@ impl InvokeDbView {
         cx.notify();
     }
 
+    /// Record one execution. `params` is `Some` only when the profile's
+    /// "save parameter values" toggle was on for the run; `QueryHistory::record`
+    /// additionally strips it unless the (mirrored) per-connection flag is on.
+    #[allow(clippy::too_many_arguments)]
     fn record_query_history(
         &mut self,
         profile_id: String,
         sql: String,
+        params: Option<HistoryParamValues>,
         elapsed_ms: Option<f64>,
         row_count: Option<usize>,
         affected_rows: Option<u64>,
@@ -1547,7 +1982,7 @@ impl InvokeDbView {
         self.query_history.record(
             profile_id,
             sql,
-            None,
+            params,
             elapsed_ms,
             row_count,
             affected_rows,
@@ -1700,7 +2135,13 @@ impl InvokeDbView {
                         fk_tab.title = title;
                         tab.core.result_tabs.push(fk_tab);
                         tab.core.active_result_tab = tab.core.result_tabs.len() - 1;
-                        self.dispatch_editor_statements(vec![(rtab_id, sql)], cx);
+                        self.dispatch_editor_statements(
+                            ExecutionDispatch {
+                                statements: vec![(rtab_id, sql)],
+                                params: Vec::new(),
+                            },
+                            cx,
+                        );
                     }
                 }
                 Err(err) => {
@@ -1901,19 +2342,85 @@ impl InvokeDbView {
             return;
         };
         let editor_entity = tab.editor.clone();
+        let ctx = self.param_context_for_profile(tab.core.profile_id.as_deref());
         let dispatch = {
             let editor_ref = editor_entity.read(cx);
             self.editor_tabs[self.active_editor_tab]
                 .core
-                .start_execution(editor_ref, scope)
+                .start_execution(editor_ref, scope, ctx)
         };
-        if let Some(statements) = dispatch {
-            self.dispatch_editor_statements(statements, cx);
-        } else if let Some(msg) = self.editor_tabs[self.active_editor_tab]
-            .core
-            .status_message
-            .clone()
-        {
+        if let Some(dispatch) = dispatch {
+            self.dispatch_editor_statements(dispatch, cx);
+        } else {
+            let core = &self.editor_tabs[self.active_editor_tab].core;
+            if let Some(focus) = core.pending_param_form.as_ref().and_then(|f| f.focused) {
+                self.active_field = ActiveField::ParamField(focus);
+            }
+            if let Some(msg) = core.status_message.clone() {
+                self.status_message = msg;
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_param_form_action(
+        &mut self,
+        action: ParamFormAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
+            return;
+        };
+        let profile_id = tab.core.profile_id.clone();
+        match action {
+            ParamFormAction::Focus(id) => {
+                if let Some(form) = tab.core.pending_param_form.as_mut() {
+                    form.focus(id);
+                    self.active_field = ActiveField::ParamField(id);
+                    window.focus(&self.focus_handle);
+                }
+            }
+            ParamFormAction::ToggleNull(idx) => {
+                if let Some(form) = tab.core.pending_param_form.as_mut() {
+                    form.toggle_null(idx);
+                }
+            }
+            ParamFormAction::ToggleSaveParamValues => {
+                let enabled = tab
+                    .core
+                    .pending_param_form
+                    .as_mut()
+                    .map(|f| f.toggle_save_param_values());
+                if let (Some(enabled), Some(pid)) = (enabled, profile_id) {
+                    self.set_save_param_values(&pid, enabled);
+                }
+            }
+            ParamFormAction::Run => self.submit_param_form(cx),
+            ParamFormAction::Cancel => {
+                tab.core.cancel_param_form();
+                if matches!(self.active_field, ActiveField::ParamField(_)) {
+                    self.active_field = ActiveField::None;
+                }
+                self.status_message = "Execution cancelled".into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn submit_param_form(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
+            return;
+        };
+        let dispatch = tab.core.submit_param_form();
+        let form_closed = tab.core.pending_param_form.is_none();
+        let msg = tab.core.status_message.clone();
+        if form_closed && matches!(self.active_field, ActiveField::ParamField(_)) {
+            self.active_field = ActiveField::None;
+        }
+        if let Some(dispatch) = dispatch {
+            self.dispatch_editor_statements(dispatch, cx);
+        } else if let Some(msg) = msg {
             self.status_message = msg;
         }
         cx.notify();
@@ -1923,8 +2430,8 @@ impl InvokeDbView {
         let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
             return;
         };
-        if let Some(statements) = tab.core.confirm_unsafe_execution() {
-            self.dispatch_editor_statements(statements, cx);
+        if let Some(dispatch) = tab.core.confirm_unsafe_execution() {
+            self.dispatch_editor_statements(dispatch, cx);
         }
         cx.notify();
     }
@@ -1939,11 +2446,8 @@ impl InvokeDbView {
         cx.notify();
     }
 
-    fn dispatch_editor_statements(
-        &mut self,
-        statements: Vec<(u64, String)>,
-        _cx: &mut Context<Self>,
-    ) {
+    fn dispatch_editor_statements(&mut self, dispatch: ExecutionDispatch, _cx: &mut Context<Self>) {
+        let ExecutionDispatch { statements, params } = dispatch;
         let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
             return;
         };
@@ -1979,6 +2483,7 @@ impl InvokeDbView {
             prompt_password: None,
             policy: profile.password_policy,
             statements,
+            params,
         });
         self.status_message = format!("Executing {stmt_count} statement(s)...");
     }
@@ -2306,10 +2811,30 @@ impl InvokeDbView {
             ActiveField::FormUsername => self.profile_form.as_mut().map(|f| &mut f.username),
             ActiveField::FormPassword => self.profile_form.as_mut().map(|f| &mut f.password),
             ActiveField::FormFilePath => self.profile_form.as_mut().map(|f| &mut f.file_path),
+            ActiveField::Ssh(field) => self
+                .profile_form
+                .as_mut()
+                .and_then(|f| f.ssh.field_mut(field)),
+            ActiveField::SshSecret => self
+                .ssh_secret_prompts
+                .front_mut()
+                .map(SshSecretPromptState::value_mut),
+            ActiveField::ParamField(id) => self
+                .editor_tabs
+                .get_mut(self.active_editor_tab)
+                .and_then(|t| t.core.pending_param_form.as_mut())
+                .and_then(|f| f.field_text_mut(id)),
         }
     }
 
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        // The mandatory host-key modal is modal: it swallows keys; Escape = Reject.
+        if !self.host_key_modals.is_empty() {
+            if event.keystroke.key.as_str() == "escape" {
+                self.resolve_host_key_modal(HostKeyModalAction::Reject, cx);
+            }
+            return;
+        }
         if self.active_field == ActiveField::None {
             return;
         }
@@ -2317,7 +2842,72 @@ impl InvokeDbView {
         let key = event.keystroke.key.as_str();
         let mods = &event.keystroke.modifiers;
 
+        if self.active_field == ActiveField::SshSecret {
+            match key {
+                "escape" => {
+                    self.handle_ssh_secret_action(SshSecretPromptAction::Cancel, cx);
+                    return;
+                }
+                "enter" => {
+                    self.handle_ssh_secret_action(SshSecretPromptAction::Submit, cx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if let ActiveField::Ssh(field) = self.active_field {
+            match key {
+                "tab" => {
+                    if let Some(form) = &self.profile_form {
+                        self.active_field = form
+                            .ssh
+                            .next_field(Some(field))
+                            .map_or(ActiveField::FormName, ActiveField::Ssh);
+                    }
+                    cx.notify();
+                    return;
+                }
+                "v" if mods.control || mods.platform => {
+                    if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                        let clean: String =
+                            text.chars().filter(|&c| c != '\r' && c != '\n').collect();
+                        if let Some(form) = &mut self.profile_form {
+                            form.ssh.insert_text(field, &clean);
+                        }
+                        cx.notify();
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
         match key {
+            "escape" if matches!(self.active_field, ActiveField::ParamField(_)) => {
+                if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+                    tab.core.cancel_param_form();
+                }
+                self.active_field = ActiveField::None;
+                self.status_message = "Execution cancelled".into();
+                cx.notify();
+                return;
+            }
+            "enter" if matches!(self.active_field, ActiveField::ParamField(_)) => {
+                self.submit_param_form(cx);
+                return;
+            }
+            "tab" if matches!(self.active_field, ActiveField::ParamField(_)) => {
+                if let Some(next) = self
+                    .editor_tabs
+                    .get_mut(self.active_editor_tab)
+                    .and_then(|t| t.core.pending_param_form.as_mut())
+                    .and_then(|f| f.focus_next())
+                {
+                    self.active_field = ActiveField::ParamField(next);
+                }
+                cx.notify();
+                return;
+            }
             "escape" => {
                 if self.export_dialog.is_some() {
                     self.export_dialog = None;
@@ -2349,6 +2939,7 @@ impl InvokeDbView {
                         | ActiveField::FormUsername
                         | ActiveField::FormPassword
                         | ActiveField::FormFilePath
+                        | ActiveField::Ssh(_)
                 ) {
                     self.submit_profile_form(cx);
                 }
@@ -2399,6 +2990,18 @@ impl InvokeDbView {
         }
 
         if mods.control || mods.alt || mods.platform {
+            return;
+        }
+
+        if let (ActiveField::Ssh(field), Some(key_char)) =
+            (self.active_field, event.keystroke.key_char.as_ref())
+        {
+            let clean: String = key_char.chars().filter(|c| !c.is_control()).collect();
+            if let Some(form) = &mut self.profile_form
+                && form.ssh.insert_text(field, &clean)
+            {
+                cx.notify();
+            }
             return;
         }
 
@@ -2866,6 +3469,24 @@ impl InvokeDbView {
                             cx,
                         )),
                 );
+        }
+
+        if form.engine != DbEngine::Sqlite {
+            let focused = match self.active_field {
+                ActiveField::Ssh(field) => Some(field),
+                _ => None,
+            };
+            let view_ssh = cx.entity().clone();
+            container = container.child(render_ssh_profile_form(
+                &form.ssh,
+                focused,
+                t,
+                move |action, window, cx| {
+                    view_ssh.update(cx, |this, cx| {
+                        this.handle_ssh_form_action(action, window, cx);
+                    });
+                },
+            ));
         }
 
         if let Some(ref err) = form.validation_error {
@@ -3878,6 +4499,16 @@ impl InvokeDbView {
             );
         }
 
+        if let Some(ref param_form) = tab.core.pending_param_form {
+            let view = cx.entity().clone();
+            let modal = render_param_form(param_form, t, move |action, window, cx| {
+                view.update(cx, |this, cx| {
+                    this.handle_param_form_action(action, window, cx)
+                });
+            });
+            workspace = workspace.child(modal);
+        }
+
         if let Some(ref unsafe_dialog) = tab.core.pending_unsafe_confirm {
             let view_confirm = cx.entity().clone();
             let view_cancel = cx.entity().clone();
@@ -4186,10 +4817,8 @@ impl Render for InvokeDbView {
                     if let Some(ref pid) = pid_for_toggle {
                         let pid = pid.clone();
                         v_toggle.update(cx, |this, cx| {
-                            this.query_history.toggle_save_params(pid);
-                            let _ = this.runtime.try_send(RuntimeCommand::SaveQueryHistory(
-                                this.query_history.clone(),
-                            ));
+                            let enabled = !this.query_history.should_save_params(&pid);
+                            this.set_save_param_values(&pid, enabled);
                             cx.notify();
                         });
                     }
@@ -4317,6 +4946,34 @@ impl Render for InvokeDbView {
                     .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
                     .child(modal),
             );
+        }
+
+        // Phase 5 SSH modals (draw their own backdrop). Host-key verification
+        // is the top-most layer: nothing else is clickable while it is open.
+        if let Some(prompt) = self.ssh_secret_prompts.front() {
+            let v_secret = cx.entity().clone();
+            root = root.child(render_ssh_secret_prompt(
+                prompt,
+                self.active_field == ActiveField::SshSecret,
+                t,
+                move |action, window, cx| {
+                    v_secret.update(cx, |this, cx| {
+                        if action == SshSecretPromptAction::FocusInput {
+                            this.active_field = ActiveField::SshSecret;
+                            window.focus(&this.focus_handle);
+                            cx.notify();
+                        } else {
+                            this.handle_ssh_secret_action(action, cx);
+                        }
+                    });
+                },
+            ));
+        }
+        if let Some(modal) = self.host_key_modals.front() {
+            let v_host = cx.entity().clone();
+            root = root.child(render_host_key_modal(modal, t, move |action, _window, cx| {
+                v_host.update(cx, |this, cx| this.resolve_host_key_modal(action, cx));
+            }));
         }
 
         root

@@ -143,6 +143,21 @@ pub struct StatementResult {
     pub first_page: Option<PageBatch>,
 }
 
+/// Value bound to a named `:name` parameter (Phase 6, `B4`).
+///
+/// Values are carried as text exactly as the user typed them in the parameter
+/// form; each driver lets the server coerce the text to the parameter type
+/// (Postgres text-format bind, MySQL string value, SQLite text with affinity).
+/// `Null` is the explicit NULL toggle in the form.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ParamValue {
+    Null,
+    Text(String),
+}
+
+/// One named binding: parameter name WITHOUT the leading `:` plus its value.
+pub type NamedParam = (String, ParamValue);
+
 /// Out-of-band query cancellation handle (e.g. Postgres `CancelToken`,
 /// MySQL `KILL QUERY`, SQLite `InterruptHandle`).
 pub trait CancelHandle: Send + Sync {
@@ -162,6 +177,32 @@ pub trait DbSession: Send {
         &'a mut self,
         page_size: usize,
     ) -> BoxFuture<'a, Result<PageBatch, DbError>>;
+    /// Execute `sql` containing `:name` bind parameters (`B4`).
+    ///
+    /// `sql` is the editor text AFTER `${name}` identifier substitution but
+    /// still holding `:name` placeholders; the driver rewrites them for its
+    /// dialect with `db_sql::params` (`$n` for Postgres, positional `?` for
+    /// MySQL/SQLite) and binds `params` by name. Every `:name` occurring in
+    /// `sql` must have an entry in `params`, otherwise the driver returns
+    /// [`DbError::QueryError`] without contacting the server.
+    ///
+    /// The default implementation only supports the parameter-free case.
+    fn execute_query_with_params<'a>(
+        &'a mut self,
+        sql: &'a str,
+        params: &'a [NamedParam],
+        initial_page_size: usize,
+    ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
+        if params.is_empty() {
+            self.execute_query(sql, initial_page_size)
+        } else {
+            Box::pin(async {
+                Err(DbError::Unsupported(
+                    "named parameters are not supported by this driver".into(),
+                ))
+            })
+        }
+    }
     fn release_portal<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>>;
     fn begin_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>>;
     fn commit_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>>;

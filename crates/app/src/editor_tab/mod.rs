@@ -17,14 +17,20 @@ use gpui::{
 };
 use ui_kit::{ButtonVariant, SqlEditorState, ThemeTokens, button_base, empty_state, status_pill};
 
+use db_core::driver::NamedParam;
+
+use crate::param_ui::{
+    HistoryParamValues, ParamContext, ParamFormState, ParamMemory, sql_needs_params,
+};
+
 pub use autocomplete::{
     AutocompletePopupState, MAX_POPUP_ITEMS, completion_kind_badge, completion_kind_color,
     render_autocomplete_popup,
 };
 pub use catalog::SchemaCacheCatalog;
 pub use execution::{
-    ExecutionPlan, PlannedStatement, QueryResultTab, ResultTabStatus, RunScope, UnsafeDmlDialog,
-    plan_execution, render_unsafe_dml_dialog,
+    ExecutionDispatch, ExecutionPlan, PlannedStatement, QueryResultTab, ResultTabStatus, RunScope,
+    UnsafeDmlDialog, plan_execution, render_unsafe_dml_dialog,
 };
 pub use file_bindings::{
     SqlFileBindingError, SqlFileBindingStore, SqlFileBindings, normalize_sql_path, read_sql_file,
@@ -54,6 +60,10 @@ pub struct EditorTabCore {
     pub result_tabs: Vec<QueryResultTab>,
     pub active_result_tab: usize,
     pub pending_unsafe_confirm: Option<UnsafeDmlDialog>,
+    /// Parameter form shown before running SQL with `:name` / `${name}`.
+    pub pending_param_form: Option<ParamFormState>,
+    /// Last parameter values entered in this tab (pre-fills the next form).
+    pub param_memory: ParamMemory,
     pub status_message: Option<String>,
     next_result_tab_id: u64,
 }
@@ -71,6 +81,8 @@ impl EditorTabCore {
             result_tabs: Vec::new(),
             active_result_tab: 0,
             pending_unsafe_confirm: None,
+            pending_param_form: None,
+            param_memory: ParamMemory::default(),
             status_message: None,
             next_result_tab_id: 1,
         }
@@ -116,6 +128,7 @@ impl EditorTabCore {
         self.title = title.clone();
         self.autocomplete.dismiss();
         self.pending_unsafe_confirm = None;
+        self.pending_param_form = None;
 
         if let Some(bound_profile) = bindings.get(&path) {
             self.profile_id = Some(bound_profile.to_string());
@@ -175,18 +188,45 @@ impl EditorTabCore {
 
     /// Plan and initiate execution for `scope`.
     ///
-    /// - Returns `None` if nothing is runnable or if `B2` detects unsafe DML (storing
+    /// - Returns `None` if nothing is runnable, if the statements contain `:name` /
+    ///   `${name}` (storing a [`ParamFormState`] in `pending_param_form`, pre-filled
+    ///   from this tab's [`ParamMemory`]), or if `B2` detects unsafe DML (storing
     ///   [`UnsafeDmlDialog`] in `pending_unsafe_confirm`).
-    /// - Returns `Some(vec_of_(result_tab_id, sql))` when ready to execute, creating one
+    /// - Returns `Some(dispatch)` when ready to execute, creating one
     ///   [`QueryResultTab`] per statement.
+    ///
+    /// `ctx` carries the bound profile's dialect and "save parameter values" toggle.
     pub fn start_execution(
         &mut self,
         editor: &SqlEditorState,
         scope: RunScope,
-    ) -> Option<Vec<(u64, String)>> {
+        ctx: ParamContext,
+    ) -> Option<ExecutionDispatch> {
         self.autocomplete.dismiss();
 
-        match plan_execution(editor, scope) {
+        let plan = plan_execution(editor, scope);
+        let needs_params = match &plan {
+            ExecutionPlan::Empty => false,
+            ExecutionPlan::Ready(statements)
+            | ExecutionPlan::NeedsUnsafeDmlConfirmation { statements, .. } => {
+                statements.iter().any(|s| sql_needs_params(&s.sql))
+            }
+        };
+        if needs_params {
+            let statements = match plan {
+                ExecutionPlan::Ready(statements)
+                | ExecutionPlan::NeedsUnsafeDmlConfirmation { statements, .. } => statements,
+                ExecutionPlan::Empty => Vec::new(),
+            };
+            // The B2 guard runs again on the substituted SQL after the form.
+            self.pending_unsafe_confirm = None;
+            self.pending_param_form =
+                Some(ParamFormState::new(statements, ctx, &self.param_memory));
+            self.status_message = Some("Enter query parameters".into());
+            return None;
+        }
+
+        match plan {
             ExecutionPlan::Empty => {
                 self.status_message = Some("No SQL statement to execute".into());
                 None
@@ -198,6 +238,8 @@ impl EditorTabCore {
                 self.pending_unsafe_confirm = Some(UnsafeDmlDialog {
                     statements,
                     unsafe_indices,
+                    params: Vec::new(),
+                    history_params: None,
                 });
                 self.status_message =
                     Some("Confirmation required for UPDATE/DELETE without WHERE".into());
@@ -205,16 +247,61 @@ impl EditorTabCore {
             }
             ExecutionPlan::Ready(statements) => {
                 self.pending_unsafe_confirm = None;
-                Some(self.enqueue_statements(statements))
+                Some(self.enqueue_statements(statements, Vec::new(), None))
             }
         }
     }
 
+    /// Run the pending parameter form.
+    ///
+    /// Remembers the entered values for this tab, substitutes `${name}` and
+    /// re-applies the `B2` guard to the substituted SQL. Returns `None` while the
+    /// form is invalid (the error stays in the form) or when unsafe DML now needs
+    /// confirmation (`pending_unsafe_confirm`, carrying the bindings).
+    pub fn submit_param_form(&mut self) -> Option<ExecutionDispatch> {
+        let form = self.pending_param_form.as_mut()?;
+        form.remember_into(&mut self.param_memory);
+        let Some(run) = form.submit() else {
+            self.status_message = form.error.clone();
+            return None;
+        };
+        self.pending_param_form = None;
+
+        let unsafe_indices: Vec<usize> = run
+            .statements
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_unsafe_dml)
+            .map(|(i, _)| i)
+            .collect();
+        if unsafe_indices.is_empty() {
+            Some(self.enqueue_statements(run.statements, run.params, run.history_values))
+        } else {
+            self.pending_unsafe_confirm = Some(UnsafeDmlDialog {
+                statements: run.statements,
+                unsafe_indices,
+                params: run.params,
+                history_params: run.history_values,
+            });
+            self.status_message =
+                Some("Confirmation required for UPDATE/DELETE without WHERE".into());
+            None
+        }
+    }
+
+    /// Close the parameter form without running (values are still remembered).
+    pub fn cancel_param_form(&mut self) {
+        if let Some(form) = self.pending_param_form.take() {
+            form.remember_into(&mut self.param_memory);
+        }
+        self.status_message = Some("Execution cancelled".into());
+    }
+
     /// Proceed with execution after the user explicitly clicks "Run Anyway" in the
     /// `B2` unsafe-DML confirmation dialog.
-    pub fn confirm_unsafe_execution(&mut self) -> Option<Vec<(u64, String)>> {
+    pub fn confirm_unsafe_execution(&mut self) -> Option<ExecutionDispatch> {
         let dialog = self.pending_unsafe_confirm.take()?;
-        Some(self.enqueue_statements(dialog.statements))
+        Some(self.enqueue_statements(dialog.statements, dialog.params, dialog.history_params))
     }
 
     /// Dismiss the pending `B2` unsafe-DML confirmation dialog without executing.
@@ -223,7 +310,12 @@ impl EditorTabCore {
         self.status_message = Some("Execution cancelled".into());
     }
 
-    fn enqueue_statements(&mut self, statements: Vec<PlannedStatement>) -> Vec<(u64, String)> {
+    fn enqueue_statements(
+        &mut self,
+        statements: Vec<PlannedStatement>,
+        params: Vec<NamedParam>,
+        history_params: Option<HistoryParamValues>,
+    ) -> ExecutionDispatch {
         let mut dispatch = Vec::with_capacity(statements.len());
         let mut tabs = Vec::with_capacity(statements.len());
 
@@ -231,7 +323,9 @@ impl EditorTabCore {
             let tab_id = self.next_result_tab_id;
             self.next_result_tab_id += 1;
             dispatch.push((tab_id, stmt.sql.clone()));
-            tabs.push(QueryResultTab::new(tab_id, stmt.index, stmt.sql));
+            let mut tab = QueryResultTab::new(tab_id, stmt.index, stmt.sql);
+            tab.history_params = history_params.clone();
+            tabs.push(tab);
         }
 
         let count = tabs.len();
@@ -242,7 +336,10 @@ impl EditorTabCore {
         } else {
             format!("Running {count} statements…")
         });
-        dispatch
+        ExecutionDispatch {
+            statements: dispatch,
+            params,
+        }
     }
 
     /// Switch the active result tab by index.
@@ -1065,8 +1162,9 @@ mod tests {
         );
 
         let jobs = core
-            .start_execution(&editor, RunScope::All)
-            .expect("safe statements should dispatch immediately");
+            .start_execution(&editor, RunScope::All, ParamContext::default())
+            .expect("safe statements should dispatch immediately")
+            .statements;
         assert_eq!(jobs.len(), 3);
         assert_eq!(core.result_tabs.len(), 3);
         assert_eq!(core.result_tabs[0].title, "Result 1");
@@ -1166,7 +1264,10 @@ mod tests {
         let mut core = EditorTabCore::new(EditorTabId(7), "Danger.sql", Some("pg-1".into()));
         let editor = SqlEditorState::new_headless("DELETE FROM audit_logs;");
 
-        assert!(core.start_execution(&editor, RunScope::All).is_none());
+        assert!(
+            core.start_execution(&editor, RunScope::All, ParamContext::default())
+                .is_none()
+        );
         assert!(core.pending_unsafe_confirm.is_some());
         assert!(core.result_tabs.is_empty());
 
@@ -1176,10 +1277,14 @@ mod tests {
         assert!(core.result_tabs.is_empty());
 
         // Trigger again and confirm -> launches statement and creates result tab.
-        assert!(core.start_execution(&editor, RunScope::All).is_none());
+        assert!(
+            core.start_execution(&editor, RunScope::All, ParamContext::default())
+                .is_none()
+        );
         let confirmed = core
             .confirm_unsafe_execution()
-            .expect("confirmed execution should dispatch");
+            .expect("confirmed execution should dispatch")
+            .statements;
         assert_eq!(confirmed.len(), 1);
         assert_eq!(confirmed[0].1, "DELETE FROM audit_logs");
         assert_eq!(core.result_tabs.len(), 1);
@@ -1189,5 +1294,91 @@ mod tests {
         assert!(core.on_query_cancelled(confirmed[0].0));
         assert_eq!(core.result_tabs[0].status, ResultTabStatus::Cancelled);
         assert_eq!(core.result_tabs[0].session.session, SessionState::Idle);
+    }
+
+    #[test]
+    fn param_sql_opens_form_then_dispatches_with_bindings_and_remembers_values() {
+        use crate::param_ui::ParamFieldId;
+        use db_core::driver::ParamValue;
+        use db_sql::Dialect;
+
+        let mut core = EditorTabCore::new(EditorTabId(3), "Params", Some("pg-1".into()));
+        let editor =
+            SqlEditorState::new_headless("SELECT * FROM ${t} WHERE id = :id AND x::int > 0");
+        let ctx = ParamContext {
+            dialect: Dialect::Postgres,
+            save_param_values: true,
+        };
+
+        assert!(core.start_execution(&editor, RunScope::All, ctx).is_none());
+        assert!(core.result_tabs.is_empty());
+        let form = core.pending_param_form.as_mut().expect("form opens");
+        assert_eq!(form.values.len(), 1, "`::int` is not a parameter");
+        form.set_text(ParamFieldId::Ident(0), "users");
+        form.set_text(ParamFieldId::Value(0), "7");
+
+        let dispatch = core.submit_param_form().expect("runs");
+        assert!(core.pending_param_form.is_none());
+        assert_eq!(
+            dispatch.statements[0].1,
+            "SELECT * FROM \"users\" WHERE id = :id AND x::int > 0"
+        );
+        assert_eq!(
+            dispatch.params,
+            vec![("id".to_string(), ParamValue::Text("7".into()))]
+        );
+        let hp = core.result_tabs[0].history_params.clone().unwrap();
+        assert_eq!(hp.get("id"), Some(&Some("7".to_string())));
+
+        // Next run in the same tab pre-fills the last values.
+        assert!(
+            core.start_execution(&editor, RunScope::All, ParamContext::default())
+                .is_none()
+        );
+        let form = core.pending_param_form.as_ref().unwrap();
+        assert_eq!(form.values[0].text, "7");
+        assert_eq!(form.idents[0].text, "users");
+        assert!(!form.save_param_values);
+        core.cancel_param_form();
+        assert!(core.pending_param_form.is_none());
+    }
+
+    #[test]
+    fn param_form_invalid_identifier_never_dispatches() {
+        let mut core = EditorTabCore::new(EditorTabId(4), "Params", Some("pg-1".into()));
+        let editor = SqlEditorState::new_headless("SELECT * FROM ${t}");
+        assert!(
+            core.start_execution(&editor, RunScope::All, ParamContext::default())
+                .is_none()
+        );
+        assert!(core.submit_param_form().is_none());
+        assert!(
+            core.pending_param_form.is_some(),
+            "form stays open with the error"
+        );
+        assert!(core.pending_param_form.as_ref().unwrap().error.is_some());
+        assert!(core.result_tabs.is_empty());
+    }
+
+    #[test]
+    fn unsafe_dml_guard_applies_to_substituted_sql_and_keeps_bindings() {
+        use crate::param_ui::ParamFieldId;
+
+        let mut core = EditorTabCore::new(EditorTabId(5), "Params", Some("pg-1".into()));
+        let editor = SqlEditorState::new_headless("UPDATE ${t} SET a = :a");
+        assert!(
+            core.start_execution(&editor, RunScope::All, ParamContext::default())
+                .is_none()
+        );
+        assert!(core.pending_unsafe_confirm.is_none(), "form comes first");
+        let form = core.pending_param_form.as_mut().unwrap();
+        form.set_text(ParamFieldId::Ident(0), "t1");
+        form.toggle_null(0);
+        assert!(core.submit_param_form().is_none());
+        let dialog = core.pending_unsafe_confirm.as_ref().expect("B2 confirm");
+        assert_eq!(dialog.statements[0].sql, "UPDATE \"t1\" SET a = :a");
+        let dispatch = core.confirm_unsafe_execution().unwrap();
+        assert_eq!(dispatch.params.len(), 1);
+        assert_eq!(core.result_tabs[0].history_params, None);
     }
 }

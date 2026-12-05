@@ -524,4 +524,37 @@ mod tests {
             Some(HighlightKind::Table)
         );
     }
+
+    #[test]
+    fn params_inside_strings_comments_and_dollar_quotes_are_not_highlighted_as_params() {
+        let src = "SELECT ':a ${t}', x::text, :real, ${tbl}\n/* :b\n${c} */ $body$\n:d ${e}\n$body$ -- :f";
+        let ed = SqlEditorState::new_headless(src);
+        let mut params = Vec::new();
+        let mut substs = Vec::new();
+        let mut casts = Vec::new();
+        for (line_src, entry) in src.split('\n').zip(ed.line_cache().lines()) {
+            for (range, kind) in highlight::classify_line(entry, None) {
+                let text = line_src[range].to_string();
+                match kind {
+                    HighlightKind::Param => params.push(text),
+                    HighlightKind::SubstVar => substs.push(text),
+                    HighlightKind::PgCast => casts.push(text),
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(params, vec![":real"]);
+        assert_eq!(substs, vec!["${tbl}"]);
+        assert_eq!(casts, vec!["::text"]);
+
+        let tokens = ThemeTokens::dark();
+        assert_ne!(
+            highlight_color(HighlightKind::Param, &tokens),
+            highlight_color(HighlightKind::SubstVar, &tokens)
+        );
+        assert_ne!(
+            highlight_color(HighlightKind::Param, &tokens),
+            highlight_color(HighlightKind::PgCast, &tokens)
+        );
+    }
 }

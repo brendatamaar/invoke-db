@@ -19,6 +19,7 @@ db-mysql = { workspace = true }
 db-pg = { workspace = true }
 db-sql = { workspace = true }
 db-sqlite = { workspace = true }
+db-transport = { workspace = true }
 ui-kit = { workspace = true }
 gpui = { workspace = true }
 tokio = { workspace = true }

@@ -5,15 +5,16 @@ use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 
 use db_core::driver::{
-    BoxFuture, CancelHandle, ConnectionConfig, DbEngine, DbError, DbSession, PageBatch,
+    BoxFuture, CancelHandle, ConnectionConfig, DbEngine, DbError, DbSession, NamedParam, PageBatch,
     QuerySchema, StatementResult,
 };
 use db_core::storage::ResultPage;
-use rusqlite::{Connection, InterruptHandle, Rows};
+use rusqlite::{Connection, InterruptHandle, Rows, params_from_iter};
 use tokio::sync::oneshot;
 
 use crate::decoder::{PageBuilder, columns_from_statement, map_sqlite_error};
 use crate::open_connection;
+use crate::params::resolve_sqlite_params;
 
 /// Out-of-band SQLite query cancellation handle backed by `rusqlite::InterruptHandle`.
 #[derive(Clone)]
@@ -41,6 +42,8 @@ impl CancelHandle for SqliteCancelHandle {
 enum SessionCmd {
     Execute {
         sql: String,
+        /// Positional bind values for `?` placeholders (`None` = SQL NULL).
+        params: Vec<Option<String>>,
         initial_page_size: usize,
         reply: oneshot::Sender<Result<StatementResult, DbError>>,
     },
@@ -143,6 +146,29 @@ impl DbSession for SqliteSession {
         Box::pin(async move {
             self.call(|reply| SessionCmd::Execute {
                 sql: sql_owned,
+                params: Vec::new(),
+                initial_page_size,
+                reply,
+            })
+            .await
+        })
+    }
+
+    fn execute_query_with_params<'a>(
+        &'a mut self,
+        sql: &'a str,
+        params: &'a [NamedParam],
+        initial_page_size: usize,
+    ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
+        Box::pin(async move {
+            // Missing values are rejected here, before the statement is prepared.
+            let (sql, params) = match resolve_sqlite_params(sql, params)? {
+                Some(resolved) => resolved,
+                None => (sql.to_string(), Vec::new()),
+            };
+            self.call(|reply| SessionCmd::Execute {
+                sql,
+                params,
                 initial_page_size,
                 reply,
             })
@@ -213,10 +239,11 @@ fn worker_loop(
         match cmd {
             SessionCmd::Execute {
                 sql,
+                params,
                 initial_page_size,
                 reply,
             } => {
-                pending = handle_execute(&conn, &sql, initial_page_size, reply, &cmd_rx);
+                pending = handle_execute(&conn, &sql, &params, initial_page_size, reply, &cmd_rx);
             }
             SessionCmd::FetchNext { reply, .. } => {
                 let _ = reply.send(Ok(PageBatch {
@@ -265,6 +292,7 @@ fn worker_loop(
 fn handle_execute(
     conn: &Connection,
     sql: &str,
+    params: &[Option<String>],
     initial_page_size: usize,
     reply: oneshot::Sender<Result<StatementResult, DbError>>,
     cmd_rx: &mpsc::Receiver<SessionCmd>,
@@ -279,7 +307,7 @@ fn handle_execute(
 
     if stmt.column_count() == 0 {
         let res = stmt
-            .execute([])
+            .execute(params_from_iter(params))
             .map(|affected| StatementResult {
                 affected_rows: Some(affected as u64),
                 schema: None,
@@ -291,7 +319,7 @@ fn handle_execute(
     }
 
     let cols = columns_from_statement(&stmt);
-    let mut rows = match stmt.query([]) {
+    let mut rows = match stmt.query(params_from_iter(params)) {
         Ok(r) => r,
         Err(err) => {
             let _ = reply.send(Err(map_sqlite_error(err)));

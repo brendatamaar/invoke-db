@@ -7,5 +7,14 @@ publish.workspace = true
 
 [dependencies]
 db-core = { workspace = true }
+serde = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
+russh = { workspace = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+pageant = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+rand = { workspace = true }

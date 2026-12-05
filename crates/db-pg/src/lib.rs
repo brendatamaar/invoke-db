@@ -5,6 +5,7 @@ pub mod ddl;
 pub mod decoder;
 pub mod interpreter;
 pub mod metadata;
+pub mod params;
 pub mod session;
 
 use std::sync::Arc;
@@ -21,6 +22,7 @@ pub use interpreter::{
     SessionDriverPayload, SessionEffectInterpreter, SessionEffectOutput, SessionEventBridge,
 };
 pub use metadata::PgMetadataSession;
+pub use params::{TextParam, resolve_pg_params};
 pub use session::{PgCancelHandle, PgSession};
 
 /// Adaptive initial page size for TTFR < 100 ms (from spike-data-path).

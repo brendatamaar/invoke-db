@@ -10,13 +10,13 @@ use std::time::Duration;
 
 use db_core::driver::{
     BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbEngine, DbError, DbSession,
-    PageBatch, QuerySchema, SslMode, StatementResult,
+    NamedParam, PageBatch, QuerySchema, SslMode, StatementResult,
 };
 use futures_util::StreamExt;
-use mysql_async::prelude::Queryable;
+use mysql_async::prelude::{Protocol, Queryable};
 use mysql_async::{
-    Column, Conn, Error as MysqlError, Opts, OptsBuilder, QueryResult, ResultSetStream, Row,
-    TextProtocol,
+    Column, Conn, Error as MysqlError, Opts, OptsBuilder, Params, QueryResult, ResultSetStream,
+    Row, Value,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -25,6 +25,7 @@ use crate::decoder::{
     ER_NO_SUCH_THREAD, ER_QUERY_INTERRUPTED, columns_meta_from_mysql, decode_mysql_rows,
     map_mysql_error,
 };
+use crate::params::resolve_mysql_params;
 
 /// Maximum rows drained synchronously on portal release before issuing an out-of-band
 /// `KILL QUERY` to abort a large remaining result stream quickly.
@@ -192,6 +193,9 @@ impl CancelHandle for MysqlCancelHandle {
 enum ActorCmd {
     ExecuteQuery {
         sql: String,
+        /// `Some(values)`: run as a prepared statement (binary protocol) binding
+        /// `values[i]` to the `i`-th `?`; `None`: plain text-protocol query.
+        params: Option<Vec<Value>>,
         initial_page_size: usize,
         reply: oneshot::Sender<Result<StatementResult, DbError>>,
     },
@@ -260,6 +264,25 @@ impl MysqlSession {
         self.cancel_handle.connection_id()
     }
 
+    async fn run_execute(
+        &self,
+        sql: String,
+        params: Option<Vec<Value>>,
+        initial_page_size: usize,
+    ) -> Result<StatementResult, DbError> {
+        self.cancel_state
+            .cancel_requested
+            .store(false, Ordering::SeqCst);
+        let _guard = InFlightGuard::enter(&self.cancel_state.in_flight);
+        self.send_cmd(|reply| ActorCmd::ExecuteQuery {
+            sql,
+            params,
+            initial_page_size,
+            reply,
+        })
+        .await
+    }
+
     async fn send_cmd<T>(
         &self,
         make_cmd: impl FnOnce(oneshot::Sender<Result<T, DbError>>) -> ActorCmd,
@@ -289,17 +312,24 @@ impl DbSession for MysqlSession {
         initial_page_size: usize,
     ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
         Box::pin(async move {
-            self.cancel_state
-                .cancel_requested
-                .store(false, Ordering::SeqCst);
-            let _guard = InFlightGuard::enter(&self.cancel_state.in_flight);
-            let sql = sql.to_string();
-            self.send_cmd(|reply| ActorCmd::ExecuteQuery {
-                sql,
-                initial_page_size,
-                reply,
-            })
-            .await
+            self.run_execute(sql.to_string(), None, initial_page_size)
+                .await
+        })
+    }
+
+    fn execute_query_with_params<'a>(
+        &'a mut self,
+        sql: &'a str,
+        params: &'a [NamedParam],
+        initial_page_size: usize,
+    ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
+        Box::pin(async move {
+            // Missing values are rejected here, before the server is contacted.
+            let (sql, values) = match resolve_mysql_params(sql, params)? {
+                Some((sql, values)) => (sql, Some(values)),
+                None => (sql.to_string(), None),
+            };
+            self.run_execute(sql, values, initial_page_size).await
         })
     }
 
@@ -457,12 +487,14 @@ async fn session_actor(
             }
             ActorCmd::ExecuteQuery {
                 sql,
+                params,
                 initial_page_size,
                 reply,
             } => {
                 pending_cmd = run_query(
                     &mut conn,
                     &sql,
+                    params,
                     initial_page_size,
                     reply,
                     &mut rx,
@@ -486,6 +518,7 @@ async fn session_actor(
 async fn run_query(
     conn: &mut Conn,
     sql: &str,
+    params: Option<Vec<Value>>,
     initial_page_size: usize,
     reply: oneshot::Sender<Result<StatementResult, DbError>>,
     rx: &mut mpsc::Receiver<ActorCmd>,
@@ -494,13 +527,57 @@ async fn run_query(
     conn_id: u32,
     connect_timeout_ms: u64,
 ) -> Option<ActorCmd> {
-    let mut result = match conn.query_iter(sql).await {
-        Ok(r) => r,
-        Err(e) => {
-            let _ = reply.send(Err(map_err_or_cancel(&e, cancel_state)));
-            return None;
-        }
+    let ctx = StreamCtx {
+        rx,
+        cancel_state,
+        opts,
+        conn_id,
+        connect_timeout_ms,
     };
+    match params {
+        // Plain query: text protocol (accepts every statement type).
+        None => match conn.query_iter(sql).await {
+            Ok(result) => drive_result(result, initial_page_size, reply, ctx).await,
+            Err(e) => {
+                let _ = reply.send(Err(map_err_or_cancel(&e, cancel_state)));
+                None
+            }
+        },
+        // `:name` parameters rewritten to `?`: server-side prepared statement.
+        Some(values) => match conn.exec_iter(sql, Params::Positional(values)).await {
+            Ok(result) => drive_result(result, initial_page_size, reply, ctx).await,
+            Err(e) => {
+                let _ = reply.send(Err(map_err_or_cancel(&e, cancel_state)));
+                None
+            }
+        },
+    }
+}
+
+/// Per-query actor context shared by both protocol paths of [`run_query`].
+struct StreamCtx<'c> {
+    rx: &'c mut mpsc::Receiver<ActorCmd>,
+    cancel_state: &'c Arc<SharedCancelState>,
+    opts: &'c Opts,
+    conn_id: u32,
+    connect_timeout_ms: u64,
+}
+
+/// Streams a text- or binary-protocol [`QueryResult`] page by page, exactly
+/// like the original text-only path (`100 -> 500` pages, cancel, release).
+async fn drive_result<P: Protocol + Unpin>(
+    mut result: QueryResult<'_, '_, P>,
+    initial_page_size: usize,
+    reply: oneshot::Sender<Result<StatementResult, DbError>>,
+    ctx: StreamCtx<'_>,
+) -> Option<ActorCmd> {
+    let StreamCtx {
+        rx,
+        cancel_state,
+        opts,
+        conn_id,
+        connect_timeout_ms,
+    } = ctx;
 
     // Non-row-returning statements (0 columns: INSERT/UPDATE/DELETE/CREATE/DROP/SET).
     if result.columns_ref().is_empty() {
@@ -631,8 +708,8 @@ enum StreamExit {
     },
 }
 
-async fn pull_chunk<'r, 'a, 't>(
-    stream: &mut ResultSetStream<'r, 'a, 't, Row, TextProtocol>,
+async fn pull_chunk<'r, 'a, 't, P: Protocol + Unpin>(
+    stream: &mut ResultSetStream<'r, 'a, 't, Row, P>,
     limit: usize,
 ) -> Result<(Vec<Row>, bool), MysqlError> {
     let mut rows = Vec::with_capacity(limit.min(1024));
@@ -648,8 +725,8 @@ async fn pull_chunk<'r, 'a, 't>(
 
 /// Drain up to `FAST_DRAIN_ROW_BUDGET` remaining rows so small streams finish
 /// without opening a control connection. Returns `true` if EOF/interruption was reached.
-async fn fast_drain_stream<'r, 'a, 't>(
-    stream: &mut ResultSetStream<'r, 'a, 't, Row, TextProtocol>,
+async fn fast_drain_stream<'r, 'a, 't, P: Protocol + Unpin>(
+    stream: &mut ResultSetStream<'r, 'a, 't, Row, P>,
 ) -> bool {
     for _ in 0..FAST_DRAIN_ROW_BUDGET {
         match stream.next().await {
@@ -665,8 +742,8 @@ async fn fast_drain_stream<'r, 'a, 't>(
 /// If rows remain beyond [`FAST_DRAIN_ROW_BUDGET`], runs `drop_result()` concurrently with
 /// an out-of-band `KILL QUERY` so multi-million-row streams abort rapidly without deadlocking
 /// or racing with subsequent queries.
-async fn finish_abandon_result<'a, 't>(
-    result: QueryResult<'a, 't, TextProtocol>,
+async fn finish_abandon_result<'a, 't, P: Protocol + Unpin>(
+    result: QueryResult<'a, 't, P>,
     hit_eof: bool,
     opts: &Opts,
     conn_id: u32,
@@ -691,8 +768,8 @@ async fn finish_abandon_result<'a, 't>(
     }
 }
 
-async fn drive_stream_loop<'r, 'a, 't>(
-    stream: &mut ResultSetStream<'r, 'a, 't, Row, TextProtocol>,
+async fn drive_stream_loop<'r, 'a, 't, P: Protocol + Unpin>(
+    stream: &mut ResultSetStream<'r, 'a, 't, Row, P>,
     columns: &[Column],
     rx: &mut mpsc::Receiver<ActorCmd>,
     cancel_state: &Arc<SharedCancelState>,

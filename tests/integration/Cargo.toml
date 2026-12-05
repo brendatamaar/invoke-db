@@ -14,3 +14,7 @@ db-sqlite = { workspace = true }
 db-sql = { workspace = true }
 tokio = { workspace = true }
 async-channel = { workspace = true }
+russh = { workspace = true }
+rand = { workspace = true }
+futures-util = { workspace = true }
+invoke-db = { path = "../../crates/app" }

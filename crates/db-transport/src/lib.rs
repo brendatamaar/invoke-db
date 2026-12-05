@@ -10,6 +10,8 @@ use db_core::driver::{BoxFuture, Endpoint};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpStream, lookup_host};
 
+pub mod ssh;
+
 /// Errors produced while opening or using a transport stream.
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
