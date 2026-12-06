@@ -365,6 +365,11 @@ impl SshProfileFormState {
 
     /// Validate and store errors for rendering. Returns `true` when valid.
     pub fn validate(&mut self) -> bool {
+        // A disabled tunnel is never used, so its (empty-by-default) hop must not block saving.
+        if !self.enabled {
+            self.errors.clear();
+            return true;
+        }
         self.errors = self.field_errors();
         self.errors.is_empty() && !self.hops.is_empty()
     }
@@ -1052,6 +1057,25 @@ mod tests {
         assert_eq!(s.hops.len(), 1);
         assert_eq!(s.hops[0].port, "22");
         assert_eq!(s.to_settings().unwrap(), None);
+    }
+
+    #[test]
+    fn disabled_tunnel_validates_even_with_the_empty_default_hop() {
+        // Regression: a new profile without SSH could not be saved ("Fix the highlighted
+        // SSH tunnel fields") because the unused empty hop was validated.
+        let mut s = SshProfileFormState::new();
+        assert!(!s.enabled);
+        assert!(s.validate());
+        assert!(s.errors.is_empty());
+        assert_eq!(s.to_settings().unwrap(), None);
+
+        // Enabling it makes the same empty hop invalid again; disabling clears the errors.
+        s.enabled = true;
+        assert!(!s.validate());
+        assert!(!s.errors.is_empty());
+        s.enabled = false;
+        assert!(s.validate());
+        assert!(s.errors.is_empty());
     }
 
     #[test]
