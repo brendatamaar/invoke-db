@@ -49,12 +49,19 @@ function Get-RandomSecret {
 # Run docker; throw on non-zero exit. Output is returned (or discarded by caller).
 function Invoke-Docker {
     $out = & docker @args
-    if ($LASTEXITCODE -ne 0) { throw "docker $($args -join ' ') failed (exit $LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) { throw "docker $($args[0]) failed (exit $LASTEXITCODE; arguments not echoed, they may hold secrets)" }
     return $out
 }
 
+# Run a native command with stderr discarded. Windows PowerShell 5.1 turns native stderr into a
+# terminating error under $ErrorActionPreference=Stop (e.g. "network not found"), so relax it here.
+function Invoke-Quiet([scriptblock]$Block) {
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { return (& $Block 2>$null) } finally { $ErrorActionPreference = $old }
+}
+
 function Test-ContainerRunning([string]$Name) {
-    $state = & docker inspect -f '{{.State.Running}}' $Name 2>$null
+    $state = Invoke-Quiet { & docker inspect -f '{{.State.Running}}' $Name }
     return ($LASTEXITCODE -eq 0 -and "$state".Trim() -eq 'true')
 }
 
@@ -114,13 +121,13 @@ function Resolve-ClientTools {
 }
 
 function Remove-Containers {
-    & docker rm -f idb-it-pg idb-it-mysql idb-it-sshd 2>$null | Out-Null
+    Invoke-Quiet { & docker rm -f idb-it-pg idb-it-mysql idb-it-sshd } | Out-Null
     $global:LASTEXITCODE = 0
 }
 
 function Invoke-Down {
     Remove-Containers
-    & docker network rm $Network 2>$null | Out-Null
+    Invoke-Quiet { & docker network rm $Network } | Out-Null
     $global:LASTEXITCODE = 0
     if (Test-Path -LiteralPath $EnvFile) { Remove-Item -LiteralPath $EnvFile -Force }
     Write-Host 'idb-it containers removed'
@@ -129,7 +136,7 @@ function Invoke-Down {
 function Invoke-Up {
     New-Item -ItemType Directory -Force -Path (Join-Path $Root 'target') | Out-Null
     if (-not (Get-Command docker -ErrorAction SilentlyContinue)) { throw 'docker not found on PATH' }
-    & docker info 2>$null | Out-Null
+    Invoke-Quiet { & docker info } | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Docker daemon is not running (start Docker Desktop)' }
 
     if ((Test-Path -LiteralPath $EnvFile) -and (Test-ContainerRunning idb-it-pg) -and
@@ -151,7 +158,7 @@ function Invoke-Up {
     Write-Host "Starting idb-it-pg ($PgImage) on 127.0.0.1:$PgPort"
     Invoke-Docker run -d --name idb-it-pg --network $Network --memory 256m --cpus 1 `
         -e POSTGRES_USER=invoke -e "POSTGRES_PASSWORD=$pgPw" -e POSTGRES_DB=invoke_it `
-        -p "127.0.0.1:${PgPort}:5432" --tmpfs /var/lib/postgresql/data:rw,size=512m `
+        -p "127.0.0.1:${PgPort}:5432" --tmpfs "/var/lib/postgresql/data:rw,size=512m" `
         $PgImage -c fsync=off -c shared_buffers=32MB | Out-Null
 
     Write-Host "Starting idb-it-mysql ($MyImage) on 127.0.0.1:$MyPort"
@@ -159,7 +166,7 @@ function Invoke-Up {
     Invoke-Docker run -d --name idb-it-mysql --network $Network --memory 768m --cpus 1 `
         -e "MYSQL_ROOT_PASSWORD=$myRootPw" -e MYSQL_DATABASE=invoke_it `
         -e MYSQL_USER=invoke -e "MYSQL_PASSWORD=$myPw" `
-        -p "127.0.0.1:${MyPort}:3306" --tmpfs /var/lib/mysql:rw,size=1g `
+        -p "127.0.0.1:${MyPort}:3306" --tmpfs "/var/lib/mysql:rw,size=1g" `
         $MyImage --innodb-buffer-pool-size=64M --skip-name-resolve `
         --innodb-lock-wait-timeout=30 | Out-Null
 
@@ -173,16 +180,16 @@ function Invoke-Up {
         -e "SSHD_LOG_LEVEL=$sshLog" `
         $SshImage | Out-Null
 
-    Wait-For 'postgres' { & docker exec idb-it-pg pg_isready -U invoke -d invoke_it -h 127.0.0.1 2>$null | Out-Null; $LASTEXITCODE -eq 0 }
-    Wait-For 'mysql' { & docker exec -e "MYSQL_PWD=$myPw" idb-it-mysql mysql -uinvoke -h127.0.0.1 -e 'SELECT 1' invoke_it 2>$null | Out-Null; $LASTEXITCODE -eq 0 }
+    Wait-For 'postgres' { Invoke-Quiet { & docker exec idb-it-pg pg_isready -U invoke -d invoke_it -h 127.0.0.1 } | Out-Null; $LASTEXITCODE -eq 0 }
+    Wait-For 'mysql' { Invoke-Quiet { & docker exec -e "MYSQL_PWD=$myPw" idb-it-mysql mysql -uinvoke -h 127.0.0.1 -e 'SELECT 1' invoke_it } | Out-Null; $LASTEXITCODE -eq 0 }
     # DBA-style grants for the monitor: see every session + lock waits.
-    & docker exec -e "MYSQL_PWD=$myRootPw" idb-it-mysql mysql -uroot -h127.0.0.1 -e `
-        "GRANT PROCESS ON *.* TO 'invoke'@'%'; GRANT SELECT ON performance_schema.* TO 'invoke'@'%';" 2>$null | Out-Null
+    Invoke-Quiet { & docker exec -e "MYSQL_PWD=$myRootPw" idb-it-mysql mysql -uroot -h 127.0.0.1 -e `
+        "GRANT PROCESS ON *.* TO 'invoke'@'%'; GRANT SELECT ON performance_schema.* TO 'invoke'@'%';" } | Out-Null
     $global:LASTEXITCODE = 0
     Wait-For 'sshd' { Test-Tcp '127.0.0.1' ([int]$SshPort) }
     # socat inside sshd must reach both DBs (checks the whole forward chain).
     Wait-For 'sshd -> postgres/mysql forwards' {
-        & docker exec idb-it-sshd sh -c "nc -z 127.0.0.1 $PgPort && nc -z 127.0.0.1 $MyPort" 2>$null | Out-Null
+        Invoke-Quiet { & docker exec idb-it-sshd sh -c "nc -z 127.0.0.1 $PgPort && nc -z 127.0.0.1 $MyPort" } | Out-Null
         $LASTEXITCODE -eq 0
     }
 
@@ -198,7 +205,7 @@ function Invoke-Up {
     # ASCII, no BOM issues for dot-sourcing.
     Set-Content -LiteralPath $EnvFile -Value $lines -Encoding ASCII
     # Restrict to the current user (secrets inside).
-    & icacls $EnvFile /inheritance:r /grant:r "${env:USERNAME}:(R,W)" 2>$null | Out-Null
+    Invoke-Quiet { & icacls $EnvFile /inheritance:r /grant:r "${env:USERNAME}:(R,W)" } | Out-Null
     $global:LASTEXITCODE = 0
     Write-Host "Wrote $EnvFile  (dot-source it, then: cargo test -p integration)"
 }
