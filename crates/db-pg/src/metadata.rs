@@ -454,6 +454,10 @@ impl MetadataSession for PgMetadataSession {
 
             let mut tables: Vec<TableInfo> = Vec::with_capacity(table_rows.len());
             let mut oid_to_idx: HashMap<u32, usize> = HashMap::with_capacity(table_rows.len());
+            // Tables whose table-level SELECT/INSERT/UPDATE grants are not all held: only for these
+            // can a column-level grant differ from the table-level one, so only these need the
+            // (expensive, per-column) `has_column_privilege` calls below.
+            let mut needs_column_privilege_check: Vec<u32> = Vec::new();
 
             for row in table_rows {
                 let oid: u32 = row.get(0);
@@ -471,6 +475,9 @@ impl MetadataSession for PgMetadataSession {
                     "m" => ObjectKind::MaterializedView,
                     _ => ObjectKind::Table,
                 };
+                if !(privileges.can_select && privileges.can_insert && privileges.can_update) {
+                    needs_column_privilege_check.push(oid);
+                }
                 oid_to_idx.insert(oid, tables.len());
                 tables.push(TableInfo {
                     schema: schema.to_string(),
@@ -515,9 +522,12 @@ impl MetadataSession for PgMetadataSession {
                     pg_catalog.format_type(a.atttypid, a.atttypmod) AS data_type, \
                     NOT a.attnotnull AS nullable, \
                     pg_catalog.pg_get_expr(ad.adbin, ad.adrelid) AS default_expr, \
-                    has_column_privilege(c.oid, a.attnum, 'SELECT') AS can_select, \
-                    has_column_privilege(c.oid, a.attnum, 'INSERT') AS can_insert, \
-                    has_column_privilege(c.oid, a.attnum, 'UPDATE') AS can_update \
+                    CASE WHEN c.oid = ANY($2::oid[]) \
+                         THEN has_column_privilege(c.oid, a.attnum, 'SELECT') END AS can_select, \
+                    CASE WHEN c.oid = ANY($2::oid[]) \
+                         THEN has_column_privilege(c.oid, a.attnum, 'INSERT') END AS can_insert, \
+                    CASE WHEN c.oid = ANY($2::oid[]) \
+                         THEN has_column_privilege(c.oid, a.attnum, 'UPDATE') END AS can_update \
                 FROM pg_catalog.pg_class c \
                 JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
                 JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid \
@@ -531,7 +541,7 @@ impl MetadataSession for PgMetadataSession {
 
             let col_rows = self
                 .client
-                .query(SQL_COLUMNS, &[&schema])
+                .query(SQL_COLUMNS, &[&schema, &needs_column_privilege_check])
                 .await
                 .map_err(|e| map_pg_error(&e))?;
             for row in col_rows {
@@ -540,6 +550,9 @@ impl MetadataSession for PgMetadataSession {
                     continue;
                 };
                 let attnum: i16 = row.get(1);
+                // `has_column_privilege` is true whenever the table-level privilege is held, so a
+                // NULL here (check skipped) means "same as the table".
+                let table_privs = tables[idx].privileges;
                 tables[idx].columns.push(ColumnInfo {
                     name: row.get(2),
                     data_type: row.get(3),
@@ -548,9 +561,15 @@ impl MetadataSession for PgMetadataSession {
                     is_primary_key: pk_cols.contains(&(rel_oid, attnum)),
                     ordinal: u32::try_from(attnum).unwrap_or(0),
                     privileges: Some(ColumnPrivileges {
-                        can_select: row.get(6),
-                        can_insert: row.get(7),
-                        can_update: row.get(8),
+                        can_select: row
+                            .get::<_, Option<bool>>(6)
+                            .unwrap_or(table_privs.can_select),
+                        can_insert: row
+                            .get::<_, Option<bool>>(7)
+                            .unwrap_or(table_privs.can_insert),
+                        can_update: row
+                            .get::<_, Option<bool>>(8)
+                            .unwrap_or(table_privs.can_update),
                     }),
                 });
             }

@@ -17,6 +17,8 @@ pub mod params_it;
 #[cfg(test)]
 pub mod pg_edit_tx;
 #[cfg(test)]
+pub mod pg_privileges_it;
+#[cfg(test)]
 pub mod sqlite_it;
 #[cfg(test)]
 pub mod ssh_it;
