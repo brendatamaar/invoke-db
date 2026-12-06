@@ -1415,7 +1415,11 @@ impl InvokeDbView {
             return;
         }
 
-        if rt.profile.password_policy == PasswordPolicy::AlwaysAsk {
+        // SQLite files have no password: its profiles default to `AlwaysAsk`, which must not
+        // produce a password prompt.
+        if rt.profile.password_policy == PasswordPolicy::AlwaysAsk
+            && rt.profile.config.engine != DbEngine::Sqlite
+        {
             self.profile_form = None;
             self.password_prompt = Some(PasswordPromptState {
                 profile_id: rt.profile.id.clone(),
