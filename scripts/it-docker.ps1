@@ -35,7 +35,7 @@ $Network = 'idb-it-net'
 $PgPort = if ($env:IDB_IT_PG_PORT) { $env:IDB_IT_PG_PORT } else { '55432' }
 $MyPort = if ($env:IDB_IT_MYSQL_PORT) { $env:IDB_IT_MYSQL_PORT } else { '53306' }
 $SshPort = if ($env:IDB_IT_SSH_PORT) { $env:IDB_IT_SSH_PORT } else { '52222' }
-$PgImage = 'postgres:16-alpine'
+$PgImage = 'postgres:17-alpine'   # must be >= the Windows pg_dump major (17.x): older servers reject SET transaction_timeout
 $MyImage = 'mysql:8.4'
 $SshImage = 'idb-it-sshd:local'
 
@@ -216,7 +216,7 @@ function Invoke-Tests {
     Set-Location $Root
     $log = Join-Path $Root 'target\it-test.log'
     # cmd /c so cargo's stderr is not wrapped into ErrorRecords by PS 5.1.
-    cmd /c "cargo test --workspace -- --test-threads=1 --nocapture 2>&1" |
+    cmd /c "cargo test --workspace --no-fail-fast -- --test-threads=1 --nocapture 2>&1" |
         Tee-Object -FilePath $log
     $code = $LASTEXITCODE
     $skips = @(Select-String -Path $log -Pattern '\[integration::[a-z_]+\] skipping').Count
