@@ -6,23 +6,22 @@
 //! via non-blocking [`AppRuntimeHandle::try_send`] and receives coalesced events
 //! via `ev_rx.recv().await`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::Instant;
 
 use async_channel::{Receiver, Sender};
+use db_core::backup::{
+    BackupError, BackupEvent, BackupJob, BackupReport, CancelToken, ToolKind, run_job,
+};
 use db_core::driver::{
     BoxFuture, CancelHandle, ConnectionConfig, Credentials, DbDriver, DbEngine, DbError, DbSession,
     MetadataSession, NamedParam, TextQueryOptions, TextResult,
 };
-use db_core::export::{
-    ExportOptions, ExportStats, FileExporter, build_table_export_select_sql,
-};
-use db_core::backup::{
-    BackupError, BackupEvent, BackupJob, BackupReport, CancelToken, ToolKind, run_job,
-};
+use db_core::export::{ExportOptions, ExportStats, FileExporter, build_table_export_select_sql};
 use db_core::import::{ImportFailure, ImportOutcome, ImportPreview, ImportReport, run_import_file};
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaInfo, TableInfo};
 use db_core::storage::{ColumnMeta, ResultPage};
@@ -31,19 +30,16 @@ use db_pg::{INITIAL_PAGE_ROWS, NEXT_PAGE_ROWS, PgDriver};
 use db_sql::executable_statements;
 use db_sqlite::SqliteDriver;
 
-use crate::credentials::CredentialStore;
-use crate::editor_tab::{
-    SqlFileBindingStore, SqlFileBindings, read_sql_file, write_sql_file,
-};
-use crate::history::{QueryHistory, QueryHistoryStore};
 use crate::backup_ui::{BackupRunSpec, DetectedTool, detect_tool_blocking};
+use crate::credentials::CredentialStore;
+use crate::editor_tab::{SqlFileBindingStore, SqlFileBindings, read_sql_file, write_sql_file};
+use crate::history::{QueryHistory, QueryHistoryStore};
 use crate::import_ui::{ImportEvent, ImportJob, PreviewRequest};
 use crate::profiles::{ConnectionProfile, PasswordPolicy, ProfileStore};
 use crate::ssh_tunnels::{SharedTunnelRegistry, TunnelEntry, TunnelRegistry, lock_registry};
 use crate::ssh_ui::{
-    AppHostKeyVerifier, CredentialSshSecrets, HostKeyUiRequest, KnownHostsStore,
-    SharedKnownHosts, SshProfileSettings, SshSecretPromptRequest, secret_kind_for_hop,
-    shared_known_hosts,
+    AppHostKeyVerifier, CredentialSshSecrets, HostKeyUiRequest, KnownHostsStore, SharedKnownHosts,
+    SshProfileSettings, SshSecretPromptRequest, secret_kind_for_hop, shared_known_hosts,
 };
 use db_core::driver::Endpoint;
 use db_transport::ssh::{SshError, SshTunnel, default_agent_provider};
@@ -385,10 +381,14 @@ pub enum RuntimeEvent {
         error: String,
     },
     ExportCompleted {
+        /// `Some` for a table export job (it holds a `Q3` session lease).
+        profile_id: Option<String>,
         path: PathBuf,
         stats: ExportStats,
     },
     ExportFailed {
+        /// `Some` for a table export job (it holds a `Q3` session lease).
+        profile_id: Option<String>,
         error: String,
     },
     ImportPreviewLoaded {
@@ -491,7 +491,13 @@ impl AppRuntimeHandle {
                     .enable_all()
                     .build()
                     .expect("failed to build invoke-db tokio runtime");
-                rt.block_on(worker_main(cmd_rx, ev_tx, cred_store, profile_store, driver));
+                rt.block_on(worker_main(
+                    cmd_rx,
+                    ev_tx,
+                    cred_store,
+                    profile_store,
+                    driver,
+                ));
             })
             .expect("failed to spawn invoke-db-tokio thread");
 
@@ -537,6 +543,178 @@ fn pick_initial_schema(schemas: &[SchemaInfo]) -> Option<String> {
         .map(|s| s.name.clone())
 }
 
+/// Passwords typed for `AlwaysAsk` profiles, kept **in memory only** (never
+/// written to disk, never in `Debug` output) for as long as the profile has a
+/// metadata session, a tab session or a running job. Every later connection
+/// of that profile (new tab, import, backup, table export) reuses it instead
+/// of failing with an empty password.
+#[derive(Default)]
+struct SessionSecrets {
+    by_profile: HashMap<String, String>,
+}
+
+impl SessionSecrets {
+    fn remember(&mut self, profile_id: &str, password: String) {
+        self.by_profile.insert(profile_id.to_string(), password);
+    }
+
+    fn get(&self, profile_id: &str) -> Option<String> {
+        self.by_profile.get(profile_id).cloned()
+    }
+
+    /// Drop the secrets of every profile for which `in_use` is false.
+    fn retain_in_use(&mut self, mut in_use: impl FnMut(&str) -> bool) {
+        self.by_profile.retain(|pid, _| in_use(pid));
+    }
+}
+
+/// Count of running jobs (import, backup/restore, table export) per profile.
+///
+/// Each job holds a [`JobLease`] on its own connection. `Q3`
+/// `InvNoCloseTunnelWithActiveSessions` treats a job as an active session:
+/// while any lease is held the runtime neither closes the profile's SSH
+/// tunnel nor forgets its password.
+#[derive(Clone, Default)]
+pub(crate) struct JobLeases {
+    counts: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+}
+
+impl JobLeases {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.counts.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn acquire(&self, profile_id: &str) -> JobLease {
+        *self.lock().entry(profile_id.to_string()).or_insert(0) += 1;
+        JobLease {
+            leases: self.clone(),
+            profile_id: profile_id.to_string(),
+        }
+    }
+
+    pub(crate) fn active(&self, profile_id: &str) -> usize {
+        self.lock().get(profile_id).copied().unwrap_or(0)
+    }
+}
+
+/// RAII guard of one running job; released when the job's thread/task ends.
+pub(crate) struct JobLease {
+    leases: JobLeases,
+    profile_id: String,
+}
+
+impl Drop for JobLease {
+    fn drop(&mut self) {
+        let mut counts = self.leases.lock();
+        if let Some(n) = counts.get_mut(&self.profile_id) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.profile_id);
+            }
+        }
+    }
+}
+
+fn spawn_cancel(tab_cancels: &HashMap<u64, Arc<dyn CancelHandle>>, tab_id: u64) {
+    if let Some(cancel) = tab_cancels.get(&tab_id).cloned() {
+        tokio::spawn(async move {
+            let _ = cancel.cancel().await;
+        });
+    }
+}
+
+/// Phase 7 tool query on the profile's metadata connection.
+/// Returns `false` once the event channel is closed.
+async fn handle_tool_query(
+    metadata_sessions: &mut HashMap<String, Box<dyn MetadataSession>>,
+    ev_tx: &Sender<RuntimeEvent>,
+    request_id: u64,
+    profile_id: String,
+    sql: String,
+    opts: TextQueryOptions,
+) -> bool {
+    let started = Instant::now();
+    let result = match metadata_sessions.get_mut(&profile_id) {
+        Some(session) => session
+            .query_text(&sql, opts)
+            .await
+            .map_err(|e| e.to_string()),
+        None => Err("Profile is not connected (no metadata connection)".to_string()),
+    };
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    emit(
+        ev_tx,
+        RuntimeEvent::ToolQueryResult {
+            request_id,
+            profile_id,
+            result,
+            elapsed_ms,
+        },
+    )
+    .await
+}
+
+/// Drive `fut` (a long statement on a tab session) to completion while still
+/// serving the commands that must not wait behind it, because the worker is a
+/// single sequential loop:
+///
+/// * [`RuntimeCommand::CancelTabQuery`] is executed immediately (the cancel
+///   token is what makes `fut` finish early);
+/// * [`RuntimeCommand::RunToolQuery`] (monitor cancel/terminate, EXPLAIN,
+///   refresh) runs on the metadata connection, a different session;
+/// * [`RuntimeCommand::Shutdown`] cancels every running query and is replayed
+///   afterwards, so closing the app never waits for a 30 s query.
+///
+/// Everything else is queued in `deferred` and replayed in order afterwards.
+async fn run_serving_priority<T>(
+    fut: impl Future<Output = T>,
+    cmd_rx: &Receiver<RuntimeCommand>,
+    deferred: &mut VecDeque<RuntimeCommand>,
+    tab_cancels: &HashMap<u64, Arc<dyn CancelHandle>>,
+    metadata_sessions: &mut HashMap<String, Box<dyn MetadataSession>>,
+    ev_tx: &Sender<RuntimeEvent>,
+) -> T {
+    let done = tokio::sync::Notify::new();
+    let main = async {
+        let out = fut.await;
+        done.notify_one();
+        out
+    };
+    let serve = async {
+        loop {
+            tokio::select! {
+                _ = done.notified() => break,
+                cmd = cmd_rx.recv() => match cmd {
+                    Ok(RuntimeCommand::CancelTabQuery { tab_id }) => {
+                        spawn_cancel(tab_cancels, tab_id);
+                    }
+                    Ok(RuntimeCommand::RunToolQuery { request_id, profile_id, sql, opts }) => {
+                        // Runs to completion (the select only races at the top
+                        // of the loop), while `main` keeps being polled by join!.
+                        if !handle_tool_query(
+                            metadata_sessions, ev_tx, request_id, profile_id, sql, opts,
+                        )
+                        .await
+                        {
+                            break;
+                        }
+                    }
+                    Ok(RuntimeCommand::Shutdown) => {
+                        for tab_id in tab_cancels.keys() {
+                            spawn_cancel(tab_cancels, *tab_id);
+                        }
+                        deferred.push_back(RuntimeCommand::Shutdown);
+                    }
+                    Ok(other) => deferred.push_back(other),
+                    Err(_) => break,
+                },
+            }
+        }
+    };
+    let (out, ()) = tokio::join!(main, serve);
+    out
+}
+
 async fn worker_main(
     cmd_rx: Receiver<RuntimeCommand>,
     ev_tx: Sender<RuntimeEvent>,
@@ -545,14 +723,20 @@ async fn worker_main(
     driver: Arc<dyn DbDriver>,
 ) {
     let binding_store = SqlFileBindingStore::with_path(
-        profile_store.path().with_file_name("sql_file_bindings.json"),
+        profile_store
+            .path()
+            .with_file_name("sql_file_bindings.json"),
     );
-    let history_store = QueryHistoryStore::with_path(
-        profile_store.path().with_file_name("query_history.json"),
-    );
+    let history_store =
+        QueryHistoryStore::with_path(profile_store.path().with_file_name("query_history.json"));
     let mut metadata_sessions: HashMap<String, Box<dyn MetadataSession>> = HashMap::new();
     let mut tab_sessions: HashMap<u64, (String, Box<dyn DbSession>)> = HashMap::new();
     let mut tab_cancels: HashMap<u64, Arc<dyn CancelHandle>> = HashMap::new();
+    // Commands that arrived while a long statement was running (see
+    // `run_serving_priority`); replayed in order before reading the channel.
+    let mut deferred: VecDeque<RuntimeCommand> = VecDeque::new();
+    let mut secrets = SessionSecrets::default();
+    let job_leases = JobLeases::default();
 
     // --- Phase 5: SSH tunnels -------------------------------------------------
     let tunnels: SharedTunnelRegistry = Arc::new(std::sync::Mutex::new(TunnelRegistry::new()));
@@ -568,7 +752,11 @@ async fn worker_main(
         let host_ev_tx = ev_tx.clone();
         tokio::spawn(async move {
             while let Ok(req) = host_key_rx.recv().await {
-                if host_ev_tx.send(RuntimeEvent::SshHostKey(req)).await.is_err() {
+                if host_ev_tx
+                    .send(RuntimeEvent::SshHostKey(req))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -576,14 +764,31 @@ async fn worker_main(
         let secret_ev_tx = ev_tx.clone();
         tokio::spawn(async move {
             while let Ok(req) = secret_rx.recv().await {
-                if secret_ev_tx.send(RuntimeEvent::SshSecretPrompt(req)).await.is_err() {
+                if secret_ev_tx
+                    .send(RuntimeEvent::SshSecretPrompt(req))
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
         });
     }
 
-    while let Ok(cmd) = cmd_rx.recv().await {
+    loop {
+        // A typed (AlwaysAsk) password lives only while something still uses it.
+        secrets.retain_in_use(|pid| {
+            metadata_sessions.contains_key(pid)
+                || tab_sessions.values().any(|(p, _)| p == pid)
+                || job_leases.active(pid) > 0
+        });
+        let cmd = match deferred.pop_front() {
+            Some(cmd) => cmd,
+            None => match cmd_rx.recv().await {
+                Ok(cmd) => cmd,
+                Err(_) => break,
+            },
+        };
         match cmd {
             RuntimeCommand::LoadProfiles => {
                 let ev = match profile_store.load() {
@@ -640,34 +845,41 @@ async fn worker_main(
                 prompt_password,
                 policy,
             } => {
-                let password = match (prompt_password, policy) {
-                    (Some(pw), _) => Some(pw),
-                    (None, PasswordPolicy::Save) => match cred_store.get_password(&profile_id) {
-                        Ok(pw) => pw,
-                        Err(err) => {
-                            if !emit(
-                                &ev_tx,
-                                RuntimeEvent::ProfileConnectFailed {
-                                    profile_id,
-                                    error: format!("Credential lookup failed: {err}"),
-                                },
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            continue;
+                // A password typed for an AlwaysAsk profile is remembered in
+                // memory once the connection succeeds (see `SessionSecrets`).
+                let typed_password = prompt_password
+                    .clone()
+                    .filter(|_| policy == PasswordPolicy::AlwaysAsk);
+                let password = match lookup_password(
+                    &cred_store,
+                    &secrets,
+                    &profile_id,
+                    prompt_password,
+                    policy,
+                ) {
+                    Ok(pw) => pw,
+                    Err(error) => {
+                        if !emit(
+                            &ev_tx,
+                            RuntimeEvent::ProfileConnectFailed { profile_id, error },
+                        )
+                        .await
+                        {
+                            break;
                         }
-                    },
-                    (None, PasswordPolicy::AlwaysAsk) => None,
+                        continue;
+                    }
                 };
 
                 let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
                 let config = match resolved {
                     Ok(config) => config,
                     Err(error) => {
-                        if !emit(&ev_tx, RuntimeEvent::ProfileConnectFailed { profile_id, error })
-                            .await
+                        if !emit(
+                            &ev_tx,
+                            RuntimeEvent::ProfileConnectFailed { profile_id, error },
+                        )
+                        .await
                         {
                             break;
                         }
@@ -694,6 +906,9 @@ async fn worker_main(
                     }
                 };
 
+                if let Some(pw) = typed_password {
+                    secrets.remember(&profile_id, pw);
+                }
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 if !emit(
                     &ev_tx,
@@ -895,8 +1110,10 @@ async fn worker_main(
             RuntimeCommand::DisconnectProfile { profile_id } => {
                 metadata_sessions.remove(&profile_id);
                 // Q3 InvNoCloseTunnelWithActiveSessions: only tear the tunnel
-                // down once no tab session of this profile is left.
-                if !tab_sessions.values().any(|(pid, _)| pid == &profile_id) {
+                // down once no tab session or running job of this profile is left.
+                if !tab_sessions.values().any(|(pid, _)| pid == &profile_id)
+                    && job_leases.active(&profile_id) == 0
+                {
                     close_tunnel(&tunnels, &profile_id).await;
                 }
                 if !emit(&ev_tx, RuntimeEvent::ProfileDisconnected { profile_id }).await {
@@ -990,38 +1207,40 @@ async fn worker_main(
                 };
 
                 if needs_open {
-                    let password = match (prompt_password, policy) {
-                        (Some(pw), _) => Some(pw),
-                        (None, PasswordPolicy::Save) => match cred_store.get_password(&profile_id) {
-                            Ok(pw) => pw,
-                            Err(err) => {
-                                let mut broken = false;
-                                for (result_tab_id, _) in statements {
-                                    if !emit(
-                                        &ev_tx,
-                                        RuntimeEvent::QueryError {
-                                            tab_id,
-                                            result_tab_id,
-                                            error: format!("Credential lookup failed: {err}"),
-                                        },
-                                    )
-                                    .await
-                                    {
-                                        broken = true;
-                                        break;
-                                    }
-                                }
-                                if broken {
+                    let password = match lookup_password(
+                        &cred_store,
+                        &secrets,
+                        &profile_id,
+                        prompt_password,
+                        policy,
+                    ) {
+                        Ok(pw) => pw,
+                        Err(error) => {
+                            let mut broken = false;
+                            for (result_tab_id, _) in statements {
+                                if !emit(
+                                    &ev_tx,
+                                    RuntimeEvent::QueryError {
+                                        tab_id,
+                                        result_tab_id,
+                                        error: error.clone(),
+                                    },
+                                )
+                                .await
+                                {
+                                    broken = true;
                                     break;
                                 }
-                                continue;
                             }
-                        },
-                        (None, PasswordPolicy::AlwaysAsk) => None,
+                            if broken {
+                                break;
+                            }
+                            continue;
+                        }
                     };
 
                     let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
-                let config = match resolved {
+                    let config = match resolved {
                         Ok(config) => config,
                         Err(error) => {
                             let mut broken = false;
@@ -1096,13 +1315,24 @@ async fn worker_main(
                         break;
                     };
                     let started = Instant::now();
-                    let outcome = if params.is_empty() {
-                        session.execute_query(&sql, INITIAL_PAGE_ROWS).await
-                    } else {
-                        session
-                            .execute_query_with_params(&sql, &params, INITIAL_PAGE_ROWS)
-                            .await
+                    let exec = async {
+                        if params.is_empty() {
+                            session.execute_query(&sql, INITIAL_PAGE_ROWS).await
+                        } else {
+                            session
+                                .execute_query_with_params(&sql, &params, INITIAL_PAGE_ROWS)
+                                .await
+                        }
                     };
+                    let outcome = run_serving_priority(
+                        exec,
+                        &cmd_rx,
+                        &mut deferred,
+                        &tab_cancels,
+                        &mut metadata_sessions,
+                        &ev_tx,
+                    )
+                    .await;
                     match outcome {
                         Ok(result) => {
                             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -1191,7 +1421,12 @@ async fn worker_main(
                 tab_cancels.remove(&tab_id);
                 if let Some((profile_id, session)) = tab_sessions.remove(&tab_id) {
                     let _ = session.close().await;
-                    if !emit(&ev_tx, RuntimeEvent::TabSessionClosed { tab_id, profile_id }).await {
+                    if !emit(
+                        &ev_tx,
+                        RuntimeEvent::TabSessionClosed { tab_id, profile_id },
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -1204,7 +1439,16 @@ async fn worker_main(
                     continue;
                 };
                 let started = Instant::now();
-                match session.fetch_next_page(NEXT_PAGE_ROWS).await {
+                let fetched = run_serving_priority(
+                    session.fetch_next_page(NEXT_PAGE_ROWS),
+                    &cmd_rx,
+                    &mut deferred,
+                    &tab_cancels,
+                    &mut metadata_sessions,
+                    &ev_tx,
+                )
+                .await;
+                match fetched {
                     Ok(batch) => {
                         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                         if !emit(
@@ -1252,11 +1496,7 @@ async fn worker_main(
                 }
             }
             RuntimeCommand::CancelTabQuery { tab_id } => {
-                if let Some(cancel) = tab_cancels.get(&tab_id).cloned() {
-                    tokio::spawn(async move {
-                        let _ = cancel.cancel().await;
-                    });
-                }
+                spawn_cancel(&tab_cancels, tab_id);
             }
             RuntimeCommand::CommitEditBatch {
                 tab_id,
@@ -1281,11 +1521,13 @@ async fn worker_main(
 
                 if let Err(err) = session.begin_tx().await {
                     let ev = match err {
-                        DbError::PermissionDenied(msg) => RuntimeEvent::EditCommitPermissionDenied {
-                            tab_id,
-                            result_tab_id,
-                            message: msg,
-                        },
+                        DbError::PermissionDenied(msg) => {
+                            RuntimeEvent::EditCommitPermissionDenied {
+                                tab_id,
+                                result_tab_id,
+                                message: msg,
+                            }
+                        }
                         other => RuntimeEvent::EditCommitFailed {
                             tab_id,
                             result_tab_id,
@@ -1314,11 +1556,13 @@ async fn worker_main(
                 let ev = if let Some(err) = failed {
                     let _ = session.rollback_tx().await;
                     match err {
-                        DbError::PermissionDenied(msg) => RuntimeEvent::EditCommitPermissionDenied {
-                            tab_id,
-                            result_tab_id,
-                            message: msg,
-                        },
+                        DbError::PermissionDenied(msg) => {
+                            RuntimeEvent::EditCommitPermissionDenied {
+                                tab_id,
+                                result_tab_id,
+                                message: msg,
+                            }
+                        }
                         other => RuntimeEvent::EditCommitFailed {
                             tab_id,
                             result_tab_id,
@@ -1415,7 +1659,12 @@ async fn worker_main(
                 if let Some((profile_id, mut session)) = tab_sessions.remove(&tab_id) {
                     let _ = session.commit_tx().await;
                     let _ = session.close().await;
-                    if !emit(&ev_tx, RuntimeEvent::TabSessionClosed { tab_id, profile_id }).await {
+                    if !emit(
+                        &ev_tx,
+                        RuntimeEvent::TabSessionClosed { tab_id, profile_id },
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -1425,7 +1674,12 @@ async fn worker_main(
                 if let Some((profile_id, mut session)) = tab_sessions.remove(&tab_id) {
                     let _ = session.rollback_tx().await;
                     let _ = session.close().await;
-                    if !emit(&ev_tx, RuntimeEvent::TabSessionClosed { tab_id, profile_id }).await {
+                    if !emit(
+                        &ev_tx,
+                        RuntimeEvent::TabSessionClosed { tab_id, profile_id },
+                    )
+                    .await
+                    {
                         break;
                     }
                 }
@@ -1459,8 +1713,15 @@ async fn worker_main(
                 options,
             } => {
                 let ev = match export_pages_to_file(&path, columns, &pages, options) {
-                    Ok(stats) => RuntimeEvent::ExportCompleted { path, stats },
-                    Err(error) => RuntimeEvent::ExportFailed { error },
+                    Ok(stats) => RuntimeEvent::ExportCompleted {
+                        profile_id: None,
+                        path,
+                        stats,
+                    },
+                    Err(error) => RuntimeEvent::ExportFailed {
+                        profile_id: None,
+                        error,
+                    },
                 };
                 if !emit(&ev_tx, ev).await {
                     break;
@@ -1476,71 +1737,79 @@ async fn worker_main(
                 path,
                 options,
             } => {
-                let password = match (prompt_password, policy) {
-                    (Some(pw), _) => Some(pw),
-                    (None, PasswordPolicy::Save) => match cred_store.get_password(&profile_id) {
-                        Ok(pw) => pw,
-                        Err(err) => {
-                            if !emit(
-                                &ev_tx,
-                                RuntimeEvent::ExportFailed {
-                                    error: format!("Credential lookup failed: {err}"),
-                                },
-                            )
-                            .await
-                            {
-                                break;
-                            }
-                            continue;
-                        }
-                    },
-                    (None, PasswordPolicy::AlwaysAsk) => None,
+                let failed = |error: String| RuntimeEvent::ExportFailed {
+                    profile_id: Some(profile_id.clone()),
+                    error,
                 };
-                let creds = Credentials { password };
-                let schema_opt = (!schema.trim().is_empty()).then_some(schema.as_str());
-                let select_sql = match build_table_export_select_sql(config.engine, schema_opt, &table) {
-                    Ok(sql) => sql,
-                    Err(err) => {
-                        if !emit(
-                            &ev_tx,
-                            RuntimeEvent::ExportFailed {
-                                error: err.to_string(),
-                            },
-                        )
-                        .await
-                        {
+                let password = match lookup_password(
+                    &cred_store,
+                    &secrets,
+                    &profile_id,
+                    prompt_password,
+                    policy,
+                ) {
+                    Ok(pw) => pw,
+                    Err(error) => {
+                        if !emit(&ev_tx, failed(error)).await {
                             break;
                         }
                         continue;
                     }
                 };
+                let creds = Credentials { password };
+                let schema_opt = (!schema.trim().is_empty()).then_some(schema.as_str());
+                let select_sql =
+                    match build_table_export_select_sql(config.engine, schema_opt, &table) {
+                        Ok(sql) => sql,
+                        Err(err) => {
+                            if !emit(&ev_tx, failed(err.to_string())).await {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
 
                 let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
                 let config = match resolved {
                     Ok(config) => config,
                     Err(error) => {
-                        if !emit(&ev_tx, RuntimeEvent::ExportFailed { error }).await {
+                        if !emit(&ev_tx, failed(error)).await {
                             break;
                         }
                         continue;
                     }
                 };
-                let res = stream_table_export_to_file(
-                    &driver,
-                    &config,
-                    &creds,
-                    &select_sql,
-                    &path,
-                    options,
-                )
-                .await;
-                let ev = match res {
-                    Ok(stats) => RuntimeEvent::ExportCompleted { path, stats },
-                    Err(error) => RuntimeEvent::ExportFailed { error },
-                };
-                if !emit(&ev_tx, ev).await {
-                    break;
-                }
+                // The export streams on its own task so the worker stays
+                // responsive (cancel, monitor, other tabs) and it holds a Q3
+                // lease: disconnect cannot pull the tunnel from under it.
+                let lease = job_leases.acquire(&profile_id);
+                let driver = driver.clone();
+                let ev_tx = ev_tx.clone();
+                tokio::spawn(async move {
+                    let _lease = lease;
+                    let res = stream_table_export_to_file(
+                        &driver,
+                        &config,
+                        &creds,
+                        &select_sql,
+                        &path,
+                        options,
+                    )
+                    .await;
+                    drop(_lease); // before the final event, see import
+                    let ev = match res {
+                        Ok(stats) => RuntimeEvent::ExportCompleted {
+                            profile_id: Some(profile_id),
+                            path,
+                            stats,
+                        },
+                        Err(error) => RuntimeEvent::ExportFailed {
+                            profile_id: Some(profile_id),
+                            error,
+                        },
+                    };
+                    let _ = ev_tx.send(ev).await;
+                });
             }
             RuntimeCommand::OpenSshTunnel {
                 profile_id,
@@ -1552,7 +1821,8 @@ async fn worker_main(
                     Ok(store) => store.clone(),
                     Err(error) => {
                         let error = format!("known_hosts.json is unreadable: {error}");
-                        if !emit(&ev_tx, RuntimeEvent::SshTunnelFailed { profile_id, error }).await {
+                        if !emit(&ev_tx, RuntimeEvent::SshTunnelFailed { profile_id, error }).await
+                        {
                             break;
                         }
                         continue;
@@ -1583,23 +1853,13 @@ async fn worker_main(
                 sql,
                 opts,
             } => {
-                let started = Instant::now();
-                let result = match metadata_sessions.get_mut(&profile_id) {
-                    Some(session) => session
-                        .query_text(&sql, opts)
-                        .await
-                        .map_err(|e| e.to_string()),
-                    None => Err("Profile is not connected (no metadata connection)".to_string()),
-                };
-                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                if !emit(
+                if !handle_tool_query(
+                    &mut metadata_sessions,
                     &ev_tx,
-                    RuntimeEvent::ToolQueryResult {
-                        request_id,
-                        profile_id,
-                        result,
-                        elapsed_ms,
-                    },
+                    request_id,
+                    profile_id,
+                    sql,
+                    opts,
                 )
                 .await
                 {
@@ -1607,8 +1867,11 @@ async fn worker_main(
                 }
             }
             RuntimeCommand::CloseSshTunnel { profile_id } => {
-                if tab_sessions.values().any(|(pid, _)| pid == &profile_id) {
-                    // Refuse: Q3 never closes a tunnel under active sessions.
+                if tab_sessions.values().any(|(pid, _)| pid == &profile_id)
+                    || job_leases.active(&profile_id) > 0
+                {
+                    // Refuse: Q3 never closes a tunnel under active sessions
+                    // (tab sessions and import/backup/export jobs alike).
                     continue;
                 }
                 metadata_sessions.remove(&profile_id);
@@ -1637,8 +1900,13 @@ async fn worker_main(
                 policy,
                 job,
             } => {
-                let prepared = match lookup_password(&cred_store, &profile_id, prompt_password, policy)
-                {
+                let prepared = match lookup_password(
+                    &cred_store,
+                    &secrets,
+                    &profile_id,
+                    prompt_password,
+                    policy,
+                ) {
                     Ok(password) => {
                         let resolved = lock_registry(&tunnels).resolve(&profile_id, config);
                         resolved.map(|config| (config, Credentials { password }))
@@ -1647,7 +1915,17 @@ async fn worker_main(
                 };
                 match prepared {
                     Ok((config, creds)) => {
-                        spawn_import_thread(driver.clone(), config, creds, profile_id, job, ev_tx.clone());
+                        // Q3: the import's own connection is an active session.
+                        let lease = job_leases.acquire(&profile_id);
+                        spawn_import_thread(
+                            driver.clone(),
+                            config,
+                            creds,
+                            profile_id,
+                            job,
+                            ev_tx.clone(),
+                            lease,
+                        );
                     }
                     Err(error) => {
                         let report = import_failed_before_start(error);
@@ -1686,16 +1964,19 @@ async fn worker_main(
                 mut spec,
                 cancel,
             } => {
-                let prepared = lookup_password(&cred_store, &profile_id, prompt_password, policy)
-                    .and_then(|password| {
-                        let config = lock_registry(&tunnels).resolve(&profile_id, config)?;
-                        Ok((config, password))
-                    });
+                let prepared =
+                    lookup_password(&cred_store, &secrets, &profile_id, prompt_password, policy)
+                        .and_then(|password| {
+                            let config = lock_registry(&tunnels).resolve(&profile_id, config)?;
+                            Ok((config, password))
+                        });
                 match prepared.and_then(|(config, password)| {
                     route_backup_job(&mut spec.job, &config, password)
                 }) {
                     Ok(()) => {
                         let ev_tx = ev_tx.clone();
+                        // Q3: the job's connection is an active session.
+                        let lease = job_leases.acquire(&profile_id);
                         tokio::task::spawn_blocking(move || {
                             let pid = profile_id.clone();
                             let tx = ev_tx.clone();
@@ -1706,16 +1987,23 @@ async fn worker_main(
                                         event,
                                     };
                                     // Logs must not be lost; progress is advisory.
-                                    if matches!(ev, RuntimeEvent::Backup { event: BackupEvent::Log(_), .. }) {
+                                    if matches!(
+                                        ev,
+                                        RuntimeEvent::Backup {
+                                            event: BackupEvent::Log(_),
+                                            ..
+                                        }
+                                    ) {
                                         let _ = tx.send_blocking(ev);
                                     } else {
                                         let _ = tx.try_send(ev);
                                     }
                                 });
-                            let _ = ev_tx.send_blocking(RuntimeEvent::BackupFinished {
-                                profile_id,
-                                result,
-                            });
+                            // Release the Q3 lease before the final event (no race
+                            // with a disconnect issued on receipt).
+                            drop(lease);
+                            let _ = ev_tx
+                                .send_blocking(RuntimeEvent::BackupFinished { profile_id, result });
                         });
                     }
                     Err(error) => {
@@ -1929,8 +2217,13 @@ fn import_failed_before_start(message: String) -> ImportReport {
 }
 
 /// Stored / prompted DB password for a profile.
+///
+/// An explicit `prompt_password` wins; `Save` reads the credential store;
+/// `AlwaysAsk` reuses the password typed when the profile was connected
+/// (in-memory [`SessionSecrets`]).
 fn lookup_password(
     cred_store: &Arc<dyn CredentialStore>,
+    secrets: &SessionSecrets,
     profile_id: &str,
     prompt_password: Option<String>,
     policy: PasswordPolicy,
@@ -1940,7 +2233,7 @@ fn lookup_password(
         (None, PasswordPolicy::Save) => cred_store
             .get_password(profile_id)
             .map_err(|e| format!("Credential lookup failed: {e}")),
-        (None, PasswordPolicy::AlwaysAsk) => Ok(None),
+        (None, PasswordPolicy::AlwaysAsk) => Ok(secrets.get(profile_id)),
     }
 }
 
@@ -1953,6 +2246,7 @@ fn spawn_import_thread(
     profile_id: String,
     job: ImportJob,
     ev_tx: async_channel::Sender<RuntimeEvent>,
+    lease: JobLease,
 ) {
     let spawned = thread::Builder::new()
         .name("invoke-db-import".into())
@@ -1960,7 +2254,11 @@ fn spawn_import_thread(
             let ev_tx = ev_tx.clone();
             let profile_id = profile_id.clone();
             move || {
-                let finish = |report: ImportReport| {
+                let mut lease = Some(lease);
+                // The Q3 lease ends BEFORE the final event, so a disconnect
+                // the UI issues on receipt never races a still-held lease.
+                let mut finish = |report: ImportReport| {
+                    drop(lease.take());
                     let _ = ev_tx.send_blocking(RuntimeEvent::Import {
                         profile_id: profile_id.clone(),
                         event: ImportEvent::Finished(report),
@@ -1990,11 +2288,14 @@ fn spawn_import_thread(
                     let report =
                         run_import_file(&mut *session, &job.plan, &job.cancel, &mut on_progress)
                             .await;
-                    let discard = report.rollback_error.is_some();
-                    finish(report);
-                    if !discard {
+                    // Close (or drop, after a failed rollback) the connection
+                    // first: it is a Q3 session until then.
+                    if report.rollback_error.is_some() {
+                        drop(session);
+                    } else {
                         let _ = session.close().await;
                     }
+                    finish(report);
                 });
             }
         });
@@ -2043,7 +2344,9 @@ async fn stream_table_export_to_file(
 
     let mut eof = true;
     if let Some(batch) = first.first_page {
-        exporter.write_page(&batch.page).map_err(|e| e.to_string())?;
+        exporter
+            .write_page(&batch.page)
+            .map_err(|e| e.to_string())?;
         eof = batch.eof;
     }
 
@@ -2134,7 +2437,8 @@ mod tests {
             object_name: &'a str,
             _kind: ObjectKind,
         ) -> BoxFuture<'a, Result<String, DbError>> {
-            let ddl = format!("CREATE TABLE \"{schema}\".\"{object_name}\" (id bigint PRIMARY KEY);");
+            let ddl =
+                format!("CREATE TABLE \"{schema}\".\"{object_name}\" (id bigint PRIMARY KEY);");
             Box::pin(async move { Ok(ddl) })
         }
     }
@@ -2475,7 +2779,12 @@ mod tests {
         ));
         assert!(matches!(
             rt.ev_rx.recv_blocking().unwrap(),
-            RuntimeEvent::QueryAffectedRows { tab_id: 1, result_tab_id: 11, affected_rows: 3, .. }
+            RuntimeEvent::QueryAffectedRows {
+                tab_id: 1,
+                result_tab_id: 11,
+                affected_rows: 3,
+                ..
+            }
         ));
 
         // Close tab session
@@ -2530,11 +2839,20 @@ mod tests {
         ));
         assert!(matches!(
             rt.ev_rx.recv_blocking().unwrap(),
-            RuntimeEvent::QueryAffectedRows { tab_id: 7, result_tab_id: 1, .. }
+            RuntimeEvent::QueryAffectedRows {
+                tab_id: 7,
+                result_tab_id: 1,
+                ..
+            }
         ));
         assert!(matches!(
             rt.ev_rx.recv_blocking().unwrap(),
-            RuntimeEvent::QueryAffectedRows { tab_id: 7, result_tab_id: 2, affected_rows: 2, .. }
+            RuntimeEvent::QueryAffectedRows {
+                tab_id: 7,
+                result_tab_id: 2,
+                affected_rows: 2,
+                ..
+            }
         ));
 
         // Stream-export the SQLite table directly to CSV with UTF-8 BOM
@@ -2687,6 +3005,519 @@ mod tests {
         }
 
         rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ---- Q3 job leases, AlwaysAsk secrets, cancel outside the queue -------------
+
+    fn wait_event(rt: &AppRuntimeHandle, timeout: std::time::Duration) -> Option<RuntimeEvent> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Ok(ev) = rt.ev_rx.try_recv() {
+                return Some(ev);
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        None
+    }
+
+    fn drain_connect_events(rt: &AppRuntimeHandle) {
+        for _ in 0..4 {
+            wait_event(rt, std::time::Duration::from_secs(5)).expect("connect event");
+        }
+    }
+
+    #[test]
+    fn job_leases_count_per_profile_and_release_on_drop() {
+        let leases = JobLeases::default();
+        assert_eq!(leases.active("p"), 0);
+        let a = leases.acquire("p");
+        let b = leases.acquire("p");
+        let other = leases.acquire("q");
+        assert_eq!(leases.active("p"), 2);
+        drop(a);
+        assert_eq!(leases.active("p"), 1);
+        drop(b);
+        assert_eq!(leases.active("p"), 0);
+        assert_eq!(leases.active("q"), 1);
+        drop(other);
+        assert_eq!(leases.active("q"), 0);
+    }
+
+    #[test]
+    fn lookup_password_prefers_prompt_then_store_then_typed_secret() {
+        let store: Arc<dyn CredentialStore> = Arc::new(InMemoryCredStore::new());
+        store.set_password("saved", "from-store").unwrap();
+        let mut secrets = SessionSecrets::default();
+        secrets.remember("asked", "typed".into());
+
+        let get = |pid: &str, prompt: Option<&str>, policy| {
+            lookup_password(&store, &secrets, pid, prompt.map(str::to_string), policy).unwrap()
+        };
+        assert_eq!(
+            get("saved", Some("p"), PasswordPolicy::Save).as_deref(),
+            Some("p")
+        );
+        assert_eq!(
+            get("saved", None, PasswordPolicy::Save).as_deref(),
+            Some("from-store")
+        );
+        assert_eq!(
+            get("asked", None, PasswordPolicy::AlwaysAsk).as_deref(),
+            Some("typed")
+        );
+        assert_eq!(get("other", None, PasswordPolicy::AlwaysAsk), None);
+        // A typed password is never consulted for `Save` profiles.
+        assert_eq!(get("asked", None, PasswordPolicy::Save), None);
+
+        secrets.retain_in_use(|_| false);
+        assert_eq!(
+            lookup_password(&store, &secrets, "asked", None, PasswordPolicy::AlwaysAsk).unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn always_ask_password_typed_at_connect_reaches_tabs_exports_and_is_forgotten() {
+        let dir = std::env::temp_dir().join(format!(
+            "invoke-db-rt-ask-{}-{}",
+            std::process::id(),
+            generate_profile_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let store = ProfileStore::new(dir.join("profiles.json"));
+        let profile = ConnectionProfile::new_postgres(
+            "prof-ask",
+            "Ask",
+            "localhost",
+            5432,
+            "appdb",
+            "postgres",
+            SslMode::Disable,
+            PasswordPolicy::AlwaysAsk,
+        );
+        let creds = Arc::new(InMemoryCredStore::new());
+        let driver = Arc::new(FakeDriver {
+            expected_password: Some("typed-pw".into()),
+        });
+        let mut rt = AppRuntimeHandle::spawn_with_driver(creds.clone(), store, driver);
+        let t = std::time::Duration::from_secs(5);
+
+        assert!(rt.try_send(RuntimeCommand::ConnectProfile {
+            profile_id: "prof-ask".into(),
+            config: profile.config.clone(),
+            prompt_password: Some("typed-pw".into()),
+            policy: PasswordPolicy::AlwaysAsk,
+        }));
+        drain_connect_events(&rt);
+
+        // A new tab: no password supplied, the typed one is reused.
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 1,
+            profile_id: "prof-ask".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::AlwaysAsk,
+            params: Vec::new(),
+            statements: vec![(10, "SELECT 1".into())],
+        }));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::TabSessionOpened { tab_id: 1, .. })
+        ));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::QuerySchema { tab_id: 1, .. })
+        ));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::QueryPage { tab_id: 1, .. })
+        ));
+
+        // Table export (own connection, own task) reuses it as well.
+        let out = dir.join("users.csv");
+        assert!(rt.try_send(RuntimeCommand::ExportSchemaTable {
+            profile_id: "prof-ask".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::AlwaysAsk,
+            schema: "public".into(),
+            table: "users".into(),
+            path: out.clone(),
+            options: ExportOptions::for_format(
+                db_core::export::ExportFormat::Csv,
+                DbEngine::Postgres
+            ),
+        }));
+        match wait_event(&rt, t) {
+            Some(RuntimeEvent::ExportCompleted {
+                profile_id, path, ..
+            }) => {
+                assert_eq!(profile_id.as_deref(), Some("prof-ask"));
+                assert_eq!(path, out);
+            }
+            other => panic!("expected ExportCompleted, got {other:?}"),
+        }
+
+        // Nothing is ever written to the credential store.
+        assert_eq!(creds.get_password("prof-ask").unwrap(), None);
+
+        // Once the profile is fully closed the password is forgotten.
+        assert!(rt.try_send(RuntimeCommand::CloseTabSession { tab_id: 1 }));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::TabSessionClosed { tab_id: 1, .. })
+        ));
+        assert!(rt.try_send(RuntimeCommand::DisconnectProfile {
+            profile_id: "prof-ask".into(),
+        }));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::ProfileDisconnected { .. })
+        ));
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 2,
+            profile_id: "prof-ask".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::AlwaysAsk,
+            params: Vec::new(),
+            statements: vec![(20, "SELECT 1".into())],
+        }));
+        assert!(
+            matches!(
+                wait_event(&rt, t),
+                Some(RuntimeEvent::QueryError { tab_id: 2, .. })
+            ),
+            "after disconnect the typed password must be gone (auth fails)"
+        );
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Session whose statement runs until its cancel handle fires.
+    struct SlowCancel {
+        notify: tokio::sync::Notify,
+    }
+
+    impl CancelHandle for SlowCancel {
+        fn cancel(&self) -> BoxFuture<'_, Result<(), DbError>> {
+            Box::pin(async move {
+                self.notify.notify_one();
+                Ok(())
+            })
+        }
+    }
+
+    struct SlowSession {
+        cancel: Arc<SlowCancel>,
+    }
+
+    impl DbSession for SlowSession {
+        fn engine(&self) -> DbEngine {
+            DbEngine::Postgres
+        }
+
+        fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+            self.cancel.clone()
+        }
+
+        fn execute_query<'a>(
+            &'a mut self,
+            _sql: &'a str,
+            _initial_page_size: usize,
+        ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
+            let cancel = self.cancel.clone();
+            Box::pin(async move {
+                // Stand-in for `pg_sleep(30)`; the guard keeps a regression from hanging CI.
+                let waited = tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    cancel.notify.notified(),
+                )
+                .await;
+                match waited {
+                    Ok(()) => Err(DbError::Cancelled),
+                    Err(_) => Ok(StatementResult {
+                        affected_rows: Some(0),
+                        schema: None,
+                        first_page: None,
+                    }),
+                }
+            })
+        }
+
+        fn fetch_next_page<'a>(
+            &'a mut self,
+            _page_size: usize,
+        ) -> BoxFuture<'a, Result<PageBatch, DbError>> {
+            Box::pin(async {
+                Ok(PageBatch {
+                    page: ResultPage::default(),
+                    eof: true,
+                })
+            })
+        }
+
+        fn release_portal<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn begin_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn commit_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn rollback_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ping<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct ToolMetadata;
+
+    impl MetadataSession for ToolMetadata {
+        fn load_databases<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<DatabaseInfo>, DbError>> {
+            Box::pin(async {
+                Ok(vec![DatabaseInfo {
+                    name: "appdb".into(),
+                    schemas: Vec::new(),
+                }])
+            })
+        }
+
+        fn load_schemas<'a>(
+            &'a mut self,
+            _database: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<SchemaInfo>, DbError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn load_tables<'a>(
+            &'a mut self,
+            _schema: &'a str,
+        ) -> BoxFuture<'a, Result<Vec<TableInfo>, DbError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn load_ddl<'a>(
+            &'a mut self,
+            _schema: &'a str,
+            _object_name: &'a str,
+            _kind: ObjectKind,
+        ) -> BoxFuture<'a, Result<String, DbError>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+
+        fn query_text<'a>(
+            &'a mut self,
+            _sql: &'a str,
+            _opts: TextQueryOptions,
+        ) -> BoxFuture<'a, Result<TextResult, DbError>> {
+            Box::pin(async {
+                Ok(TextResult {
+                    columns: vec!["x".into()],
+                    rows: vec![vec![Some("1".into())]],
+                })
+            })
+        }
+    }
+
+    struct SlowDriver;
+
+    impl DbDriver for SlowDriver {
+        fn engine(&self) -> DbEngine {
+            DbEngine::Postgres
+        }
+
+        fn open_session<'a>(
+            &'a self,
+            _config: &'a ConnectionConfig,
+            _creds: &'a Credentials,
+        ) -> BoxFuture<'a, Result<Box<dyn DbSession>, DbError>> {
+            Box::pin(async {
+                Ok(Box::new(SlowSession {
+                    cancel: Arc::new(SlowCancel {
+                        notify: tokio::sync::Notify::new(),
+                    }),
+                }) as Box<dyn DbSession>)
+            })
+        }
+
+        fn open_metadata_session<'a>(
+            &'a self,
+            _config: &'a ConnectionConfig,
+            _creds: &'a Credentials,
+        ) -> BoxFuture<'a, Result<Box<dyn MetadataSession>, DbError>> {
+            Box::pin(async { Ok(Box::new(ToolMetadata) as Box<dyn MetadataSession>) })
+        }
+    }
+
+    /// Runtime with a connected profile and one tab whose statement never ends
+    /// on its own. Returns once the statement is running.
+    fn runtime_with_running_slow_query(tag: &str) -> (AppRuntimeHandle, PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "invoke-db-rt-{tag}-{}-{}",
+            std::process::id(),
+            generate_profile_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let profile = ConnectionProfile::new_postgres(
+            "prof-slow",
+            "Slow",
+            "localhost",
+            5432,
+            "appdb",
+            "postgres",
+            SslMode::Disable,
+            PasswordPolicy::Save,
+        );
+        let creds = Arc::new(InMemoryCredStore::new());
+        creds.set_password("prof-slow", "pw").unwrap();
+        let rt = AppRuntimeHandle::spawn_with_driver(
+            creds,
+            ProfileStore::new(dir.join("profiles.json")),
+            Arc::new(SlowDriver),
+        );
+        assert!(rt.try_send(RuntimeCommand::ConnectProfile {
+            profile_id: "prof-slow".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::Save,
+        }));
+        // ProfileConnected, DatabasesLoaded, SchemasLoaded (empty schema list => no tables event).
+        for _ in 0..2 {
+            wait_event(&rt, std::time::Duration::from_secs(5)).expect("connect event");
+        }
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 1,
+            profile_id: "prof-slow".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::Save,
+            params: Vec::new(),
+            statements: vec![(10, "SELECT pg_sleep(30)".into())],
+        }));
+        assert!(matches!(
+            wait_event(&rt, std::time::Duration::from_secs(5)),
+            Some(RuntimeEvent::SchemasLoaded { .. }) | Some(RuntimeEvent::TabSessionOpened { .. })
+        ));
+        (rt, dir)
+    }
+
+    #[test]
+    fn cancel_overtakes_a_running_query_and_finishes_under_200ms() {
+        let (mut rt, dir) = runtime_with_running_slow_query("cancel");
+        // Drain until the tab session is open, then let the statement start.
+        let t = std::time::Duration::from_secs(5);
+        loop {
+            match wait_event(&rt, t) {
+                Some(RuntimeEvent::TabSessionOpened { .. }) => break,
+                Some(_) => continue,
+                None => panic!("tab session never opened"),
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(100));
+
+        // A monitor/EXPLAIN style tool query is served while the statement runs.
+        assert!(rt.try_send(RuntimeCommand::RunToolQuery {
+            request_id: 7,
+            profile_id: "prof-slow".into(),
+            sql: "SELECT 1".into(),
+            opts: TextQueryOptions::default(),
+        }));
+        match wait_event(&rt, std::time::Duration::from_secs(2)) {
+            Some(RuntimeEvent::ToolQueryResult {
+                request_id: 7,
+                result: Ok(_),
+                ..
+            }) => {}
+            other => panic!("tool query must not wait behind the running statement: {other:?}"),
+        }
+
+        let sent = Instant::now();
+        assert!(rt.try_send(RuntimeCommand::CancelTabQuery { tab_id: 1 }));
+        match wait_event(&rt, std::time::Duration::from_secs(2)) {
+            Some(RuntimeEvent::QueryCancelled {
+                tab_id: 1,
+                result_tab_id: 10,
+            }) => {}
+            other => panic!("expected QueryCancelled, got {other:?}"),
+        }
+        let latency = sent.elapsed();
+        assert!(
+            latency < std::time::Duration::from_millis(200),
+            "cancel took {latency:?}"
+        );
+
+        // The worker is back in its normal loop and still usable.
+        assert!(rt.try_send(RuntimeCommand::CloseTabSession { tab_id: 1 }));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::TabSessionClosed { tab_id: 1, .. })
+        ));
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commands_queued_behind_a_running_query_run_after_it_in_order() {
+        let (mut rt, dir) = runtime_with_running_slow_query("defer");
+        let t = std::time::Duration::from_secs(5);
+        loop {
+            match wait_event(&rt, t) {
+                Some(RuntimeEvent::TabSessionOpened { .. }) => break,
+                Some(_) => continue,
+                None => panic!("tab session never opened"),
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+        // Not a priority command: must be deferred, not dropped.
+        assert!(rt.try_send(RuntimeCommand::LoadQueryHistory));
+        assert!(wait_event(&rt, std::time::Duration::from_millis(300)).is_none());
+        assert!(rt.try_send(RuntimeCommand::CancelTabQuery { tab_id: 1 }));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::QueryCancelled { .. })
+        ));
+        assert!(matches!(
+            wait_event(&rt, t),
+            Some(RuntimeEvent::QueryHistoryLoaded(_))
+                | Some(RuntimeEvent::QueryHistoryError { .. })
+        ));
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shutdown_cancels_a_running_query_instead_of_waiting_for_it() {
+        let (mut rt, dir) = runtime_with_running_slow_query("shutdown");
+        let t = std::time::Duration::from_secs(5);
+        loop {
+            match wait_event(&rt, t) {
+                Some(RuntimeEvent::TabSessionOpened { .. }) => break,
+                Some(_) => continue,
+                None => panic!("tab session never opened"),
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(50));
+        let started = Instant::now();
+        rt.shutdown();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "shutdown waited {:?} for the running statement",
+            started.elapsed()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

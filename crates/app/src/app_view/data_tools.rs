@@ -3,6 +3,7 @@
 use gpui::{AnyElement, Context, IntoElement, KeyDownEvent, ParentElement, Styled, Window, div};
 
 use db_core::backup::CancelToken;
+use db_core::connection::SessionId;
 use db_core::driver::{Credentials, DbEngine};
 use db_core::schema::ObjectKind;
 
@@ -32,6 +33,52 @@ pub(super) struct BackupSession {
 pub(super) struct DataTools {
     import: Option<ImportSession>,
     backup: Option<BackupSession>,
+    jobs: JobSessions,
+}
+
+/// Kind of background job that owns a database connection of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum JobKind {
+    Import,
+    Backup,
+    Export,
+}
+
+/// First `SessionId` handed to a background job; editor tab ids count up from 1.
+const JOB_SESSION_BASE: u64 = 1 << 48;
+
+/// `Q3` bookkeeping for jobs. An import, a backup/restore and a table export
+/// each open their own connection, so each is an *active session* of its
+/// profile: `RequestDisconnectProfile` is rejected (and the SSH tunnel stays
+/// open) until the job reports completion. Registered the moment the command
+/// is sent, so there is no window in which a disconnect is accepted.
+#[derive(Default)]
+pub(super) struct JobSessions {
+    next: u64,
+    active: Vec<(JobKind, String, SessionId)>,
+}
+
+impl JobSessions {
+    pub(super) fn begin(&mut self, kind: JobKind, profile_id: &str) -> SessionId {
+        let sid = SessionId(JOB_SESSION_BASE + self.next);
+        self.next += 1;
+        self.active.push((kind, profile_id.to_string(), sid));
+        sid
+    }
+
+    /// Oldest running job of `kind` on `profile_id`, if any.
+    pub(super) fn end(&mut self, kind: JobKind, profile_id: &str) -> Option<SessionId> {
+        let pos = self
+            .active
+            .iter()
+            .position(|(k, p, _)| *k == kind && p == profile_id)?;
+        Some(self.active.remove(pos).2)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.active.len()
+    }
 }
 
 fn modal_backdrop(modal: AnyElement) -> AnyElement {
@@ -99,12 +146,16 @@ impl InvokeDbView {
                     return;
                 };
                 let sent = self.runtime.try_send(RuntimeCommand::RunImport {
-                    profile_id,
+                    profile_id: profile_id.clone(),
                     config: rt.profile.config.clone(),
+                    // AlwaysAsk: the runtime reuses the password typed at connect.
                     prompt_password: None,
                     policy: rt.profile.password_policy,
                     job: *job,
                 });
+                if sent {
+                    self.begin_job_session(JobKind::Import, &profile_id);
+                }
                 self.status_message = if sent {
                     "Importing...".into()
                 } else {
@@ -279,15 +330,22 @@ impl InvokeDbView {
                 };
                 let cancel = CancelToken::new();
                 session.cancel = Some(cancel.clone());
-                let _ = self.runtime.try_send(RuntimeCommand::RunBackup {
-                    profile_id: session.profile_id.clone(),
+                let profile_id = session.profile_id.clone();
+                let sent = self.runtime.try_send(RuntimeCommand::RunBackup {
+                    profile_id: profile_id.clone(),
                     config: rt.profile.config.clone(),
+                    // AlwaysAsk: the runtime reuses the password typed at connect.
                     prompt_password: None,
                     policy: rt.profile.password_policy,
                     spec,
                     cancel,
                 });
-                self.status_message = "Backup / restore running...".into();
+                if sent {
+                    self.begin_job_session(JobKind::Backup, &profile_id);
+                    self.status_message = "Backup / restore running...".into();
+                } else {
+                    self.status_message = "Runtime busy — backup not started".into();
+                }
             }
             BackupDialogEffect::Cancel => {
                 if let Some(cancel) = &session.cancel {
@@ -295,6 +353,26 @@ impl InvokeDbView {
                 }
             }
             BackupDialogEffect::Close => self.data_tools.backup = None,
+        }
+    }
+
+    // ------------------------------------------------ Q3 job session bookkeeping
+
+    /// Register a running job as an active session of `profile_id` (Q3
+    /// `OpenTabSession`): disconnect is rejected until [`Self::end_job_session`].
+    pub(super) fn begin_job_session(&mut self, kind: JobKind, profile_id: &str) {
+        let sid = self.data_tools.jobs.begin(kind, profile_id);
+        if let Some(rt) = self.profile_mut(profile_id) {
+            let _ = rt.open_tab_session(sid);
+        }
+    }
+
+    /// Release the oldest running job of `kind` (Q3 `CloseTabSession`).
+    pub(super) fn end_job_session(&mut self, kind: JobKind, profile_id: &str) {
+        if let Some(sid) = self.data_tools.jobs.end(kind, profile_id)
+            && let Some(rt) = self.profile_mut(profile_id)
+        {
+            let _ = rt.close_tab_session(sid);
         }
     }
 
@@ -323,6 +401,7 @@ impl InvokeDbView {
                 }
             }
             RuntimeEvent::BackupFinished { profile_id, result } => {
+                self.end_job_session(JobKind::Backup, &profile_id);
                 self.status_message = match &result {
                     Ok(report) => format!("Backup / restore finished: {:?}", report.outcome),
                     Err(e) => format!("Backup / restore failed: {e}"),
@@ -336,6 +415,7 @@ impl InvokeDbView {
             }
             RuntimeEvent::Import { profile_id, event } => {
                 if let crate::import_ui::ImportEvent::Finished(report) = &event {
+                    self.end_job_session(JobKind::Import, &profile_id);
                     self.status_message = if report.committed() {
                         format!("Import committed: {} row(s)", report.rows_inserted)
                     } else {
@@ -398,5 +478,35 @@ impl InvokeDbView {
             )));
         }
         modals
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn job_sessions_register_distinct_ids_outside_the_tab_id_range() {
+        let mut jobs = JobSessions::default();
+        let a = jobs.begin(JobKind::Import, "p1");
+        let b = jobs.begin(JobKind::Backup, "p1");
+        assert_ne!(a, b);
+        assert!(a.0 >= JOB_SESSION_BASE && b.0 >= JOB_SESSION_BASE);
+        assert_eq!(jobs.len(), 2);
+    }
+
+    #[test]
+    fn ending_a_job_releases_only_the_matching_kind_and_profile_oldest_first() {
+        let mut jobs = JobSessions::default();
+        let first = jobs.begin(JobKind::Export, "p1");
+        let second = jobs.begin(JobKind::Export, "p1");
+        let other_profile = jobs.begin(JobKind::Export, "p2");
+        assert_eq!(jobs.end(JobKind::Import, "p1"), None);
+        assert_eq!(jobs.end(JobKind::Export, "p3"), None);
+        assert_eq!(jobs.end(JobKind::Export, "p1"), Some(first));
+        assert_eq!(jobs.end(JobKind::Export, "p1"), Some(second));
+        assert_eq!(jobs.end(JobKind::Export, "p1"), None);
+        assert_eq!(jobs.end(JobKind::Export, "p2"), Some(other_profile));
+        assert_eq!(jobs.len(), 0);
     }
 }
