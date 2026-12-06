@@ -385,6 +385,9 @@ pub struct InvokeDbView {
     main_mode: MainViewMode,
     editor_tabs: Vec<EditorTab>,
     tab_extras: HashMap<u64, TabExtras>,
+    /// Autocomplete catalog per profile, with the `(tables, schemas)` counts it was built from.
+    /// Building it sorts every table, so it is memoised instead of rebuilt on each keystroke.
+    autocomplete_catalogs: HashMap<String, (usize, usize, Arc<SchemaCacheCatalog>)>,
     active_editor_tab: usize,
     next_editor_tab_id: u64,
     file_bindings: SqlFileBindings,
@@ -476,6 +479,7 @@ impl InvokeDbView {
             main_mode: MainViewMode::SqlEditor,
             editor_tabs: vec![initial_tab],
             tab_extras,
+            autocomplete_catalogs: HashMap::new(),
             active_editor_tab: 0,
             next_editor_tab_id: 2,
             file_bindings: SqlFileBindings::new(),
@@ -1901,6 +1905,8 @@ impl InvokeDbView {
     }
 
     fn sync_editor_schema_caches(&mut self, cx: &mut Context<Self>) {
+        // The schema cache changed (or is about to be re-shared): drop memoised catalogs.
+        self.autocomplete_catalogs.clear();
         let mut caches: std::collections::HashMap<String, Arc<SchemaCache>> =
             std::collections::HashMap::new();
         for rt in &self.profiles {
@@ -2361,11 +2367,23 @@ impl InvokeDbView {
         cx.notify();
     }
 
-    fn catalog_for_profile(&self, profile_id: Option<&str>) -> SchemaCacheCatalog {
-        profile_id
-            .and_then(|pid| self.profiles.iter().find(|p| p.profile.id == pid))
-            .map(|rt| SchemaCacheCatalog::from_schema_cache(&rt.schema_cache))
-            .unwrap_or_default()
+    fn catalog_for_profile(&mut self, profile_id: Option<&str>) -> Arc<SchemaCacheCatalog> {
+        let Some(pid) = profile_id else {
+            return Arc::new(SchemaCacheCatalog::default());
+        };
+        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == pid) else {
+            return Arc::new(SchemaCacheCatalog::default());
+        };
+        let signature = (rt.schema_cache.table_count(), rt.schema_cache.schema_count());
+        if let Some((tables, schemas, catalog)) = self.autocomplete_catalogs.get(pid)
+            && (*tables, *schemas) == signature
+        {
+            return Arc::clone(catalog);
+        }
+        let catalog = Arc::new(SchemaCacheCatalog::from_schema_cache(&rt.schema_cache));
+        self.autocomplete_catalogs
+            .insert(pid.to_string(), (signature.0, signature.1, Arc::clone(&catalog)));
+        catalog
     }
 
     fn refresh_active_autocomplete(&mut self, explicit: bool, cx: &mut Context<Self>) {
@@ -2373,13 +2391,14 @@ impl InvokeDbView {
         let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
             return;
         };
-        let catalog = self.catalog_for_profile(tab.core.profile_id.as_deref());
+        let profile_id = tab.core.profile_id.clone();
         let editor_entity = tab.editor.clone();
+        let catalog = self.catalog_for_profile(profile_id.as_deref());
         if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
             let editor_ref = editor_entity.read(cx);
             tab.core
                 .autocomplete
-                .refresh(editor_ref, &catalog, explicit);
+                .refresh(editor_ref, catalog.as_ref(), explicit);
         }
         ui_kit::perf::finish("autocomplete_ms", perf);
         cx.notify();
