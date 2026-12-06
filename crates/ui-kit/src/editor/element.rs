@@ -140,6 +140,7 @@ impl Element for SqlEditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _perf = crate::perf::EditorPaintGuard;
         let tokens = self.tokens.clone();
         let ox: f32 = bounds.origin.x.into();
         let oy: f32 = bounds.origin.y.into();

@@ -1336,6 +1336,9 @@ async fn worker_main(
                     match outcome {
                         Ok(result) => {
                             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                            if result.first_page.is_some() {
+                                ui_kit::perf::record("first_page_ms", elapsed_ms);
+                            }
                             if let Some(schema) = result.schema
                                 && !emit(
                                     &ev_tx,

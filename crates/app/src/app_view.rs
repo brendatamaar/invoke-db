@@ -356,6 +356,8 @@ fn object_kind_badge(kind: ObjectKind) -> &'static str {
 pub struct InvokeDbView {
     app_start: Instant,
     cold_start_ms: Option<f64>,
+    /// `IDB_PERF` only: when each tab's cancel was requested.
+    perf_cancel_sent: HashMap<u64, Instant>,
     first_frame_scheduled: bool,
     app_started: bool,
 
@@ -454,6 +456,7 @@ impl InvokeDbView {
         Self {
             app_start,
             cold_start_ms: None,
+            perf_cancel_sent: HashMap::new(),
             first_frame_scheduled: false,
             app_started: false,
             runtime,
@@ -495,6 +498,7 @@ impl InvokeDbView {
         }
         let elapsed = self.app_start.elapsed().as_secs_f64() * 1000.0;
         self.cold_start_ms = Some(elapsed);
+        ui_kit::perf::record("cold_start_ms", elapsed);
         self.app_started = true;
 
         // Step any in-memory profiles with Q3 AppStart (guarantees Disconnected, active_count == 0).
@@ -725,6 +729,8 @@ impl InvokeDbView {
                 tables,
                 elapsed_ms,
             } => {
+                ui_kit::perf::record("tables_load_ms", elapsed_ms);
+                let perf_ui = ui_kit::perf::start();
                 let count = tables.len();
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     rt.loading_schemas.remove(&schema);
@@ -739,6 +745,7 @@ impl InvokeDbView {
                 }
                 self.sync_editor_schema_caches(cx);
                 self.tools_after_tables_loaded(&profile_id, &schema, cx);
+                ui_kit::perf::finish("tables_ui_ms", perf_ui);
             }
             RuntimeEvent::MetadataError { profile_id, error } => {
                 self.tools_on_metadata_error(&profile_id, &error);
@@ -1033,6 +1040,9 @@ impl InvokeDbView {
                 tab_id,
                 result_tab_id,
             } => {
+                if let Some(sent) = self.perf_cancel_sent.remove(&tab_id) {
+                    ui_kit::perf::record("cancel_ms", sent.elapsed().as_secs_f64() * 1000.0);
+                }
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core.on_query_cancelled(result_tab_id);
                 }
@@ -2302,6 +2312,9 @@ impl InvokeDbView {
                 }
             }
             GridPanelToolbarAction::CancelQuery => {
+                if ui_kit::perf::enabled() {
+                    self.perf_cancel_sent.insert(tab_id, Instant::now());
+                }
                 let _ = self
                     .runtime
                     .try_send(RuntimeCommand::CancelTabQuery { tab_id });
@@ -2352,6 +2365,7 @@ impl InvokeDbView {
     }
 
     fn refresh_active_autocomplete(&mut self, explicit: bool, cx: &mut Context<Self>) {
+        let perf = ui_kit::perf::start();
         let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
             return;
         };
@@ -2363,6 +2377,7 @@ impl InvokeDbView {
                 .autocomplete
                 .refresh(editor_ref, &catalog, explicit);
         }
+        ui_kit::perf::finish("autocomplete_ms", perf);
         cx.notify();
     }
 

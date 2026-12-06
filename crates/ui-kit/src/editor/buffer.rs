@@ -1091,6 +1091,7 @@ impl EntityInputHandler for SqlEditorState {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        crate::perf::mark_input();
         let range = range_utf16
             .map(|r| {
                 let s = self.utf16_to_byte(r.start);

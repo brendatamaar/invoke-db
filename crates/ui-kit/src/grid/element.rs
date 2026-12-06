@@ -133,6 +133,7 @@ impl Element for VirtualGridElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let _perf = crate::perf::GridPaintGuard::new();
         let tokens = self.tokens.clone();
         let ox: f32 = bounds.origin.x.into();
         let oy: f32 = bounds.origin.y.into();
