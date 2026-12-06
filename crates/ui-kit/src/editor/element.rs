@@ -13,8 +13,8 @@ use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Corners, CursorStyle, DefiniteLength, DispatchPhase,
     Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Length, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollWheelEvent, SharedString,
-    Style, TextRun, Window, fill, hsla, point, px, size,
+    MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Style,
+    TextRun, Window, fill, hsla, point, px, size,
 };
 
 use crate::editor::SqlEditorAction;
@@ -153,11 +153,7 @@ impl Element for SqlEditorElement {
             .as_ref()
             .is_some_and(|fh| fh.is_focused(window));
         if let Some(fh) = focus_handle.as_ref() {
-            window.handle_input(
-                fh,
-                ElementInputHandler::new(bounds, self.state.clone()),
-                cx,
-            );
+            window.handle_input(fh, ElementInputHandler::new(bounds, self.state.clone()), cx);
         }
 
         // Set I-beam cursor over editable text area.
@@ -415,10 +411,8 @@ impl Element for SqlEditorElement {
                             && selection.start < line_full_end
                             && selection.end > line_start
                         {
-                            let sel_local_start = selection
-                                .start
-                                .saturating_sub(line_start)
-                                .min(content_len);
+                            let sel_local_start =
+                                selection.start.saturating_sub(line_start).min(content_len);
                             let sel_local_end = selection
                                 .end
                                 .min(line_content_end)
@@ -594,6 +588,10 @@ impl Element for SqlEditorElement {
 
                 if let Some(fh) = focus_to_set {
                     window.focus(&fh);
+                    // The app root is a tracked-focus div whose own mouse-down handler re-focuses it in the
+                    // bubble phase unless the event was claimed here; without this the editor lost focus
+                    // the instant it received it and every key press went to the root.
+                    window.prevent_default();
                 }
                 if let Some(action) = action {
                     (on_action)(action, window, cx);

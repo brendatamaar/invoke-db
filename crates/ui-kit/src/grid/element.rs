@@ -153,7 +153,12 @@ impl Element for VirtualGridElement {
 
         // Semantic grid palette derived from ThemeTokens.
         let bg_base = tokens.bg_app;
-        let bg_zebra = hsla(tokens.bg_sidebar.h, tokens.bg_sidebar.s, tokens.bg_sidebar.l, 0.55);
+        let bg_zebra = hsla(
+            tokens.bg_sidebar.h,
+            tokens.bg_sidebar.s,
+            tokens.bg_sidebar.l,
+            0.55,
+        );
         let bg_hover = tokens.bg_hover;
         let bg_selected = tokens.bg_selected;
         let bg_header = tokens.bg_surface;
@@ -167,10 +172,20 @@ impl Element for VirtualGridElement {
         let text_number = tokens.info;
         let text_bool = tokens.badge_schema;
         let text_blob = tokens.warning;
-        let text_null = hsla(tokens.text_muted.h, tokens.text_muted.s, tokens.text_muted.l, 0.85);
+        let text_null = hsla(
+            tokens.text_muted.h,
+            tokens.text_muted.s,
+            tokens.text_muted.l,
+            0.85,
+        );
         let text_muted = tokens.text_muted;
         let text_header = tokens.text_secondary;
-        let text_deleted = hsla(tokens.text_muted.h, tokens.text_muted.s, tokens.text_muted.l, 0.72);
+        let text_deleted = hsla(
+            tokens.text_muted.h,
+            tokens.text_muted.s,
+            tokens.text_muted.l,
+            0.72,
+        );
 
         let tint_updated = hsla(tokens.warning.h, tokens.warning.s, tokens.warning.l, 0.08);
         let tint_inserted = hsla(tokens.success.h, tokens.success.s, tokens.success.l, 0.10);
@@ -180,10 +195,7 @@ impl Element for VirtualGridElement {
         let fk_pill_hover_bg = hsla(tokens.info.h, tokens.info.s, tokens.info.l, 0.28);
 
         // Set resize cursor while actively dragging a column divider.
-        let is_resizing = matches!(
-            self.state.read(cx).drag_mode,
-            DragMode::ResizeColumn { .. }
-        );
+        let is_resizing = matches!(self.state.read(cx).drag_mode, DragMode::ResizeColumn { .. });
         if is_resizing {
             window.set_cursor_style(CursorStyle::ResizeLeftRight, &prepaint.hitbox);
         }
@@ -1048,9 +1060,10 @@ impl Element for VirtualGridElement {
                         state.selected_cell = Some((row, col));
 
                         if hit_fk {
-                            if let (Some(fk), Some(raw_value)) =
-                                (state.fk_column(col).cloned(), state.cell_full_value(row, col))
-                            {
+                            if let (Some(fk), Some(raw_value)) = (
+                                state.fk_column(col).cloned(),
+                                state.cell_full_value(row, col),
+                            ) {
                                 actions.push(GridAction::NavigateForeignKey {
                                     row,
                                     col,
@@ -1079,6 +1092,9 @@ impl Element for VirtualGridElement {
 
                 if let Some(fh) = focus_to_set {
                     window.focus(&fh);
+                    // Claim the click so the app root (a tracked-focus div) does not take focus back in the
+                    // bubble phase; see the identical note in the SQL editor element.
+                    window.prevent_default();
                 }
                 for action in actions {
                     (on_action)(action, window, cx);
