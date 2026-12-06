@@ -20,6 +20,7 @@
 //! | `autocomplete_ms` | computing the autocomplete popup items |
 //! | `first_page_ms` | `execute_query` call → first result page back |
 //! | `cancel_ms` | cancel requested in the UI → `QueryCancelled` received |
+//! | `editor_paint_ms` | CPU time of one editor paint (no vsync wait) |
 //! | `grid_paint_ms` | CPU time of one grid paint |
 //! | `grid_frame_interval_ms` | interval between consecutive grid paints while scrolling (`< 100 ms` gaps only) |
 
@@ -162,10 +163,25 @@ pub fn grid_paint_end(started: Option<Instant>) {
 
 /// Drop guard for an editor paint: closes a pending [`mark_input`] when the
 /// paint function returns (also on early returns).
-pub struct EditorPaintGuard;
+pub struct EditorPaintGuard(Option<Instant>);
+
+impl EditorPaintGuard {
+    pub fn new() -> Self {
+        Self(start())
+    }
+}
+
+impl Default for EditorPaintGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl Drop for EditorPaintGuard {
     fn drop(&mut self) {
+        // `editor_paint_ms` is the CPU cost of the paint alone; `keystroke_to_paint_ms` also
+        // contains the wait for the next vsync (frames are paced by DwmFlush on Windows).
+        finish("editor_paint_ms", self.0.take());
         editor_painted();
     }
 }
