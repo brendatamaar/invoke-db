@@ -732,6 +732,10 @@ async fn worker_main(
     let mut metadata_sessions: HashMap<String, Box<dyn MetadataSession>> = HashMap::new();
     let mut tab_sessions: HashMap<u64, (String, Box<dyn DbSession>)> = HashMap::new();
     let mut tab_cancels: HashMap<u64, Arc<dyn CancelHandle>> = HashMap::new();
+    // Tab -> result tab whose paged result still holds an open server-side portal between
+    // page fetches. Nothing is in flight then, so a Cancel has no statement to interrupt
+    // and must settle the result locally (release the portal, report `QueryCancelled`).
+    let mut open_portals: HashMap<u64, u64> = HashMap::new();
     // Commands that arrived while a long statement was running (see
     // `run_serving_priority`); replayed in order before reading the channel.
     let mut deferred: VecDeque<RuntimeCommand> = VecDeque::new();
@@ -1314,6 +1318,8 @@ async fn worker_main(
                     let Some((_, session)) = tab_sessions.get_mut(&tab_id) else {
                         break;
                     };
+                    // A new statement supersedes any portal left open by the previous result.
+                    open_portals.remove(&tab_id);
                     let started = Instant::now();
                     let exec = async {
                         if params.is_empty() {
@@ -1354,13 +1360,17 @@ async fn worker_main(
                                 break;
                             }
                             if let Some(batch) = result.first_page {
+                                let eof = batch.eof;
+                                if !eof {
+                                    open_portals.insert(tab_id, result_tab_id);
+                                }
                                 if !emit(
                                     &ev_tx,
                                     RuntimeEvent::QueryPage {
                                         tab_id,
                                         result_tab_id,
                                         page: batch.page,
-                                        eof: batch.eof,
+                                        eof,
                                         elapsed_ms,
                                     },
                                 )
@@ -1454,13 +1464,19 @@ async fn worker_main(
                 match fetched {
                     Ok(batch) => {
                         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                        let eof = batch.eof;
+                        if eof {
+                            open_portals.remove(&tab_id);
+                        } else {
+                            open_portals.insert(tab_id, result_tab_id);
+                        }
                         if !emit(
                             &ev_tx,
                             RuntimeEvent::QueryPage {
                                 tab_id,
                                 result_tab_id,
                                 page: batch.page,
-                                eof: batch.eof,
+                                eof,
                                 elapsed_ms,
                             },
                         )
@@ -1470,6 +1486,7 @@ async fn worker_main(
                         }
                     }
                     Err(DbError::Cancelled) => {
+                        open_portals.remove(&tab_id);
                         if !emit(
                             &ev_tx,
                             RuntimeEvent::QueryCancelled {
@@ -1483,6 +1500,7 @@ async fn worker_main(
                         }
                     }
                     Err(err) => {
+                        open_portals.remove(&tab_id);
                         if !emit(
                             &ev_tx,
                             RuntimeEvent::QueryError {
@@ -1499,7 +1517,28 @@ async fn worker_main(
                 }
             }
             RuntimeCommand::CancelTabQuery { tab_id } => {
-                spawn_cancel(&tab_cancels, tab_id);
+                // In-flight statements are cancelled by `run_serving_priority`; reaching this arm
+                // means nothing is running for the worker. If the tab's paged result is idle
+                // between fetches, a server-side cancel would hit nothing and no event would ever
+                // follow, leaving the UI "Cancelling" with the portal open. Settle it here.
+                if let Some(result_tab_id) = open_portals.remove(&tab_id)
+                    && let Some((_, session)) = tab_sessions.get_mut(&tab_id)
+                {
+                    let _ = session.release_portal().await;
+                    if !emit(
+                        &ev_tx,
+                        RuntimeEvent::QueryCancelled {
+                            tab_id,
+                            result_tab_id,
+                        },
+                    )
+                    .await
+                    {
+                        break;
+                    }
+                } else {
+                    spawn_cancel(&tab_cancels, tab_id);
+                }
             }
             RuntimeCommand::CommitEditBatch {
                 tab_id,
@@ -3364,6 +3403,194 @@ mod tests {
         ) -> BoxFuture<'a, Result<Box<dyn MetadataSession>, DbError>> {
             Box::pin(async { Ok(Box::new(ToolMetadata) as Box<dyn MetadataSession>) })
         }
+    }
+
+    /// Session whose query returns a first page that is *not* the last one (an open portal),
+    /// counting `release_portal` calls. Its cancel handle does nothing, like Postgres'
+    /// cancel request when no statement is running.
+    struct PagedSession {
+        released: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DbSession for PagedSession {
+        fn engine(&self) -> DbEngine {
+            DbEngine::Postgres
+        }
+
+        fn cancel_handle(&self) -> Arc<dyn CancelHandle> {
+            Arc::new(NoopCancel)
+        }
+
+        fn execute_query<'a>(
+            &'a mut self,
+            _sql: &'a str,
+            _initial_page_size: usize,
+        ) -> BoxFuture<'a, Result<StatementResult, DbError>> {
+            Box::pin(async {
+                Ok(StatementResult {
+                    affected_rows: None,
+                    schema: None,
+                    first_page: Some(PageBatch {
+                        page: ResultPage::default(),
+                        eof: false,
+                    }),
+                })
+            })
+        }
+
+        fn fetch_next_page<'a>(
+            &'a mut self,
+            _page_size: usize,
+        ) -> BoxFuture<'a, Result<PageBatch, DbError>> {
+            Box::pin(async {
+                Ok(PageBatch {
+                    page: ResultPage::default(),
+                    eof: true,
+                })
+            })
+        }
+
+        fn release_portal<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            self.released
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Box::pin(async { Ok(()) })
+        }
+
+        fn begin_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn commit_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn rollback_tx<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn ping<'a>(&'a mut self) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn close<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), DbError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    struct PagedDriver {
+        released: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl DbDriver for PagedDriver {
+        fn engine(&self) -> DbEngine {
+            DbEngine::Postgres
+        }
+
+        fn open_session<'a>(
+            &'a self,
+            _config: &'a ConnectionConfig,
+            _creds: &'a Credentials,
+        ) -> BoxFuture<'a, Result<Box<dyn DbSession>, DbError>> {
+            let released = self.released.clone();
+            Box::pin(async move { Ok(Box::new(PagedSession { released }) as Box<dyn DbSession>) })
+        }
+
+        fn open_metadata_session<'a>(
+            &'a self,
+            _config: &'a ConnectionConfig,
+            _creds: &'a Credentials,
+        ) -> BoxFuture<'a, Result<Box<dyn MetadataSession>, DbError>> {
+            Box::pin(async { Ok(Box::new(ToolMetadata) as Box<dyn MetadataSession>) })
+        }
+    }
+
+    #[test]
+    fn cancel_on_an_idle_paged_result_releases_the_portal_and_settles_the_tab() {
+        // Regression found by driving the real window: a streamed result sits between page
+        // fetches (nothing in flight), so the server-side cancel hit nothing and the UI stayed
+        // "Cancelling" forever with the cursor open (`idle in transaction`).
+        let dir = std::env::temp_dir().join(format!(
+            "invoke-db-rt-paged-{}-{}",
+            std::process::id(),
+            generate_profile_id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let profile = ConnectionProfile::new_postgres(
+            "prof-paged",
+            "Paged",
+            "localhost",
+            5432,
+            "appdb",
+            "postgres",
+            SslMode::Disable,
+            PasswordPolicy::Save,
+        );
+        let creds = Arc::new(InMemoryCredStore::new());
+        creds.set_password("prof-paged", "pw").unwrap();
+        let released = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut rt = AppRuntimeHandle::spawn_with_driver(
+            creds,
+            ProfileStore::new(dir.join("profiles.json")),
+            Arc::new(PagedDriver {
+                released: released.clone(),
+            }),
+        );
+        let t = std::time::Duration::from_secs(5);
+        assert!(rt.try_send(RuntimeCommand::ConnectProfile {
+            profile_id: "prof-paged".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::Save,
+        }));
+        for _ in 0..2 {
+            wait_event(&rt, t).expect("connect event");
+        }
+        assert!(rt.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id: 1,
+            profile_id: "prof-paged".into(),
+            config: profile.config.clone(),
+            prompt_password: None,
+            policy: PasswordPolicy::Save,
+            params: Vec::new(),
+            statements: vec![(10, "SELECT * FROM big".into())],
+        }));
+        loop {
+            match wait_event(&rt, t) {
+                Some(RuntimeEvent::QueryPage {
+                    tab_id: 1,
+                    result_tab_id: 10,
+                    eof: false,
+                    ..
+                }) => break,
+                Some(_) => continue,
+                None => panic!("first (non-final) page never arrived"),
+            }
+        }
+        assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+        let sent = Instant::now();
+        assert!(rt.try_send(RuntimeCommand::CancelTabQuery { tab_id: 1 }));
+        match wait_event(&rt, std::time::Duration::from_secs(2)) {
+            Some(RuntimeEvent::QueryCancelled {
+                tab_id: 1,
+                result_tab_id: 10,
+            }) => {}
+            other => panic!("idle paged result must settle on cancel, got {other:?}"),
+        }
+        assert!(sent.elapsed() < std::time::Duration::from_millis(200));
+        assert_eq!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the open portal must be released"
+        );
+
+        // A second Cancel has nothing left to settle: no event, no second release.
+        assert!(rt.try_send(RuntimeCommand::CancelTabQuery { tab_id: 1 }));
+        assert!(wait_event(&rt, std::time::Duration::from_millis(300)).is_none());
+        assert_eq!(released.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        rt.shutdown();
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// Runtime with a connected profile and one tab whose statement never ends
