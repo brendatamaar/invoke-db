@@ -2,7 +2,7 @@
 # Password auth + local TCP forwarding only; restricted further at runtime
 # via sshd flags passed by scripts/it-docker.sh (ListenAddress, PermitOpen).
 FROM alpine:3.20
-RUN apk add --no-cache openssh-server \
+RUN apk add --no-cache openssh-server socat \
     && ssh-keygen -A \
     && adduser -D -s /bin/sh tunnel \
     && printf '%s\n' \
