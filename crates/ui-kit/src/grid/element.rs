@@ -108,6 +108,12 @@ impl Element for VirtualGridElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // Same reason as the SQL editor: key listeners (inline cell edit: Enter, Escape, typed
+        // characters) only run for nodes on the path to the focused handle.
+        if let Some(fh) = self.state.read(cx).focus_handle().cloned() {
+            window.set_focus_handle(&fh, cx);
+        }
+
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let should_prefetch = self.state.update(cx, |state, _cx| {

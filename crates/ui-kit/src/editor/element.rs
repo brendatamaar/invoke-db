@@ -101,6 +101,14 @@ impl Element for SqlEditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // GPUI routes a key press only through the nodes on the path to the node that owns the
+        // focused handle. The key listeners registered in `paint` live on this element's node, so
+        // the editor must claim its focus handle here; otherwise printable text still arrives
+        // (input handler) but Backspace, arrows, Home/End, Ctrl+A/Z/C/V, Enter and Ctrl+Enter do not.
+        if let Some(fh) = self.state.read(cx).focus_handle().cloned() {
+            window.set_focus_handle(&fh, cx);
+        }
+
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
         let text_bounds = self.state.update(cx, |state, _cx| {
@@ -140,7 +148,7 @@ impl Element for SqlEditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let _perf = crate::perf::EditorPaintGuard;
+        let _perf = crate::perf::EditorPaintGuard::new();
         let tokens = self.tokens.clone();
         let ox: f32 = bounds.origin.x.into();
         let oy: f32 = bounds.origin.y.into();
