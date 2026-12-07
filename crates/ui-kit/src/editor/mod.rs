@@ -23,6 +23,16 @@ pub enum SqlEditorAction {
     SaveFile,
 }
 
+/// Keys the editor offers to an open completion popup before using them itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionKey {
+    Previous,
+    Next,
+    Enter,
+    Tab,
+    Escape,
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;

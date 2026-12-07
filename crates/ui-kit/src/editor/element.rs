@@ -17,12 +17,12 @@ use gpui::{
     TextRun, Window, fill, hsla, point, px, size,
 };
 
-use crate::editor::SqlEditorAction;
 use crate::editor::buffer::{
     CachedGutterLine, CachedShapedLine, EDITOR_PAD_TOP, EditorActionCallback, GUTTER_PAD_RIGHT,
     SqlEditorState, TEXT_PAD_LEFT,
 };
 use crate::editor::highlight::{StatementContext, build_text_runs};
+use crate::editor::{CompletionKey, SqlEditorAction};
 use crate::tokens::{ThemeTokens, theme};
 
 pub struct SqlEditorPrepaintState {
@@ -34,8 +34,12 @@ pub struct SqlEditorElement {
     id: ElementId,
     state: Entity<SqlEditorState>,
     on_action: EditorActionCallback,
+    on_completion_key: Option<CompletionKeyCallback>,
     tokens: ThemeTokens,
 }
+
+/// Returns `true` when the popup consumed the key.
+type CompletionKeyCallback = Rc<dyn Fn(CompletionKey, &mut Window, &mut App) -> bool>;
 
 impl SqlEditorElement {
     pub fn new(
@@ -47,8 +51,18 @@ impl SqlEditorElement {
             id: id.into(),
             state,
             on_action: Rc::new(on_action),
+            on_completion_key: None,
             tokens: theme(),
         }
+    }
+
+    /// Offer Up / Down / Enter / Tab / Escape to a completion popup first.
+    pub fn on_completion_key(
+        mut self,
+        handler: impl Fn(CompletionKey, &mut Window, &mut App) -> bool + 'static,
+    ) -> Self {
+        self.on_completion_key = Some(Rc::new(handler));
+        self
     }
 
     pub fn with_tokens(mut self, tokens: ThemeTokens) -> Self {
@@ -675,6 +689,7 @@ impl Element for SqlEditorElement {
         {
             let state = self.state.clone();
             let on_action = self.on_action.clone();
+            let on_completion_key = self.on_completion_key.clone();
             window.on_key_event(move |ev: &KeyDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble {
                     return;
@@ -692,6 +707,28 @@ impl Element for SqlEditorElement {
                 let primary = mods.control || mods.platform;
                 let shift = mods.shift;
                 let alt = mods.alt;
+
+                // 0. An open completion popup gets the unmodified navigation keys first.
+                if !primary
+                    && !alt
+                    && !shift
+                    && let Some(handler) = &on_completion_key
+                {
+                    let completion_key = match key {
+                        "up" => Some(CompletionKey::Previous),
+                        "down" => Some(CompletionKey::Next),
+                        "enter" => Some(CompletionKey::Enter),
+                        "tab" => Some(CompletionKey::Tab),
+                        "escape" => Some(CompletionKey::Escape),
+                        _ => None,
+                    };
+                    if let Some(completion_key) = completion_key
+                        && handler(completion_key, window, cx)
+                    {
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
 
                 // 1. Semantic editor shortcuts
                 if primary && !alt && key == "enter" {

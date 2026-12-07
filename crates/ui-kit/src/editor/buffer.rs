@@ -203,6 +203,18 @@ impl SqlEditorState {
         self.cursor_screen_position
     }
 
+    /// Cursor position relative to the editor's top-left corner (for overlays
+    /// positioned inside the editor's own container).
+    pub fn cursor_local_position(&self) -> Option<Point<Pixels>> {
+        self.cursor_screen_position
+            .map(|p| p - self.viewport_bounds.origin)
+    }
+
+    /// Width of the editor as last laid out.
+    pub fn viewport_pixel_width(&self) -> Pixels {
+        self.viewport_bounds.size.width
+    }
+
     pub fn marked_range(&self) -> Option<Range<usize>> {
         self.marked_range.clone()
     }

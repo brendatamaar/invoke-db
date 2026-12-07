@@ -21,11 +21,11 @@ use db_core::session::{
 use gpui::{
     App, AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use ui_kit::{
-    GridAction, SqlEditorAction, SqlEditorElement, SqlEditorState, ThemeTokens, TreeAction,
-    VirtualGridElement, VirtualGridState, VirtualTreeElement, VirtualTreeState, theme,
+    CompletionKey, GridAction, SqlEditorAction, SqlEditorElement, SqlEditorState, ThemeTokens,
+    TreeAction, VirtualGridElement, VirtualGridState, VirtualTreeElement, VirtualTreeState, theme,
 };
 
 use crate::credentials::{CredentialStore, default_credential_store};
@@ -388,6 +388,8 @@ pub struct InvokeDbView {
     /// Autocomplete catalog per profile, with the `(tables, schemas)` counts it was built from.
     /// Building it sorts every table, so it is memoised instead of rebuilt on each keystroke.
     autocomplete_catalogs: HashMap<String, (usize, usize, Arc<SchemaCacheCatalog>)>,
+    /// Scroll position of the completion popup (keeps the keyboard selection visible).
+    autocomplete_scroll: ScrollHandle,
     active_editor_tab: usize,
     next_editor_tab_id: u64,
     file_bindings: SqlFileBindings,
@@ -480,6 +482,7 @@ impl InvokeDbView {
             editor_tabs: vec![initial_tab],
             tab_extras,
             autocomplete_catalogs: HashMap::new(),
+            autocomplete_scroll: ScrollHandle::new(),
             active_editor_tab: 0,
             next_editor_tab_id: 2,
             file_bindings: SqlFileBindings::new(),
@@ -2374,15 +2377,20 @@ impl InvokeDbView {
         let Some(rt) = self.profiles.iter().find(|p| p.profile.id == pid) else {
             return Arc::new(SchemaCacheCatalog::default());
         };
-        let signature = (rt.schema_cache.table_count(), rt.schema_cache.schema_count());
+        let signature = (
+            rt.schema_cache.table_count(),
+            rt.schema_cache.schema_count(),
+        );
         if let Some((tables, schemas, catalog)) = self.autocomplete_catalogs.get(pid)
             && (*tables, *schemas) == signature
         {
             return Arc::clone(catalog);
         }
         let catalog = Arc::new(SchemaCacheCatalog::from_schema_cache(&rt.schema_cache));
-        self.autocomplete_catalogs
-            .insert(pid.to_string(), (signature.0, signature.1, Arc::clone(&catalog)));
+        self.autocomplete_catalogs.insert(
+            pid.to_string(),
+            (signature.0, signature.1, Arc::clone(&catalog)),
+        );
         catalog
     }
 
@@ -2399,9 +2407,30 @@ impl InvokeDbView {
             tab.core
                 .autocomplete
                 .refresh(editor_ref, catalog.as_ref(), explicit);
+            self.autocomplete_scroll.scroll_to_item(0);
         }
         ui_kit::perf::finish("autocomplete_ms", perf);
         cx.notify();
+    }
+
+    /// A popup navigation key from the editor; `false` leaves it to the editor.
+    fn handle_completion_key(&mut self, key: CompletionKey, cx: &mut Context<Self>) -> bool {
+        let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
+            return false;
+        };
+        if !tab.core.autocomplete.is_open() {
+            return false;
+        }
+        let editor_entity = tab.editor.clone();
+        let used = editor_entity.update(cx, |editor, cx| {
+            let used = tab.core.autocomplete.handle_key(key, editor);
+            cx.notify();
+            used
+        });
+        self.autocomplete_scroll
+            .scroll_to_item(tab.core.autocomplete.selected);
+        cx.notify();
+        used
     }
 
     fn accept_active_autocomplete(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -4305,7 +4334,8 @@ impl InvokeDbView {
         let editor_read = tab.editor.read(cx);
         let has_selection = !editor_read.selection_range().is_empty();
         let is_dirty = editor_read.is_dirty();
-        let cursor_pos = editor_read.cursor_screen_position();
+        let cursor_pos = editor_read.cursor_local_position();
+        let editor_width = editor_read.viewport_pixel_width();
 
         let bound_label = tab.core.profile_id.as_deref().and_then(|pid| {
             self.profiles
@@ -4359,6 +4389,10 @@ impl InvokeDbView {
                 });
             },
         );
+        let view_for_completion = cx.entity().clone();
+        let editor_el = editor_el.on_completion_key(move |key, _window, cx| {
+            view_for_completion.update(cx, |this, cx| this.handle_completion_key(key, cx))
+        });
 
         let mut editor_pane = div()
             .relative()
@@ -4371,14 +4405,21 @@ impl InvokeDbView {
 
         if tab.core.autocomplete.is_open() {
             let view_for_ac = cx.entity().clone();
-            let popup =
-                render_autocomplete_popup(&tab.core.autocomplete, t, move |idx, _window, cx| {
+            let popup = render_autocomplete_popup(
+                &tab.core.autocomplete,
+                t,
+                &self.autocomplete_scroll,
+                move |idx, _window, cx| {
                     view_for_ac.update(cx, |this, cx| {
                         this.accept_active_autocomplete(idx, cx);
                     });
-                });
+                },
+            );
             let popup_top = cursor_pos.map_or(px(36.0), |p| px((f32::from(p.y) + 22.0).max(24.0)));
-            let popup_left = cursor_pos.map_or(px(64.0), |p| px(f32::from(p.x).max(48.0)));
+            // 368 = popup width plus a margin, so it never runs off the right edge.
+            let max_left = (f32::from(editor_width) - 368.0).max(48.0);
+            let popup_left =
+                cursor_pos.map_or(px(64.0), |p| px(f32::from(p.x).clamp(48.0, max_left)));
             editor_pane = editor_pane.child(
                 div()
                     .absolute()

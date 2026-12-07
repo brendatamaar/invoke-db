@@ -9,9 +9,9 @@ use std::rc::Rc;
 use db_sql::{CompletionItem, CompletionKind, SchemaCatalog, Token, TokenKind, complete_tokens};
 use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
 };
-use ui_kit::{SqlEditorState, ThemeTokens};
+use ui_kit::{CompletionKey, SqlEditorState, ThemeTokens};
 
 /// Maximum number of suggestions rendered in the autocomplete popup.
 pub const MAX_POPUP_ITEMS: usize = 50;
@@ -122,6 +122,37 @@ impl AutocompletePopupState {
         self.accept_index(self.selected, editor)
     }
 
+    /// Route a key from the editor. `true` means the popup used it; `false`
+    /// leaves it to the editor.
+    ///
+    /// Enter on a word that is already typed in full (ignoring case) closes the
+    /// popup and stays a newline; Tab still applies the suggestion's spelling.
+    pub fn handle_key(&mut self, key: CompletionKey, editor: &mut SqlEditorState) -> bool {
+        if !self.is_open() {
+            return false;
+        }
+        match key {
+            CompletionKey::Previous => self.select_prev(),
+            CompletionKey::Next => self.select_next(),
+            CompletionKey::Escape => self.dismiss(),
+            CompletionKey::Enter if self.selection_is_typed(editor) => {
+                self.dismiss();
+                return false;
+            }
+            CompletionKey::Enter | CompletionKey::Tab => return self.accept_selected(editor),
+        }
+        true
+    }
+
+    fn selection_is_typed(&self, editor: &SqlEditorState) -> bool {
+        self.selected_item().is_some_and(|item| {
+            editor
+                .text()
+                .get(self.replace_range.clone())
+                .is_some_and(|typed| typed.eq_ignore_ascii_case(&item.label))
+        })
+    }
+
     /// Accept the suggestion at `index` into `editor`, replacing `replace_range`.
     pub fn accept_index(&mut self, index: usize, editor: &mut SqlEditorState) -> bool {
         if !self.open || index >= self.items.len() {
@@ -190,6 +221,7 @@ fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
 pub fn render_autocomplete_popup(
     state: &AutocompletePopupState,
     tokens: &ThemeTokens,
+    scroll: &ScrollHandle,
     on_accept: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     if !state.is_open() {
@@ -203,6 +235,7 @@ pub fn render_autocomplete_popup(
         .flex_col()
         .max_h(px(260.0))
         .overflow_y_scroll()
+        .track_scroll(scroll)
         .py(px(4.0));
 
     for (index, item) in state.items.iter().enumerate() {
@@ -313,7 +346,7 @@ pub fn render_autocomplete_popup(
                 .text_size(px(tokens.text_xs))
                 .text_color(tokens.text_muted)
                 .child(format!("{} suggestion(s)", state.items.len()))
-                .child("Click or Enter to accept"),
+                .child("↑↓ select · Enter/Tab accept · Esc close"),
         )
         .into_any_element()
 }
@@ -471,6 +504,56 @@ mod tests {
 
         // Headless popup construction succeeds without panicking.
         let tokens = theme();
-        let _el = render_autocomplete_popup(&popup, &tokens, |_, _, _| {});
+        let _el = render_autocomplete_popup(&popup, &tokens, &ScrollHandle::new(), |_, _, _| {});
+    }
+
+    fn open_popup(sql: &str) -> (AutocompletePopupState, SqlEditorState) {
+        let mut editor = SqlEditorState::new_headless(sql);
+        editor.set_cursor_byte(editor.len_bytes(), false);
+        let mut popup = AutocompletePopupState::new();
+        popup.refresh(&editor, &sample_catalog(), false);
+        assert!(popup.is_open(), "{sql}");
+        (popup, editor)
+    }
+
+    #[test]
+    fn keys_navigate_accept_and_close_the_popup() {
+        let (mut popup, mut editor) = open_popup("SELECT * FROM use");
+        assert!(popup.handle_key(CompletionKey::Next, &mut editor));
+        assert_eq!(popup.selected, 1);
+        assert!(popup.handle_key(CompletionKey::Previous, &mut editor));
+        assert_eq!(popup.selected, 0);
+        assert!(popup.handle_key(CompletionKey::Next, &mut editor));
+        assert!(popup.handle_key(CompletionKey::Enter, &mut editor));
+        assert_eq!(editor.text(), "SELECT * FROM users");
+        assert!(!popup.is_open());
+
+        let (mut popup, mut editor) = open_popup("SELECT * FROM use");
+        assert!(popup.handle_key(CompletionKey::Tab, &mut editor));
+        assert_eq!(editor.text(), "SELECT * FROM user_sessions");
+
+        let (mut popup, mut editor) = open_popup("SELECT * FROM use");
+        assert!(popup.handle_key(CompletionKey::Escape, &mut editor));
+        assert!(!popup.is_open());
+        assert_eq!(editor.text(), "SELECT * FROM use");
+
+        // Closed popup: every key belongs to the editor.
+        for key in [
+            CompletionKey::Previous,
+            CompletionKey::Next,
+            CompletionKey::Enter,
+            CompletionKey::Tab,
+            CompletionKey::Escape,
+        ] {
+            assert!(!popup.handle_key(key, &mut editor), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn enter_on_a_fully_typed_word_stays_a_newline() {
+        let (mut popup, mut editor) = open_popup("SELECT * FROM USERS");
+        assert!(!popup.handle_key(CompletionKey::Enter, &mut editor));
+        assert!(!popup.is_open());
+        assert_eq!(editor.text(), "SELECT * FROM USERS", "left for the editor");
     }
 }
