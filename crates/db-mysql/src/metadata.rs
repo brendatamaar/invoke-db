@@ -307,13 +307,17 @@ fn row_u32(row: &Row, idx: usize) -> u32 {
 /// Dedicated MySQL metadata connection implementing [`db_core::MetadataSession`].
 pub struct MysqlMetadataSession {
     conn: Conn,
+    configured_database: String,
 }
 
 impl MysqlMetadataSession {
     /// Open a dedicated metadata connection to MySQL.
     pub async fn connect(config: &ConnectionConfig, creds: &Credentials) -> Result<Self, DbError> {
         let (conn, _opts) = connect_mysql_conn(config, creds).await?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            configured_database: config.database.clone(),
+        })
     }
 
     async fn load_active_grantees(&mut self) -> Vec<String> {
@@ -491,6 +495,14 @@ impl MetadataSession for MysqlMetadataSession {
 
     fn load_databases<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<DatabaseInfo>, DbError>> {
         Box::pin(async move {
+            let configured_db = self.configured_database.trim();
+            if !configured_db.is_empty() {
+                let name = configured_db.to_string();
+                return Ok(vec![DatabaseInfo {
+                    schemas: vec![name.clone()],
+                    name,
+                }]);
+            }
             const SQL: &str = "\
                 SELECT SCHEMA_NAME \
                 FROM information_schema.SCHEMATA \

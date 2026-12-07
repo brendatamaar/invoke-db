@@ -384,6 +384,13 @@ impl MetadataSession for PgMetadataSession {
 
     fn load_databases<'a>(&'a mut self) -> BoxFuture<'a, Result<Vec<DatabaseInfo>, DbError>> {
         Box::pin(async move {
+            let configured_db = self.config.database.trim();
+            if !configured_db.is_empty() {
+                return Ok(vec![DatabaseInfo {
+                    name: configured_db.to_string(),
+                    schemas: Vec::new(),
+                }]);
+            }
             const SQL: &str = "\
                 SELECT datname::text \
                 FROM pg_catalog.pg_database \
