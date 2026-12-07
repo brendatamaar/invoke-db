@@ -133,6 +133,8 @@ struct ServerAuth {
 
 struct ServerHandler {
     auth: ServerAuth,
+    /// `(requested, real)`: a target name that only this server resolves.
+    alias: Option<(Endpoint, Endpoint)>,
     channels: Arc<AtomicUsize>,
     pumps: Arc<Mutex<Vec<JoinHandle<()>>>>,
 }
@@ -176,7 +178,13 @@ impl server::Handler for ServerHandler {
             reply.reject(ChannelOpenFailure::ConnectFailed).await;
             return Ok(());
         };
-        match TcpStream::connect((host_to_connect, port)).await {
+        let (host, port) = match &self.alias {
+            Some((from, real)) if from.host == host_to_connect && from.port == port => {
+                (real.host.as_str(), real.port)
+            }
+            _ => (host_to_connect, port),
+        };
+        match TcpStream::connect((host, port)).await {
             Ok(mut tcp) => {
                 reply.accept().await;
                 self.channels.fetch_add(1, Ordering::AcqRel);
@@ -223,6 +231,13 @@ impl Drop for TestSshServer {
 }
 
 async fn start_ssh_server(auth: ServerAuth) -> TestSshServer {
+    start_ssh_server_with_alias(auth, None).await
+}
+
+async fn start_ssh_server_with_alias(
+    auth: ServerAuth,
+    alias: Option<(Endpoint, Endpoint)>,
+) -> TestSshServer {
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let fingerprint = public_key_fingerprint(host_key.public_key());
     let config = Arc::new(server::Config {
@@ -250,6 +265,7 @@ async fn start_ssh_server(auth: ServerAuth) -> TestSshServer {
                 accepts.fetch_add(1, Ordering::AcqRel);
                 let handler = ServerHandler {
                     auth: auth.clone(),
+                    alias: alias.clone(),
                     channels: channels.clone(),
                     pumps: pumps.clone(),
                 };
@@ -959,6 +975,8 @@ async fn ssh_live_mysql_via_local_forward() {
     tunnel.close().await.unwrap();
 }
 
+mod jobs;
+
 // =============================================================================
 // End-to-end through the app runtime (Phase 5 wiring)
 // =============================================================================
@@ -1164,7 +1182,9 @@ mod app_runtime_e2e {
         }
         // The automatic local port is released with the tunnel.
         assert!(
-            TcpStream::connect((local.host.as_str(), local.port)).await.is_err(),
+            TcpStream::connect((local.host.as_str(), local.port))
+                .await
+                .is_err(),
             "local forward must stop after disconnect"
         );
 
@@ -1377,7 +1397,9 @@ mod app_runtime_e2e {
             return;
         }
         let Some(url) = std::env::var("DATABASE_URL").ok().filter(|v| !v.is_empty()) else {
-            eprintln!("[integration::ssh_it] skipping app_runtime_live_postgres: DATABASE_URL not set");
+            eprintln!(
+                "[integration::ssh_it] skipping app_runtime_live_postgres: DATABASE_URL not set"
+            );
             return;
         };
         let (cfg, creds) = db_pg::connection_config_from_url(&url).unwrap();
