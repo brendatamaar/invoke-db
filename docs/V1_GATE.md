@@ -21,7 +21,7 @@ Rencana: rilis **beta** (`1.0.0-beta.1`) lebih dulu. Versi belum dinaikkan, belu
 - Container: Kiri 0.3.0. PostgreSQL 17, MySQL 8.4, OpenSSH (`scripts/it-docker.ps1`).
 - Client asli Windows: `pg_dump` / `psql` / `pg_restore` 17.12, `mysqldump` 8.4.9.
 
-## Hasil test (commit `43b83c7`)
+## Hasil test (commit `1941c56`)
 
 | | Run 1 | Run 2 |
 | --- | --- | --- |
@@ -38,7 +38,7 @@ Catatan:
 
 ## Performa
 
-Diukur dengan `IDB_PERF` pada build release di commit `96dfae8`, **sebelum** perbaikan UI dan dekoder tipe PostgreSQL di bawah. Median / p99.
+Diukur dengan `IDB_PERF` pada build release di commit `e2c0bcf`, **sebelum** perbaikan UI dan dekoder tipe PostgreSQL di bawah. Median / p99.
 
 | # | Target PRD | Hasil | Status |
 | --- | --- | --- | --- |
