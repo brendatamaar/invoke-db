@@ -376,7 +376,7 @@ pub fn render_history_panel(
         .id("query-history-drawer")
         .flex()
         .flex_col()
-        .w(px(420.0))
+        .w_full()
         .h_full()
         .bg(tokens.bg_sidebar)
         .border_l_1()
