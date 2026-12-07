@@ -4128,8 +4128,17 @@ impl InvokeDbView {
                 ),
         );
 
+        // With SSH hops the form is taller than the window: it gets the whole
+        // sidebar and scrolls, so Save stays reachable.
         if let Some(ref form) = self.profile_form {
-            sidebar = sidebar.child(self.render_profile_form(form, cx));
+            return sidebar.child(
+                div()
+                    .id("profile-form-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(self.render_profile_form(form, cx)),
+            );
         }
 
         if let Some(ref prompt) = self.password_prompt {
