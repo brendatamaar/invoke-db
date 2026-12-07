@@ -2,11 +2,17 @@
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use db_core::driver::{ConnectionConfig, Credentials, DbDriver, DbEngine, DbError};
-use db_core::schema::ObjectKind;
+use db_core::driver::{
+    ConnectionConfig, Credentials, DbDriver, DbEngine, DbError, DbSession,
+};
+use db_core::schema::{ObjectKind, SchemaCache};
+use db_core::storage::ResultTable;
 use db_mysql::{
     INITIAL_PAGE_ROWS, MysqlDriver, NEXT_PAGE_ROWS, TablePrivilegeRow, UserPrivilegeRow,
     aggregate_mysql_privileges, connection_config_from_url, show_create_sql,
+};
+use invoke_db_app::grid_panel::{
+    EditableTableTarget, GridEditController, build_fk_navigation_query,
 };
 
 fn live_mysql_config(test_name: &str) -> Option<(ConnectionConfig, Credentials)> {
@@ -159,6 +165,113 @@ async fn mysql_live_connect_streaming_tx_cancel_metadata_and_ddl() {
         .await
         .expect("load_ddl");
     assert!(ddl.contains(&tbl));
+
+    let _ = session
+        .execute_query(&format!("DROP TABLE IF EXISTS `{tbl}`"), INITIAL_PAGE_ROWS)
+        .await;
+    let _ = Box::new(session).close().await;
+}
+
+async fn second_column(session: &mut dyn DbSession, sql: &str) -> Vec<String> {
+    let result = session
+        .execute_query(sql, INITIAL_PAGE_ROWS)
+        .await
+        .unwrap_or_else(|e| panic!("server rejected {sql}: {e}"));
+    let page = result.first_page.expect("page").page;
+    let mut cell = String::new();
+    (0..page.row_count)
+        .map(|row| {
+            page.format_cell(row, 1, 256, &mut cell);
+            cell.clone()
+        })
+        .collect()
+}
+/// The SQL the result grid generates (inline edits and foreign-key links) must be
+/// accepted by a real server and keep every value byte for byte.
+#[tokio::test]
+async fn mysql_live_grid_edits_and_fk_links_use_mysql_quoting() {
+    let Some((config, creds)) =
+        live_mysql_config("mysql_live_grid_edits_and_fk_links_use_mysql_quoting")
+    else {
+        return;
+    };
+    let driver = MysqlDriver::new();
+    let mut session = driver
+        .open_session(&config, &creds)
+        .await
+        .expect("open MySQL session");
+
+    let tbl = format!("invokedb_grid_{}", unique_suffix() % 1_000_000_000);
+    // `order` is a reserved word, so it only works when quoted.
+    for sql in [
+        format!("CREATE TABLE `{tbl}` (id BIGINT PRIMARY KEY, `order` VARCHAR(128))"),
+        format!("INSERT INTO `{tbl}` VALUES (1, 'first'), (2, 'second')"),
+    ] {
+        session
+            .execute_query(&sql, INITIAL_PAGE_ROWS)
+            .await
+            .expect("prepare table");
+    }
+
+    let select = format!("SELECT id, `order` FROM `{tbl}` ORDER BY id");
+    let first = session
+        .execute_query(&select, INITIAL_PAGE_ROWS)
+        .await
+        .expect("select rows");
+    let mut rows = ResultTable::new();
+    rows.set_schema(first.schema.expect("columns").columns);
+    rows.push_page(first.first_page.expect("page").page);
+
+    let mut meta = driver
+        .open_metadata_session(&config, &creds)
+        .await
+        .expect("open metadata session");
+    let mut cache = SchemaCache::new();
+    cache.upsert_tables_batch(
+        meta.load_tables(&config.database)
+            .await
+            .expect("load_tables"),
+    );
+
+    // Each of these breaks a quoting scheme that only doubles `'`.
+    let updated = r"it's\'; DELETE FROM x; -- ";
+    let inserted = r"C:\\temp\\new\\";
+    let target =
+        EditableTableTarget::discover(DbEngine::MySql, &config.database, &tbl, &rows, &cache)
+            .expect("editable table");
+    let mut edits = GridEditController::from_table_and_schema(target, &rows, &cache);
+    edits.stage_update(0, 1, Some(updated.into())).unwrap();
+    edits.stage_delete(1).unwrap();
+    edits
+        .stage_insert(vec![Some("3".into()), Some(inserted.into())])
+        .unwrap();
+    let batch = edits.open_review().expect("review SQL");
+
+    session.begin_tx().await.expect("begin_tx");
+    for span in db_sql::executable_statements(&batch) {
+        let sql = span.trimmed_text(&batch);
+        if sql.eq_ignore_ascii_case("BEGIN") || sql.eq_ignore_ascii_case("COMMIT") {
+            continue;
+        }
+        session
+            .execute_query(sql, INITIAL_PAGE_ROWS)
+            .await
+            .unwrap_or_else(|e| panic!("server rejected {sql}: {e}"));
+    }
+    session.commit_tx().await.expect("commit_tx");
+
+    assert_eq!(second_column(session.as_mut(), &select).await, [updated, inserted]);
+
+    // Following a link to a value that contains a backslash finds that row.
+    let link = build_fk_navigation_query(
+        DbEngine::MySql,
+        &config.database,
+        &tbl,
+        "order",
+        inserted,
+    )
+    .expect("link query");
+    assert_eq!(second_column(session.as_mut(), &link.sql).await, [inserted]);
 
     let _ = session
         .execute_query(&format!("DROP TABLE IF EXISTS `{tbl}`"), INITIAL_PAGE_ROWS)

@@ -10,14 +10,18 @@
 
 use std::collections::HashMap;
 
+use db_core::driver::DbEngine;
 use db_core::edit_queue::{
     EditQueueEffect, EditQueueInput, EditQueueState, GridEditState, RejectReason, Row, RowEdit,
     RowId, Rows, SqlBatch, SqlStmt, TableGrants, Value, step,
 };
+use db_core::import::{SqlValue, push_literal, qualified_table};
 use db_core::schema::{ColumnPrivileges, SchemaCache};
 use db_core::storage::ResultTable;
-use db_sql::dialect::{Dialect, quote_ident};
+use db_sql::dialect::quote_ident;
 use ui_kit::{CellOverride, RowVisualState, VirtualGridState};
+
+use crate::param_ui::dialect_for_engine;
 
 /// Tuple overlay returned by [`GridEditController::build_grid_overlay`] for
 /// [`VirtualGridState::set_edit_overlay`].
@@ -31,6 +35,8 @@ pub type GridEditOverlay = (
 /// from inline grid edits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditableTableTarget {
+    /// Decides how identifiers and literals are quoted.
+    pub engine: DbEngine,
     pub schema: String,
     pub table: String,
     pub pk_column: String,
@@ -46,6 +52,7 @@ impl EditableTableTarget {
     /// Returns `None` if the table is not in `schema_cache`, has no primary key,
     /// or the primary key column is not present in `result_table`.
     pub fn discover(
+        engine: DbEngine,
         schema: &str,
         table: &str,
         result_table: &ResultTable,
@@ -70,6 +77,7 @@ impl EditableTableTarget {
             .collect();
 
         Some(Self {
+            engine,
             schema: info.schema.clone(),
             table: info.name.clone(),
             pk_column: result_table.columns[pk_col_index].name.clone(),
@@ -716,11 +724,15 @@ impl GridEditController {
         grid.set_can_inline_edit(self.can_update() && !self.is_frozen());
     }
 
-    /// Render a deterministic PostgreSQL transaction script (`BEGIN;\n...\nCOMMIT;`)
+    /// Render a deterministic transaction script (`BEGIN;\n...\nCOMMIT;`), quoted
+    /// for the target's engine,
     /// from a `Q2` [`SqlBatch`] ordered by [`RowId`].
     pub fn render_batch_sql(&self, batch: &SqlBatch) -> Result<String, String> {
-        let table_ident = format_qualified_table(&self.target.schema, &self.target.table)?;
-        let pk_ident = quote_ident(Dialect::Postgres, &self.target.pk_column)
+        let engine = self.target.engine;
+        let dialect = dialect_for_engine(engine);
+        let table_ident =
+            format_qualified_table(engine, &self.target.schema, &self.target.table)?;
+        let pk_ident = quote_ident(dialect, &self.target.pk_column)
             .map_err(|e| format!("Invalid primary key column '{}': {e}", self.target.pk_column))?;
         let pk_type = self.column_type_for(&self.target.pk_column);
 
@@ -733,10 +745,11 @@ impl GridEditController {
                     let pk_lit = self.resolve_server_pk_literal(*row, pk_type)?;
                     let mut assignments = Vec::with_capacity(set.len());
                     for (col_name, &val_id) in set {
-                        let col_ident = quote_ident(Dialect::Postgres, col_name)
+                        let col_ident = quote_ident(dialect, col_name)
                             .map_err(|e| format!("Invalid column identifier '{col_name}': {e}"))?;
                         let val_str = self.interner.resolve_str(val_id);
-                        let lit = format_sql_literal(val_str, self.column_type_for(col_name));
+                        let lit =
+                            format_sql_literal(engine, val_str, self.column_type_for(col_name));
                         assignments.push(format!("{col_ident} = {lit}"));
                     }
                     lines.push(format!(
@@ -752,11 +765,12 @@ impl GridEditController {
                     for col_name in &self.target.column_names {
                         if let Some(&val_id) = values.get(col_name) {
                             let col_ident =
-                                quote_ident(Dialect::Postgres, col_name).map_err(|e| {
+                                quote_ident(dialect, col_name).map_err(|e| {
                                     format!("Invalid column identifier '{col_name}': {e}")
                                 })?;
                             let val_str = self.interner.resolve_str(val_id);
-                            let lit = format_sql_literal(val_str, self.column_type_for(col_name));
+                            let lit =
+                            format_sql_literal(engine, val_str, self.column_type_for(col_name));
                             cols.push(col_ident);
                             vals.push(lit);
                         }
@@ -766,11 +780,11 @@ impl GridEditController {
                     for (col_name, &val_id) in values {
                         if !self.target.column_names.iter().any(|c| c == col_name) {
                             let col_ident =
-                                quote_ident(Dialect::Postgres, col_name).map_err(|e| {
+                                quote_ident(dialect, col_name).map_err(|e| {
                                     format!("Invalid column identifier '{col_name}': {e}")
                                 })?;
                             let val_str = self.interner.resolve_str(val_id);
-                            let lit = format_sql_literal(val_str, None);
+                            let lit = format_sql_literal(engine, val_str, None);
                             cols.push(col_ident);
                             vals.push(lit);
                         }
@@ -826,7 +840,11 @@ impl GridEditController {
                 self.target.pk_column
             )
         })?;
-        Ok(format_sql_literal(Some(pk_str), pk_type))
+        Ok(format_sql_literal(
+            self.target.engine,
+            Some(pk_str),
+            pk_type,
+        ))
     }
 }
 
@@ -840,22 +858,22 @@ pub fn is_permission_denied_error(message: &str) -> bool {
         || lower.contains("insufficient privilege")
 }
 
-/// Format a qualified PostgreSQL table identifier (`"schema"."table"` or `"table"`).
-pub fn format_qualified_table(schema: &str, table: &str) -> Result<String, String> {
-    let tbl_q = quote_ident(Dialect::Postgres, table)
-        .map_err(|e| format!("Invalid table identifier '{table}': {e}"))?;
-    if schema.trim().is_empty() {
-        Ok(tbl_q)
-    } else {
-        let sch_q = quote_ident(Dialect::Postgres, schema)
-            .map_err(|e| format!("Invalid schema identifier '{schema}': {e}"))?;
-        Ok(format!("{sch_q}.{tbl_q}"))
-    }
+/// `schema.table` (or `table`), quoted for `engine`.
+pub fn format_qualified_table(
+    engine: DbEngine,
+    schema: &str,
+    table: &str,
+) -> Result<String, String> {
+    qualified_table(engine, Some(schema).filter(|s| !s.trim().is_empty()), table)
 }
 
 /// Format a SQL literal safely (`NULL`, numeric literal when appropriate, boolean,
-/// or single-quoted string with `'` escaped as `''`).
-pub fn format_sql_literal(value: Option<&str>, column_type: Option<&str>) -> String {
+/// or a string literal of `engine`).
+pub fn format_sql_literal(
+    engine: DbEngine,
+    value: Option<&str>,
+    column_type: Option<&str>,
+) -> String {
     let Some(raw) = value else {
         return "NULL".to_string();
     };
@@ -875,20 +893,14 @@ pub fn format_sql_literal(value: Option<&str>, column_type: Option<&str>) -> Str
         }
     }
 
-    quote_sql_string(raw)
+    quote_sql_string(engine, raw)
 }
 
-/// Escape and single-quote a SQL string literal (`'` -> `''`).
-pub fn quote_sql_string(s: &str) -> String {
+/// A string literal of `engine`. MySQL reads `\` as an escape inside quotes, so a
+/// plain `'...'` there could change the value or end the string early.
+pub fn quote_sql_string(engine: DbEngine, s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
-    out.push('\'');
-    for ch in s.chars() {
-        if ch == '\'' {
-            out.push('\'');
-        }
-        out.push(ch);
-    }
-    out.push('\'');
+    push_literal(&mut out, engine, &SqlValue::Text(s.to_string()));
     out
 }
 
@@ -1023,6 +1035,7 @@ mod tests {
 
     fn sample_target() -> EditableTableTarget {
         EditableTableTarget {
+            engine: DbEngine::Postgres,
             schema: "public".into(),
             table: "users".into(),
             pk_column: "id".into(),
@@ -1311,11 +1324,38 @@ mod tests {
     }
 
     #[test]
+    fn mysql_edits_use_backticks_and_keep_backslashes() {
+        let table = sample_result_table();
+        let cache = schema_with_privileges(TablePrivileges::all(), None);
+        let target = EditableTableTarget {
+            engine: DbEngine::MySql,
+            ..sample_target()
+        };
+        let mut ctrl = GridEditController::from_table_and_schema(target, &table, &cache);
+        // Ends a plain '...' literal early on MySQL.
+        ctrl.stage_update(0, 1, Some("a\\'; DROP TABLE users; -- ".into()))
+            .unwrap();
+        ctrl.stage_delete(1).unwrap();
+        let sql = ctrl.open_review().unwrap();
+
+        assert!(
+            sql.contains("UPDATE `public`.`users` SET `name` = _utf8mb4 X'"),
+            "{sql}"
+        );
+        assert!(sql.contains("DELETE FROM `public`.`users` WHERE `id` = "), "{sql}");
+        assert!(!sql.contains('"'), "{sql}");
+        assert!(!sql.contains("DROP TABLE"), "{sql}");
+        // BEGIN, UPDATE, DELETE, COMMIT.
+        assert_eq!(db_sql::executable_statements(&sql).len(), 4, "{sql}");
+    }
+
+    #[test]
     fn discover_editable_target_finds_pk_and_column_metadata() {
         let table = sample_result_table();
         let cache = schema_with_privileges(TablePrivileges::all(), None);
         let discovered =
-            EditableTableTarget::discover("public", "users", &table, &cache).unwrap();
+            EditableTableTarget::discover(DbEngine::Postgres, "public", "users", &table, &cache)
+                .unwrap();
         assert_eq!(discovered.schema, "public");
         assert_eq!(discovered.table, "users");
         assert_eq!(discovered.pk_column, "id");

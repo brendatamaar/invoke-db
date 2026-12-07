@@ -795,7 +795,8 @@ mod tests {
             estimated_rows: Some(1),
         });
 
-        let target = EditableTableTarget::discover("public", "docs", &table, &cache).unwrap();
+        let target = EditableTableTarget::discover(db_core::driver::DbEngine::Postgres, "public", "docs", &table, &cache)
+            .unwrap();
         let ctrl = GridEditController::from_table_and_schema(target, &table, &cache);
 
         let mut panel = GridPanelState::new();

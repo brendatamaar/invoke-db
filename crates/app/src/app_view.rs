@@ -932,6 +932,7 @@ impl InvokeDbView {
                     {
                         let table_ref = grid.read(cx).table();
                         if let Some(target) = EditableTableTarget::discover(
+                            rt.profile.config.engine,
                             &schema,
                             &tbl,
                             table_ref,
@@ -2160,6 +2161,11 @@ impl InvokeDbView {
                 raw_value,
                 ..
             } => match build_fk_navigation_query(
+                // The engine of the connection this grid was loaded from.
+                self.tab_index(tab_id)
+                    .and_then(|i| self.editor_tabs[i].core.profile_id.as_deref())
+                    .and_then(|pid| self.engine_of(pid))
+                    .unwrap_or(DbEngine::Postgres),
                 &target_schema,
                 &target_table,
                 &target_column,

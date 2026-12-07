@@ -3,12 +3,14 @@
 
 use std::collections::HashSet;
 
+use db_core::driver::DbEngine;
 use db_core::schema::SchemaCache;
 use db_core::storage::ColumnMeta;
-use db_sql::dialect::{Dialect, quote_ident};
+use db_sql::dialect::quote_ident;
 use ui_kit::FkColumnHint;
 
 use crate::grid_panel::edit_bridge::{format_qualified_table, quote_sql_string};
+use crate::param_ui::dialect_for_engine;
 
 /// Default row cap for foreign-key navigation queries.
 pub const FK_NAVIGATION_LIMIT: usize = 100;
@@ -57,18 +59,19 @@ pub fn extract_fk_column_hints(
     hints
 }
 
-/// Build a safely quoted `SELECT * FROM "schema"."table" WHERE "col" = '...' LIMIT 100;`
-/// query for navigating to the referenced foreign-key target row.
+/// Build a `SELECT * FROM schema.table WHERE col = '...' LIMIT 100;` query, quoted
+/// for `engine`, for navigating to the referenced foreign-key target row.
 pub fn build_fk_navigation_query(
+    engine: DbEngine,
     target_schema: &str,
     target_table: &str,
     target_column: &str,
     raw_value: &str,
 ) -> Result<FkNavigationQuery, String> {
-    let table_ident = format_qualified_table(target_schema, target_table)?;
-    let col_ident = quote_ident(Dialect::Postgres, target_column)
+    let table_ident = format_qualified_table(engine, target_schema, target_table)?;
+    let col_ident = quote_ident(dialect_for_engine(engine), target_column)
         .map_err(|e| format!("Invalid target column '{target_column}': {e}"))?;
-    let val_literal = quote_sql_string(raw_value);
+    let val_literal = quote_sql_string(engine, raw_value);
 
     let sql =
         format!("SELECT * FROM {table_ident} WHERE {col_ident} = {val_literal} LIMIT {FK_NAVIGATION_LIMIT};");
@@ -164,7 +167,8 @@ mod tests {
 
     #[test]
     fn builds_safely_quoted_and_escaped_fk_navigation_query() {
-        let nav = build_fk_navigation_query("public", "users", "id", "42").unwrap();
+        use DbEngine::Postgres as Pg;
+        let nav = build_fk_navigation_query(Pg, "public", "users", "id", "42").unwrap();
         assert_eq!(
             nav.sql,
             "SELECT * FROM \"public\".\"users\" WHERE \"id\" = '42' LIMIT 100;"
@@ -176,6 +180,7 @@ mod tests {
 
         // Quotes containing double quotes in identifiers and single quotes in values.
         let tricky = build_fk_navigation_query(
+            Pg,
             "my\"schema",
             "user \"accounts\"",
             "login\"name",
@@ -188,8 +193,25 @@ mod tests {
         );
 
         // Empty table or column identifier is rejected.
-        assert!(build_fk_navigation_query("public", "", "id", "1").is_err());
-        assert!(build_fk_navigation_query("public", "users", "", "1").is_err());
-        assert!(build_fk_navigation_query("public", "bad\0tbl", "id", "1").is_err());
+        assert!(build_fk_navigation_query(Pg, "public", "", "id", "1").is_err());
+        assert!(build_fk_navigation_query(Pg, "public", "users", "", "1").is_err());
+        assert!(build_fk_navigation_query(Pg, "public", "bad\0tbl", "id", "1").is_err());
+    }
+
+    #[test]
+    fn mysql_navigation_uses_backticks() {
+        let nav =
+            build_fk_navigation_query(DbEngine::MySql, "app", "we`ird", "id", "42").unwrap();
+        assert_eq!(
+            nav.sql,
+            "SELECT * FROM `app`.`we``ird` WHERE `id` = '42' LIMIT 100;"
+        );
+        let escaped =
+            build_fk_navigation_query(DbEngine::MySql, "app", "users", "code", "a\\b").unwrap();
+        assert!(
+            escaped.sql.contains("`code` = _utf8mb4 X'615C62'"),
+            "{}",
+            escaped.sql
+        );
     }
 }

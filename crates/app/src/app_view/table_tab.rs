@@ -2,7 +2,7 @@
 
 use db_core::driver::DbEngine;
 use db_core::schema::{ObjectKind, TablePrivileges};
-use db_sql::{Dialect, quote_ident};
+use db_sql::quote_ident;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, StatefulInteractiveElement, Styled, div, px,
@@ -10,6 +10,7 @@ use gpui::{
 use ui_kit::{ButtonVariant, Icon, IconName, button_with_icon, icon_button, tooltip};
 
 use crate::editor_tab::RunScope;
+use crate::param_ui::dialect_for_engine;
 use crate::runtime::RuntimeCommand;
 use crate::schema_tree::object_node_id;
 
@@ -47,14 +48,6 @@ impl TableTab {
     }
 }
 
-const fn dialect_of(engine: DbEngine) -> Dialect {
-    match engine {
-        DbEngine::Postgres => Dialect::Postgres,
-        DbEngine::MySql => Dialect::MySql,
-        DbEngine::Sqlite => Dialect::Sqlite,
-    }
-}
-
 /// `SELECT *` of one table with an optional condition.
 ///
 /// The condition may not smuggle in a second statement: a filter box must never
@@ -66,7 +59,7 @@ pub(super) fn table_data_query(
     filter: &str,
     limit: usize,
 ) -> Result<String, String> {
-    let dialect = dialect_of(engine);
+    let dialect = dialect_for_engine(engine);
     let quote = |name: &str| quote_ident(dialect, name).map_err(|e| e.to_string());
     let target = if schema.is_empty() {
         quote(table)?
