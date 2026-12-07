@@ -25,5 +25,5 @@ pub use grid::{
 };
 pub use tokens::{ThemeTokens, theme};
 pub use virtual_tree::{
-    TreeAction, TreeNode, TreeNodeKind, VirtualTreeElement, VirtualTreeState,
+    NodeStatus, TreeAction, TreeNode, TreeNodeKind, VirtualTreeElement, VirtualTreeState,
 };

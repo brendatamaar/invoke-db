@@ -4,22 +4,26 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ContentMask, Corners, DefiniteLength, DispatchPhase, Element, ElementId, Entity,
-    FontWeight, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
-    Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
     ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, Window, fill, hsla, point, px,
     size,
 };
 
+use crate::icon::{IconName, paint_icon};
 use crate::tokens::{ThemeTokens, theme};
 
-pub const DEFAULT_ROW_HEIGHT: f32 = 24.0;
-pub const DEFAULT_INDENT_WIDTH: f32 = 16.0;
+pub const DEFAULT_ROW_HEIGHT: f32 = 26.0;
+pub const DEFAULT_INDENT_WIDTH: f32 = 14.0;
 pub const DEFAULT_SCROLLBAR_WIDTH: f32 = 10.0;
-pub const ROW_PAD_LEFT: f32 = 8.0;
-pub const ROW_PAD_RIGHT: f32 = 8.0;
-pub const CHEVRON_WIDTH: f32 = 16.0;
-pub const BADGE_WIDTH: f32 = 24.0;
-pub const BADGE_HEIGHT: f32 = 15.0;
+pub const ROW_PAD_LEFT: f32 = 10.0;
+pub const ROW_PAD_RIGHT: f32 = 12.0;
+pub const CHEVRON_WIDTH: f32 = 14.0;
+/// Slot of the kind icon (or the status dot of a connection).
+pub const KIND_SLOT_WIDTH: f32 = 13.0;
+/// Width of the hover "more actions" button on connection rows.
+pub const MORE_WIDTH: f32 = 22.0;
+/// Horizontal inset of the rounded hover/selection background.
+const ROW_INSET: f32 = 6.0;
 const MIN_LABEL_WIDTH: f32 = 48.0;
 const MIN_THUMB_HEIGHT: f32 = 24.0;
 const MAX_SHAPE_CACHE_ENTRIES: usize = 512;
@@ -39,6 +43,15 @@ pub enum TreeNodeKind {
     Column,
 }
 
+/// State shown by the dot of a connection row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NodeStatus {
+    Off,
+    Busy,
+    On,
+    Error,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeNode {
     pub id: SharedString,
@@ -49,6 +62,8 @@ pub struct TreeNode {
     pub expandable: bool,
     pub expanded: bool,
     pub loading: bool,
+    /// `Some` draws a status dot instead of the kind icon.
+    pub status: Option<NodeStatus>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,13 +71,11 @@ pub enum TreeAction {
     Select(SharedString),
     ToggleExpand(SharedString),
     Activate(SharedString),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ChevronKind {
-    Collapsed,
-    Expanded,
-    Loading,
+    /// Right-click, or the hover "more actions" button.
+    ContextMenu {
+        id: SharedString,
+        position: Point<Pixels>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,8 +105,8 @@ pub struct VirtualTreeState {
     last_viewport_width_px: u32,
     label_cache: HashMap<RowCacheKey, CachedLine>,
     detail_cache: HashMap<RowCacheKey, CachedLine>,
-    badge_cache: HashMap<TreeNodeKind, ShapedLine>,
-    chevron_cache: HashMap<ChevronKind, ShapedLine>,
+    /// Lower-case filter text; matching label parts are highlighted.
+    highlight: String,
 }
 
 impl Default for VirtualTreeState {
@@ -118,8 +131,7 @@ impl VirtualTreeState {
             last_viewport_width_px: 0,
             label_cache: HashMap::with_capacity(MAX_SHAPE_CACHE_ENTRIES),
             detail_cache: HashMap::with_capacity(MAX_SHAPE_CACHE_ENTRIES / 2),
-            badge_cache: HashMap::with_capacity(12),
-            chevron_cache: HashMap::with_capacity(4),
+            highlight: String::new(),
         }
     }
 
@@ -132,6 +144,10 @@ impl VirtualTreeState {
         if self.thumb_rect().is_none() {
             self.drag_thumb = None;
         }
+    }
+
+    pub fn set_highlight(&mut self, needle: &str) {
+        self.highlight = needle.trim().to_ascii_lowercase();
     }
 
     pub fn nodes(&self) -> &[TreeNode] {
@@ -270,6 +286,20 @@ impl VirtualTreeState {
         })
     }
 
+    /// Whether `pos` is over the "more actions" button of connection row `row`.
+    pub fn hit_more(&self, row: usize, pos: Point<Pixels>) -> bool {
+        let Some(node) = self.nodes.get(row) else {
+            return false;
+        };
+        let mut right =
+            f32::from(self.viewport_bounds.origin.x) + self.viewport_width() - ROW_PAD_RIGHT;
+        if self.scrollbar_track_rect().is_some() {
+            right -= self.scrollbar_width;
+        }
+        let x: f32 = pos.x.into();
+        node.kind == TreeNodeKind::Connection && x >= right - MORE_WIDTH && x <= right + 4.0
+    }
+
     /// Hit-test a point in window coordinates, returning `(row_index, hit_chevron)`.
     pub fn hit_test_row(&self, pos: Point<Pixels>) -> Option<(usize, bool)> {
         let vh = self.viewport_height();
@@ -374,6 +404,29 @@ impl IntoElement for VirtualTreeElement {
     fn into_element(self) -> Self::Element {
         self
     }
+}
+
+fn kind_icon(kind: TreeNodeKind) -> IconName {
+    match kind {
+        TreeNodeKind::Connection => IconName::Plug,
+        TreeNodeKind::Database => IconName::Database,
+        TreeNodeKind::Schema => IconName::Layers,
+        TreeNodeKind::Folder => IconName::Folder,
+        TreeNodeKind::Table => IconName::Table,
+        TreeNodeKind::View | TreeNodeKind::MaterializedView => IconName::Eye,
+        TreeNodeKind::Function | TreeNodeKind::Procedure => IconName::Function,
+        TreeNodeKind::Column => IconName::Format,
+    }
+}
+
+/// Byte range of the first case-insensitive match of `needle_lower` in `label`.
+fn match_range(label: &str, needle_lower: &str) -> Option<Range<usize>> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    // ASCII lower-casing keeps byte offsets valid in the original label.
+    let start = label.to_ascii_lowercase().find(needle_lower)?;
+    Some(start..start + needle_lower.len())
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> SharedString {
@@ -500,9 +553,6 @@ impl Element for VirtualTreeElement {
         let bw: f32 = bounds.size.width.into();
 
         let font_sans = tokens.sans_font();
-        let font_mono = tokens.mono_font();
-        let mut font_badge = tokens.mono_font();
-        font_badge.weight = FontWeight::SEMIBOLD;
 
         self.state.update(cx, |state, cx| {
             state.frame_counter = state.frame_counter.wrapping_add(1);
@@ -533,119 +583,83 @@ impl Element for VirtualTreeElement {
                     let is_selected = state.selected_id.as_ref() == Some(&node.id);
                     let is_hovered = state.hovered_index == Some(row);
 
-                    let row_bounds = Bounds {
-                        origin: point(px(ox), px(row_y)),
-                        size: size(px(content_w), px(rh)),
-                    };
-
-                    if is_selected {
-                        window.paint_quad(fill(row_bounds, tokens.bg_selected));
-                        window.paint_quad(fill(
+                    if is_selected || is_hovered {
+                        let mut quad = fill(
                             Bounds {
-                                origin: point(px(ox), px(row_y)),
-                                size: size(px(2.0), px(rh)),
+                                origin: point(px(ox + ROW_INSET), px(row_y)),
+                                size: size(px((content_w - 2.0 * ROW_INSET).max(0.0)), px(rh)),
                             },
-                            tokens.accent,
-                        ));
-                    } else if is_hovered {
-                        window.paint_quad(fill(row_bounds, tokens.bg_hover));
+                            if is_selected {
+                                tokens.bg_selected
+                            } else {
+                                tokens.bg_hover
+                            },
+                        );
+                        quad.corner_radii = Corners::all(px(tokens.radius_sm));
+                        window.paint_quad(quad);
                     }
 
                     let chevron_x = ox + ROW_PAD_LEFT + (node.depth as f32 * indent_w);
-                    let badge_x = chevron_x + CHEVRON_WIDTH + 2.0;
-                    let label_x = badge_x + BADGE_WIDTH + 6.0;
+                    let icon_x = chevron_x + CHEVRON_WIDTH + 3.0;
+                    let label_x = icon_x + KIND_SLOT_WIDTH + 7.0;
                     let kind = node.kind;
-                    let expandable = node.expandable;
-                    let expanded = node.expanded;
-                    let loading = node.loading;
+                    let square = |x: f32, side: f32| Bounds {
+                        origin: point(px(x), px(row_y + (rh - side) * 0.5)),
+                        size: size(px(side), px(side)),
+                    };
 
                     // 1. Disclosure chevron
-                    if expandable || loading {
-                        let chevron_kind = if loading {
-                            ChevronKind::Loading
-                        } else if expanded {
-                            ChevronKind::Expanded
+                    if node.expandable {
+                        let name = if node.expanded {
+                            IconName::ChevronDown
                         } else {
-                            ChevronKind::Collapsed
+                            IconName::ChevronRight
                         };
-                        let chevron_line = state.chevron_cache.entry(chevron_kind).or_insert_with(|| {
-                            let (glyph, color) = match chevron_kind {
-                                ChevronKind::Loading => ("…", tokens.text_muted),
-                                ChevronKind::Expanded => ("▾", tokens.text_secondary),
-                                ChevronKind::Collapsed => ("▸", tokens.text_muted),
-                            };
-                            let text: SharedString = glyph.into();
-                            let run = TextRun {
-                                len: text.len(),
-                                font: font_sans.clone(),
-                                color,
-                                background_color: None,
-                                underline: None,
-                                strikethrough: None,
-                            };
-                            window
-                                .text_system()
-                                .shape_line(text, px(tokens.text_xs), &[run], None)
-                        });
-                        let cw: f32 = chevron_line.width.into();
-                        let draw_cx = chevron_x + ((CHEVRON_WIDTH - cw) * 0.5).max(0.0);
-                        let draw_cy = row_y + ((rh - tokens.text_xs) * 0.5 - 1.0).max(0.0);
-                        let _ = chevron_line.paint(
-                            point(px(draw_cx), px(draw_cy)),
-                            px(rh),
-                            window,
-                            cx,
-                        );
+                        paint_icon(name, square(chevron_x + 1.5, 11.0), tokens.text_muted, window);
                     }
 
-                    // 2. Compact color-coded kind badge
-                    let badge_color = tokens.badge_color(kind);
-                    let badge_y = row_y + ((rh - BADGE_HEIGHT) * 0.5).max(0.0);
-                    let badge_bounds = Bounds {
-                        origin: point(px(badge_x), px(badge_y)),
-                        size: size(px(BADGE_WIDTH), px(BADGE_HEIGHT)),
-                    };
-                    let mut badge_quad = fill(
-                        badge_bounds,
-                        hsla(badge_color.h, badge_color.s, badge_color.l, 0.14),
-                    );
-                    badge_quad.corner_radii = Corners::all(px(3.0));
-                    window.paint_quad(badge_quad);
-
-                    let badge_line = state.badge_cache.entry(kind).or_insert_with(|| {
-                        let text: SharedString = ThemeTokens::badge_label(kind).into();
-                        let run = TextRun {
-                            len: text.len(),
-                            font: font_badge.clone(),
-                            color: badge_color,
-                            background_color: None,
-                            underline: None,
-                            strikethrough: None,
+                    // 2. Status dot for connections, monochrome icon for objects
+                    if let Some(status) = node.status {
+                        let color = match status {
+                            NodeStatus::Off => tokens.text_disabled,
+                            NodeStatus::Busy => tokens.warning,
+                            NodeStatus::On => tokens.success,
+                            NodeStatus::Error => tokens.danger,
                         };
-                        window
-                            .text_system()
-                            .shape_line(text, px(9.5), &[run], None)
-                    });
-                    let badge_tw: f32 = badge_line.width.into();
-                    let badge_tx = badge_x + ((BADGE_WIDTH - badge_tw) * 0.5).max(0.0);
-                    let badge_ty = badge_y + ((BADGE_HEIGHT - 10.5) * 0.5).max(0.0);
-                    let _ = badge_line.paint(
-                        point(px(badge_tx), px(badge_ty)),
-                        px(BADGE_HEIGHT),
-                        window,
-                        cx,
-                    );
+                        let mut dot = fill(square(icon_x + 3.0, 7.0), color);
+                        dot.corner_radii = Corners::all(px(3.5));
+                        window.paint_quad(dot);
+                    } else {
+                        let color = if is_selected {
+                            tokens.text_secondary
+                        } else {
+                            tokens.text_muted
+                        };
+                        paint_icon(kind_icon(kind), square(icon_x, KIND_SLOT_WIDTH), color, window);
+                    }
 
-                    // 3. Optional right-aligned detail text + primary label
-                    let right_edge = content_right - ROW_PAD_RIGHT;
+                    // 3. Trailing "more" button and detail, shown on demand only
+                    let mut right_edge = content_right - ROW_PAD_RIGHT;
+                    if is_hovered && kind == TreeNodeKind::Connection {
+                        right_edge -= MORE_WIDTH - 6.0;
+                        paint_icon(
+                            IconName::More,
+                            square(right_edge + 2.0, 13.0),
+                            tokens.text_secondary,
+                            window,
+                        );
+                        right_edge -= 4.0;
+                    }
                     let avail_total_w = (right_edge - label_x).max(0.0);
                     let mut label_avail_w = avail_total_w;
 
-                    if let Some(detail_text) = state.nodes[row].detail.clone()
+                    let show_detail = is_hovered || is_selected || node.loading;
+                    if show_detail
+                        && let Some(detail_text) = node.detail.clone()
                         && avail_total_w > MIN_LABEL_WIDTH + 24.0
                     {
                         let detail_max_w = ((avail_total_w - MIN_LABEL_WIDTH - 8.0)
-                            .min(avail_total_w * 0.42))
+                            .min(avail_total_w * 0.48))
                         .max(0.0);
                         if detail_max_w >= 16.0 {
                             let dkey = RowCacheKey {
@@ -657,7 +671,7 @@ impl Element for VirtualTreeElement {
                                 let shaped = shape_truncated_line(
                                     detail_text.as_ref(),
                                     px(tokens.text_xs),
-                                    font_mono.clone(),
+                                    font_sans.clone(),
                                     tokens.text_muted,
                                     detail_max_w,
                                     window,
@@ -674,13 +688,13 @@ impl Element for VirtualTreeElement {
                                 origin: point(px(detail_x), px(row_y)),
                                 size: size(px((right_edge - detail_x).max(0.0)), px(rh)),
                             };
-                            let detail_y =
-                                row_y + ((rh - tokens.text_xs) * 0.5 - 1.0).max(0.0);
                             window.with_content_mask(
-                                Some(ContentMask { bounds: detail_clip }),
+                                Some(ContentMask {
+                                    bounds: detail_clip,
+                                }),
                                 |window| {
                                     let _ = entry.line.paint(
-                                        point(px(detail_x), px(detail_y)),
+                                        point(px(detail_x), px(row_y)),
                                         px(rh),
                                         window,
                                         cx,
@@ -691,7 +705,7 @@ impl Element for VirtualTreeElement {
                         }
                     }
 
-                    // 4. Primary label
+                    // 4. Primary label, with the filter match highlighted
                     if label_avail_w > 2.0 {
                         let lkey = RowCacheKey {
                             row,
@@ -702,14 +716,12 @@ impl Element for VirtualTreeElement {
                             let label_text = state.nodes[row].label.clone();
                             let label_color = if is_selected {
                                 tokens.text_primary
-                            } else if kind == TreeNodeKind::Folder {
-                                tokens.text_secondary
                             } else {
-                                tokens.text_primary
+                                tokens.text_secondary
                             };
                             let shaped = shape_truncated_line(
                                 label_text.as_ref(),
-                                px(tokens.text_sm),
+                                px(tokens.text_md),
                                 font_sans.clone(),
                                 label_color,
                                 label_avail_w,
@@ -723,18 +735,39 @@ impl Element for VirtualTreeElement {
                                 },
                             );
                         }
+                        let matched = match_range(&state.nodes[row].label, &state.highlight);
                         if let Some(entry) = state.label_cache.get_mut(&lkey) {
                             entry.last_used_frame = frame_id;
                             let label_clip = Bounds {
                                 origin: point(px(label_x), px(row_y)),
                                 size: size(px(label_avail_w), px(rh)),
                             };
-                            let label_y = row_y + ((rh - tokens.text_sm) * 0.5 - 1.5).max(0.0);
                             window.with_content_mask(
                                 Some(ContentMask { bounds: label_clip }),
                                 |window| {
+                                    if let Some(range) = matched {
+                                        let from = entry.line.x_for_index(range.start);
+                                        let to = entry.line.x_for_index(range.end);
+                                        let mut mark = fill(
+                                            Bounds {
+                                                origin: point(
+                                                    px(label_x) + from,
+                                                    px(row_y + 5.0),
+                                                ),
+                                                size: size(to - from, px(rh - 10.0)),
+                                            },
+                                            hsla(
+                                                tokens.accent.h,
+                                                tokens.accent.s,
+                                                tokens.accent.l,
+                                                0.22,
+                                            ),
+                                        );
+                                        mark.corner_radii = Corners::all(px(2.0));
+                                        window.paint_quad(mark);
+                                    }
                                     let _ = entry.line.paint(
-                                        point(px(label_x), px(label_y)),
+                                        point(px(label_x), px(row_y)),
                                         px(rh),
                                         window,
                                         cx,
@@ -840,8 +873,9 @@ impl Element for VirtualTreeElement {
             let on_action = self.on_action.clone();
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |ev: &MouseDownEvent, phase, window, cx| {
+                let secondary = ev.button == MouseButton::Right;
                 if phase != DispatchPhase::Bubble
-                    || ev.button != MouseButton::Left
+                    || !(ev.button == MouseButton::Left || secondary)
                     || !hitbox.is_hovered(window)
                 {
                     return;
@@ -851,6 +885,15 @@ impl Element for VirtualTreeElement {
                 let click_count = ev.click_count;
 
                 let action = state.update(cx, |state, cx| {
+                    if secondary {
+                        let (row, _) = state.hit_test_row(pos)?;
+                        let id = state.nodes[row].id.clone();
+                        state.selected_id = Some(id.clone());
+                        cx.notify();
+                        window.refresh();
+                        return Some(TreeAction::ContextMenu { id, position: pos });
+                    }
+
                     if let Some(thumb) = state.thumb_rect()
                         && thumb.contains(&pos)
                     {
@@ -880,7 +923,12 @@ impl Element for VirtualTreeElement {
                         cx.notify();
                         window.refresh();
 
-                        if hit_chevron {
+                        if state.hit_more(row, pos) {
+                            Some(TreeAction::ContextMenu {
+                                id: node_id,
+                                position: pos,
+                            })
+                        } else if hit_chevron {
                             Some(TreeAction::ToggleExpand(node_id))
                         } else if click_count >= 2 {
                             Some(TreeAction::Activate(node_id))
@@ -936,6 +984,7 @@ mod tests {
                 expandable: i % 2 == 0,
                 expanded: false,
                 loading: false,
+                status: None,
             })
             .collect()
     }
@@ -950,13 +999,13 @@ mod tests {
     #[test]
     fn visible_range_slices_10k_nodes_in_o1_at_top_middle_and_bottom() {
         let mut state = VirtualTreeState::new();
-        state.viewport_bounds = viewport(0.0, 0.0, 280.0, 240.0); // exactly 10 rows tall
+        state.viewport_bounds = viewport(0.0, 0.0, 280.0, 260.0); // exactly 10 rows tall
         state.set_nodes(make_nodes(10_000));
 
         assert_eq!(state.len(), 10_000);
         assert!(!state.is_empty());
-        assert_eq!(state.total_height(), 240_000.0);
-        assert_eq!(state.max_scroll_y(), 239_760.0);
+        assert_eq!(state.total_height(), 260_000.0);
+        assert_eq!(state.max_scroll_y(), 259_740.0);
 
         // Top
         assert_eq!(state.visible_range(), 0..10);
@@ -1017,18 +1066,18 @@ mod tests {
     #[test]
     fn thumb_rect_proportions_and_visibility() {
         let mut state = VirtualTreeState::new();
-        state.viewport_bounds = viewport(10.0, 20.0, 280.0, 240.0);
+        state.viewport_bounds = viewport(10.0, 20.0, 280.0, 260.0);
 
         // Fits in viewport -> no scrollbar
         state.set_nodes(make_nodes(5));
         assert!(state.thumb_rect().is_none());
         assert!(state.scrollbar_track_rect().is_none());
 
-        // 20 rows (480px total) in 240px viewport -> thumb is 50% of track height
+        // 20 rows (520px total) in 260px viewport -> thumb is 50% of track height
         state.set_nodes(make_nodes(20));
         let top_thumb = state.thumb_rect().expect("scrollbar should be visible");
         assert_eq!(f32::from(top_thumb.origin.y), 20.0);
-        assert_eq!(f32::from(top_thumb.size.height), 120.0);
+        assert_eq!(f32::from(top_thumb.size.height), 130.0);
         assert_eq!(f32::from(top_thumb.origin.x), 10.0 + 280.0 - 10.0 + 2.0);
         assert_eq!(f32::from(top_thumb.size.width), 6.0);
 
@@ -1037,7 +1086,7 @@ mod tests {
         let bottom_thumb = state.thumb_rect().expect("scrollbar should be visible");
         assert_eq!(
             f32::from(bottom_thumb.origin.y) + f32::from(bottom_thumb.size.height),
-            20.0 + 240.0
+            20.0 + 260.0
         );
 
         // 10,000 rows -> thumb clamps to MIN_THUMB_HEIGHT
@@ -1053,26 +1102,26 @@ mod tests {
         state.set_nodes(make_nodes(10_000));
 
         // Row 0: depth 0, expandable = true.
-        // Chevron x is [10 + 8, 10 + 8 + 16) = [18, 34).
-        assert_eq!(state.hit_test_row(point(px(20.0), px(25.0))), Some((0, true)));
+        // Chevron x is [10 + 10, 10 + 10 + 14) = [20, 34).
+        assert_eq!(state.hit_test_row(point(px(22.0), px(25.0))), Some((0, true)));
         assert_eq!(state.hit_test_row(point(px(80.0), px(25.0))), Some((0, false)));
 
         // Row 1: depth 1, expandable = false -> chevron region still returns false
         let row1_chevron_x = 10.0 + ROW_PAD_LEFT + state.indent_width + 4.0;
         assert_eq!(
-            state.hit_test_row(point(px(row1_chevron_x), px(20.0 + 24.0 + 5.0))),
+            state.hit_test_row(point(px(row1_chevron_x), px(20.0 + 26.0 + 5.0))),
             Some((1, false))
         );
 
         // Row 2: depth 2, expandable = true -> chevron shifted by 2 * indent_width
         let row2_chevron_x = 10.0 + ROW_PAD_LEFT + 2.0 * state.indent_width + 4.0;
         assert_eq!(
-            state.hit_test_row(point(px(row2_chevron_x), px(20.0 + 48.0 + 5.0))),
+            state.hit_test_row(point(px(row2_chevron_x), px(20.0 + 52.0 + 5.0))),
             Some((2, true))
         );
         // Left of row 2 chevron is not chevron
         assert_eq!(
-            state.hit_test_row(point(px(20.0), px(20.0 + 48.0 + 5.0))),
+            state.hit_test_row(point(px(20.0), px(20.0 + 52.0 + 5.0))),
             Some((2, false))
         );
 
@@ -1090,6 +1139,27 @@ mod tests {
         assert_eq!(state.hit_test_row(point(px(5.0), px(25.0))), None);
         assert_eq!(state.hit_test_row(point(px(80.0), px(15.0))), None);
         assert_eq!(state.hit_test_row(point(px(80.0), px(265.0))), None);
+    }
+
+    #[test]
+    fn match_range_is_case_insensitive_and_keeps_byte_offsets() {
+        assert_eq!(match_range("Balance", "bal"), Some(0..3));
+        assert_eq!(match_range("données_ID", "id"), Some(9..11));
+        assert_eq!(match_range("balance", ""), None);
+        assert_eq!(match_range("balance", "zz"), None);
+    }
+
+    #[test]
+    fn only_connection_rows_have_a_more_button() {
+        let mut state = VirtualTreeState::new();
+        state.viewport_bounds = viewport(0.0, 0.0, 250.0, 260.0);
+        let mut nodes = make_nodes(2);
+        nodes[0].kind = TreeNodeKind::Connection;
+        state.set_nodes(nodes);
+        let at_right = point(px(230.0), px(10.0));
+        assert!(state.hit_more(0, at_right));
+        assert!(!state.hit_more(1, at_right));
+        assert!(!state.hit_more(0, point(px(60.0), px(10.0))));
     }
 
     #[test]

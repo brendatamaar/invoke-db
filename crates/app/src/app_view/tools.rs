@@ -2,7 +2,8 @@
 //! the shell.
 //!
 //! Each tool keeps its own pure state in its `*_ui` module; this file only
-//! routes actions and runtime events and issues `RuntimeCommand`s.
+//! routes actions and runtime events and issues `RuntimeCommand`s. ER, monitor
+//! and diff are workspace tabs; EXPLAIN is the "Plan" view of a query tab.
 
 use std::time::Duration;
 
@@ -16,7 +17,7 @@ use db_core::driver::DbEngine;
 use db_core::schema::ObjectKind;
 
 use crate::diff_ui::{
-    DiffEffect, DiffEndpointChoice, DiffViewAction, DiffViewState, render_diff_view,
+    DiffEffect, DiffEndpointChoice, DiffViewAction, render_diff_view,
 };
 use crate::editor_tab::{ExecutionPlan, RunScope, plan_execution};
 use crate::er_ui::{
@@ -24,37 +25,33 @@ use crate::er_ui::{
     render_er_view,
 };
 use crate::explain_ui::{
-    ExplainActionOutcome, ExplainViewAction, ExplainViewState, render_explain_view,
+    ExplainActionOutcome, ExplainViewAction, ExplainViewState,
 };
 use crate::monitor_ui::{MonitorAction, MonitorViewState, render_monitor_view};
 use crate::runtime::{RuntimeCommand, RuntimeEvent};
 use crate::schema_tree::{NodeTarget, parse_node_id};
 
-use super::{ActiveField, InvokeDbView, MainViewMode};
+use super::sidebar::split_node_id;
+use super::table_tab::TableSection;
+use super::workspace::{ResultsView, TabKind};
+use super::{ActiveField, InvokeDbView, typed_text};
 
 pub(super) struct ExplainSession {
     profile_id: String,
-    view: ExplainViewState,
+    pub view: ExplainViewState,
 }
 
 pub(super) struct ErSession {
-    profile_id: String,
-    view: ErViewState,
+    pub view: ErViewState,
     canvas: Entity<ErCanvasState>,
 }
 
 /// How often the auto-refresh timer checks whether a monitor refresh is due.
 const MONITOR_TICK: Duration = Duration::from_millis(500);
 
-/// State of the open Phase 7 tool views.
+/// Bookkeeping shared by the tool views.
 #[derive(Default)]
 pub(super) struct ToolViews {
-    explain: Option<ExplainSession>,
-    diff: Option<DiffViewState>,
-    er: Option<ErSession>,
-    monitor: Option<MonitorViewState>,
-    /// Bumped per opened monitor so the previous refresh timer stops.
-    monitor_generation: u64,
     next_request_id: u64,
 }
 
@@ -65,27 +62,19 @@ impl ToolViews {
     }
 }
 
-fn tool_container(content: AnyElement) -> AnyElement {
-    div()
-        .flex()
-        .flex_col()
-        .flex_1()
-        .min_w(px(0.0))
-        .min_h(px(0.0))
-        .h_full()
-        .child(content)
-        .into_any_element()
-}
-
 impl InvokeDbView {
-    /// The active profile, only when it is connected.
-    fn connected_active_profile(&mut self) -> Option<(String, DbEngine)> {
-        let found = self
-            .active_profile()
-            .filter(|rt| rt.is_connected() && !rt.connecting)
-            .map(|rt| (rt.profile.id.clone(), rt.profile.config.engine));
+    /// `profile_id` (or the context connection), only when it is connected.
+    fn connected_profile(&mut self, profile_id: Option<String>) -> Option<(String, DbEngine)> {
+        let found = profile_id
+            .or_else(|| self.context_profile_id())
+            .and_then(|id| {
+                self.profiles
+                    .iter()
+                    .find(|p| p.profile.id == id && p.is_connected() && !p.connecting)
+                    .map(|rt| (id.clone(), rt.profile.config.engine))
+            });
         if found.is_none() {
-            self.status_message = "Connect a profile first".into();
+            self.notice = "Cannot open: connect a database first".into();
         }
         found
     }
@@ -100,7 +89,7 @@ impl InvokeDbView {
             profile_id: profile_id.to_string(),
             schema: schema.to_string(),
         });
-        self.status_message = format!("Loading tables for schema '{schema}'...");
+        self.notice = format!("Loading tables for schema '{schema}'...");
     }
 
     // ---------------------------------------------------------------- EXPLAIN
@@ -136,33 +125,45 @@ impl InvokeDbView {
                 .find(|p| p.profile.id == pid && p.is_connected() && !p.connecting)
                 .map(|p| (pid.clone(), p.profile.config.engine))
         }) else {
-            self.status_message = "Bind this SQL tab to a connected profile to use EXPLAIN".into();
+            self.notice = "Bind this SQL tab to a connected profile to use EXPLAIN".into();
             cx.notify();
             return;
         };
         let Some(statement) = self.editor_statement_for_explain(cx) else {
-            self.status_message = "No SQL statement to explain".into();
+            self.notice = "No SQL statement to explain".into();
             cx.notify();
             return;
         };
 
+        let Some(tab_id) = self.active_tab_id() else {
+            return;
+        };
         let mut view = ExplainViewState::new(engine);
         let request_id = self.tools.next_request_id();
         match view.begin_command(&statement, request_id, &profile_id) {
             Ok(command) => {
                 let _ = self.runtime.try_send(command);
-                self.status_message = "Running EXPLAIN...".into();
             }
-            Err(error) => self.status_message = error,
+            Err(error) => self.notice = error,
         }
-        self.tools.explain = Some(ExplainSession { profile_id, view });
-        self.main_mode = MainViewMode::Explain;
+        if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+            extras.explain = Some(ExplainSession { profile_id, view });
+            extras.results_view = ResultsView::Plan;
+        }
         cx.notify();
     }
 
-    fn handle_explain_action(&mut self, action: ExplainViewAction, cx: &mut Context<Self>) {
+    pub(super) fn handle_explain_action(
+        &mut self,
+        tab_id: u64,
+        action: ExplainViewAction,
+        cx: &mut Context<Self>,
+    ) {
         let request_id = self.tools.next_request_id();
-        let Some(session) = self.tools.explain.as_mut() else {
+        let Some(extras) = self.tab_extras.get_mut(&tab_id) else {
+            return;
+        };
+        let Some(session) = extras.explain.as_mut() else {
             return;
         };
         match session.view.apply_action(action) {
@@ -171,15 +172,14 @@ impl InvokeDbView {
                 match session.view.rerun_command(request_id, &session.profile_id) {
                     Some(Ok(command)) => {
                         let _ = self.runtime.try_send(command);
-                        self.status_message = "Running EXPLAIN...".into();
                     }
-                    Some(Err(error)) => self.status_message = error,
-                    None => self.status_message = "Nothing to explain yet".into(),
+                    Some(Err(error)) => self.notice = error,
+                    None => self.notice = "Nothing to explain yet".into(),
                 }
             }
             ExplainActionOutcome::CloseRequested => {
-                self.tools.explain = None;
-                self.main_mode = MainViewMode::SqlEditor;
+                extras.explain = None;
+                extras.results_view = ResultsView::Results;
             }
         }
         cx.notify();
@@ -188,8 +188,20 @@ impl InvokeDbView {
     // ------------------------------------------------------------ Schema diff
 
     pub(super) fn open_schema_diff(&mut self, cx: &mut Context<Self>) {
-        self.tools.diff.get_or_insert_with(DiffViewState::new);
-        self.main_mode = MainViewMode::SchemaDiff;
+        let existing = self.editor_tabs.iter().position(|tab| {
+            matches!(self.tab_kinds.get(&tab.core.id.0), Some(TabKind::Diff(_)))
+        });
+        match existing {
+            Some(index) => self.activate_tab(index),
+            None => {
+                self.push_tab(
+                    "Schema diff".into(),
+                    None,
+                    Some(TabKind::Diff(Box::default())),
+                    cx,
+                );
+            }
+        }
         cx.notify();
     }
 
@@ -217,8 +229,13 @@ impl InvokeDbView {
             .collect()
     }
 
-    fn handle_diff_action(&mut self, action: DiffViewAction, cx: &mut Context<Self>) {
-        let Some(diff) = self.tools.diff.as_mut() else {
+    fn handle_diff_action(
+        &mut self,
+        tab_id: u64,
+        action: DiffViewAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(TabKind::Diff(diff)) = self.tab_kinds.get_mut(&tab_id) else {
             return;
         };
         match diff.apply(action) {
@@ -244,11 +261,12 @@ impl InvokeDbView {
                     });
                 }
                 self.sync_editor_schema_caches(cx);
-                self.status_message = "Migration SQL opened — review before running".into();
+                self.notice = "Migration SQL opened. Review it before running.".into();
             }
             DiffEffect::Close => {
-                self.tools.diff = None;
-                self.main_mode = MainViewMode::SqlEditor;
+                if let Some(index) = self.tab_index(tab_id) {
+                    self.close_editor_tab(index, cx);
+                }
             }
         }
         cx.notify();
@@ -256,14 +274,16 @@ impl InvokeDbView {
 
     // ------------------------------------------------------------- ER diagram
 
-    /// Schema the ER button targets: the selected tree node's, else `public`,
-    /// else the first known schema.
-    fn er_target_schema(&self, cx: &Context<Self>) -> Option<String> {
+    /// Schema an ER diagram targets without an explicit one: the selected tree
+    /// node's, else `public`, else the first known schema.
+    fn er_target_schema(&self, profile_id: &str, cx: &Context<Self>) -> Option<String> {
         let selected = self
             .tree_state
             .read(cx)
             .selected_id()
-            .and_then(|id| parse_node_id(id));
+            .and_then(|id| split_node_id(id))
+            .filter(|(owner, _)| *owner == profile_id)
+            .and_then(|(_, node)| node.and_then(parse_node_id));
         match selected {
             Some(
                 NodeTarget::Schema { schema, .. }
@@ -272,7 +292,7 @@ impl InvokeDbView {
                 | NodeTarget::Column { schema, .. },
             ) => Some(schema),
             _ => {
-                let rt = self.active_profile()?;
+                let rt = self.profiles.iter().find(|p| p.profile.id == profile_id)?;
                 let names: Vec<&str> = rt
                     .schema_cache
                     .list_databases()
@@ -289,46 +309,65 @@ impl InvokeDbView {
         }
     }
 
-    pub(super) fn open_er_diagram(&mut self, cx: &mut Context<Self>) {
-        let Some((profile_id, _)) = self.connected_active_profile() else {
+    pub(super) fn open_er_diagram(
+        &mut self,
+        profile_id: Option<String>,
+        schema: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((profile_id, _)) = self.connected_profile(profile_id) else {
             cx.notify();
             return;
         };
-        let Some(schema) = self.er_target_schema(cx) else {
-            self.status_message = "No schema loaded yet".into();
+        let Some(schema) = schema.or_else(|| self.er_target_schema(&profile_id, cx)) else {
+            self.notice = "Cannot open ER diagram: no schema found".into();
             cx.notify();
             return;
         };
-        self.main_mode = MainViewMode::ErDiagram;
-        let same = self
-            .tools
-            .er
-            .as_ref()
-            .is_some_and(|er| er.profile_id == profile_id && er.view.schema == schema);
-        if !same {
-            let canvas = cx.new(|_| ErCanvasState::new());
-            self.tools.er = Some(ErSession {
-                profile_id: profile_id.clone(),
+        let existing = self.editor_tabs.iter().position(|tab| {
+            tab.core.profile_id.as_deref() == Some(profile_id.as_str())
+                && matches!(
+                    self.tab_kinds.get(&tab.core.id.0),
+                    Some(TabKind::Er(er)) if er.view.schema == schema
+                )
+        });
+        if let Some(index) = existing {
+            self.activate_tab(index);
+            cx.notify();
+            return;
+        }
+        let canvas = cx.new(|_| ErCanvasState::new());
+        let tab_id = self.push_tab(
+            format!("ER · {schema}"),
+            Some(profile_id.clone()),
+            Some(TabKind::Er(ErSession {
                 view: ErViewState::new(schema.clone()),
                 canvas,
-            });
-            self.rebuild_er(cx);
-            let loaded = self
-                .profiles
-                .iter()
-                .any(|p| p.profile.id == profile_id && p.loaded_schemas.contains(&schema));
-            if !loaded {
-                self.request_schema_tables(&profile_id, &schema);
-            }
+            })),
+            cx,
+        );
+        self.rebuild_er(tab_id, cx);
+        let loaded = self
+            .profiles
+            .iter()
+            .any(|p| p.profile.id == profile_id && p.loaded_schemas.contains(&schema));
+        if !loaded {
+            self.request_schema_tables(&profile_id, &schema);
         }
         cx.notify();
     }
 
-    fn rebuild_er(&mut self, cx: &mut Context<Self>) {
-        let Some(er) = self.tools.er.as_mut() else {
+    fn rebuild_er(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(profile_id) = self
+            .tab_index(tab_id)
+            .and_then(|i| self.editor_tabs[i].core.profile_id.clone())
+        else {
             return;
         };
-        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == er.profile_id) else {
+        let Some(TabKind::Er(er)) = self.tab_kinds.get_mut(&tab_id) else {
+            return;
+        };
+        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id) else {
             return;
         };
         let loaded = rt.loaded_schemas.contains(&er.view.schema);
@@ -341,6 +380,7 @@ impl InvokeDbView {
 
     fn handle_er_action(
         &mut self,
+        tab_id: u64,
         action: ErViewAction,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -348,10 +388,16 @@ impl InvokeDbView {
         if action != ErViewAction::FocusFilter && self.active_field == ActiveField::ErFilter {
             self.active_field = ActiveField::None;
         }
-        let Some(er) = self.tools.er.as_mut() else {
+        let Some(profile_id) = self
+            .tab_index(tab_id)
+            .and_then(|i| self.editor_tabs[i].core.profile_id.clone())
+        else {
             return;
         };
-        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == er.profile_id) else {
+        let Some(TabKind::Er(er)) = self.tab_kinds.get_mut(&tab_id) else {
+            return;
+        };
+        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id) else {
             return;
         };
         let canvas = er.canvas.clone();
@@ -360,7 +406,6 @@ impl InvokeDbView {
             cx.notify();
             effect
         });
-        let profile_id = er.profile_id.clone();
         match effect {
             ErViewEffect::None => {}
             ErViewEffect::FocusFilter => {
@@ -377,7 +422,7 @@ impl InvokeDbView {
                     .find(|p| p.profile.id == profile_id)
                     .and_then(|p| p.schema_cache.get_table(&schema, &table))
                     .map_or(ObjectKind::Table, |t| t.kind);
-                self.open_ddl(&profile_id, schema, table, kind, cx);
+                self.open_object(&profile_id, &schema, &table, kind, TableSection::Data, cx);
             }
         }
         cx.notify();
@@ -398,9 +443,13 @@ impl InvokeDbView {
         } else if mods.control || mods.alt || mods.platform {
             None
         } else {
-            event.keystroke.key_char.clone()
+            typed_text(&event.keystroke)
         };
-        let Some(er) = self.tools.er.as_mut() else {
+        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
+            return;
+        };
+        let (tab_id, profile_id) = (tab.core.id.0, tab.core.profile_id.clone());
+        let Some(TabKind::Er(er)) = self.tab_kinds.get_mut(&tab_id) else {
             return;
         };
         if key == "backspace" {
@@ -418,7 +467,11 @@ impl InvokeDbView {
             }
             er.view.filter_insert(&clean);
         }
-        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == er.profile_id) else {
+        let Some(rt) = self
+            .profiles
+            .iter()
+            .find(|p| Some(&p.profile.id) == profile_id.as_ref())
+        else {
             return;
         };
         let canvas = er.canvas.clone();
@@ -436,37 +489,57 @@ impl InvokeDbView {
         u64::try_from(self.app_start.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub(super) fn open_monitor(&mut self, cx: &mut Context<Self>) {
-        let Some((profile_id, engine)) = self.connected_active_profile() else {
+    pub(super) fn open_monitor(&mut self, profile_id: Option<String>, cx: &mut Context<Self>) {
+        let Some((profile_id, engine)) = self.connected_profile(profile_id) else {
             cx.notify();
             return;
         };
-        self.main_mode = MainViewMode::Monitor;
-        let same = self
-            .tools
-            .monitor
-            .as_ref()
-            .is_some_and(|m| m.profile_id == profile_id);
-        if !same {
-            self.tools.monitor = Some(MonitorViewState::new(profile_id, engine));
-            self.tools.monitor_generation += 1;
-            self.spawn_monitor_timer(self.tools.monitor_generation, cx);
-        }
-        self.tick_monitor();
+        let existing = self.editor_tabs.iter().position(|tab| {
+            tab.core.profile_id.as_deref() == Some(profile_id.as_str())
+                && matches!(
+                    self.tab_kinds.get(&tab.core.id.0),
+                    Some(TabKind::Monitor(_))
+                )
+        });
+        let tab_id = match existing {
+            Some(index) => {
+                self.activate_tab(index);
+                self.editor_tabs[index].core.id.0
+            }
+            None => {
+                let name = self
+                    .profiles
+                    .iter()
+                    .find(|p| p.profile.id == profile_id)
+                    .map_or_else(String::new, |p| p.profile.name.clone());
+                let tab_id = self.push_tab(
+                    format!("Monitor · {name}"),
+                    Some(profile_id.clone()),
+                    Some(TabKind::Monitor(Box::new(MonitorViewState::new(
+                        profile_id, engine,
+                    )))),
+                    cx,
+                );
+                self.spawn_monitor_timer(tab_id, cx);
+                tab_id
+            }
+        };
+        self.tick_monitor(tab_id);
         cx.notify();
     }
 
-    /// Runs only while a monitor is open, so an idle app has no timer.
-    fn spawn_monitor_timer(&self, generation: u64, cx: &mut Context<Self>) {
+    /// Runs only while the monitor tab exists, so an idle app has no timer.
+    /// Tab ids are never reused.
+    fn spawn_monitor_timer(&self, tab_id: u64, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(MONITOR_TICK).await;
                 let alive = this.update(cx, |view, cx| {
-                    if view.tools.monitor.is_none() || view.tools.monitor_generation != generation {
+                    if !matches!(view.tab_kinds.get(&tab_id), Some(TabKind::Monitor(_))) {
                         return false;
                     }
-                    if view.main_mode == MainViewMode::Monitor {
-                        view.tick_monitor();
+                    if view.active_tab_id() == Some(tab_id) {
+                        view.tick_monitor(tab_id);
                         cx.notify();
                     }
                     true
@@ -480,10 +553,10 @@ impl InvokeDbView {
     }
 
     /// Send a refresh when one is due.
-    fn tick_monitor(&mut self) {
+    fn tick_monitor(&mut self, tab_id: u64) {
         let now_ms = self.monitor_now_ms();
         let request_id = self.tools.next_request_id();
-        if let Some(monitor) = self.tools.monitor.as_mut()
+        if let Some(TabKind::Monitor(monitor)) = self.tab_kinds.get_mut(&tab_id)
             && monitor.refresh_due(now_ms)
             && let Some(command) = monitor.request_refresh(request_id)
         {
@@ -491,13 +564,14 @@ impl InvokeDbView {
         }
     }
 
-    fn handle_monitor_action(&mut self, action: MonitorAction, cx: &mut Context<Self>) {
-        let ToolViews {
-            monitor,
-            next_request_id,
-            ..
-        } = &mut self.tools;
-        let Some(monitor) = monitor.as_mut() else {
+    fn handle_monitor_action(
+        &mut self,
+        tab_id: u64,
+        action: MonitorAction,
+        cx: &mut Context<Self>,
+    ) {
+        let next_request_id = &mut self.tools.next_request_id;
+        let Some(TabKind::Monitor(monitor)) = self.tab_kinds.get_mut(&tab_id) else {
             return;
         };
         let command = monitor.handle_action(action, || {
@@ -510,24 +584,21 @@ impl InvokeDbView {
         cx.notify();
     }
 
-    fn close_monitor(&mut self, cx: &mut Context<Self>) {
-        self.tools.monitor = None;
-        if self.active_field == ActiveField::MonitorFilter {
-            self.active_field = ActiveField::None;
-        }
-        self.main_mode = MainViewMode::SqlEditor;
-        cx.notify();
-    }
-
     pub(super) fn monitor_filter_mut(&mut self) -> Option<&mut String> {
-        self.tools.monitor.as_mut().map(|m| &mut m.filter)
+        let tab_id = self.active_tab_id()?;
+        match self.tab_kinds.get_mut(&tab_id) {
+            Some(TabKind::Monitor(monitor)) => Some(&mut monitor.filter),
+            _ => None,
+        }
     }
 
     // ---------------------------------------------------------- Runtime events
 
     pub(super) fn on_tool_query_event(&mut self, event: RuntimeEvent) {
-        if let Some(session) = self.tools.explain.as_mut() {
-            session.view.apply_runtime_event(&event);
+        for extras in self.tab_extras.values_mut() {
+            if let Some(session) = extras.explain.as_mut() {
+                session.view.apply_runtime_event(&event);
+            }
         }
         let RuntimeEvent::ToolQueryResult {
             request_id,
@@ -539,12 +610,11 @@ impl InvokeDbView {
             return;
         };
         let now_ms = self.monitor_now_ms();
-        let ToolViews {
-            monitor,
-            next_request_id,
-            ..
-        } = &mut self.tools;
-        let Some(monitor) = monitor.as_mut() else {
+        let next_request_id = &mut self.tools.next_request_id;
+        let Some(monitor) = self.tab_kinds.values_mut().find_map(|kind| match kind {
+            TabKind::Monitor(monitor) if monitor.owns_request(request_id) => Some(monitor),
+            _ => None,
+        }) else {
             return;
         };
         let follow_up =
@@ -565,9 +635,12 @@ impl InvokeDbView {
             tables,
             elapsed_ms,
         } = event
-            && let Some(diff) = self.tools.diff.as_mut()
         {
-            diff.on_tables_loaded(profile_id, schema, tables, *elapsed_ms);
+            for kind in self.tab_kinds.values_mut() {
+                if let TabKind::Diff(diff) = kind {
+                    diff.on_tables_loaded(profile_id, schema, tables, *elapsed_ms);
+                }
+            }
         }
     }
 
@@ -577,85 +650,74 @@ impl InvokeDbView {
         schema: &str,
         cx: &mut Context<Self>,
     ) {
-        if self
-            .tools
-            .er
-            .as_ref()
-            .is_some_and(|er| er.profile_id == profile_id && er.view.schema == schema)
-        {
-            self.rebuild_er(cx);
+        let diagrams: Vec<u64> = self
+            .editor_tabs
+            .iter()
+            .filter(|tab| tab.core.profile_id.as_deref() == Some(profile_id))
+            .map(|tab| tab.core.id.0)
+            .filter(|id| {
+                matches!(
+                    self.tab_kinds.get(id),
+                    Some(TabKind::Er(er)) if er.view.schema == schema
+                )
+            })
+            .collect();
+        for tab_id in diagrams {
+            self.rebuild_er(tab_id, cx);
         }
     }
 
     pub(super) fn tools_on_metadata_error(&mut self, profile_id: &str, error: &str) {
-        if let Some(diff) = self.tools.diff.as_mut() {
-            diff.on_load_error(profile_id, error);
+        for kind in self.tab_kinds.values_mut() {
+            if let TabKind::Diff(diff) = kind {
+                diff.on_load_error(profile_id, error);
+            }
         }
     }
 
     /// Drop every tool view bound to a profile that went away.
     pub(super) fn close_tool_views_for(&mut self, profile_id: &str) {
-        if self
-            .tools
-            .explain
-            .as_ref()
-            .is_some_and(|s| s.profile_id == profile_id)
-        {
-            self.tools.explain = None;
+        for extras in self.tab_extras.values_mut() {
+            if extras
+                .explain
+                .as_ref()
+                .is_some_and(|s| s.profile_id == profile_id)
+            {
+                extras.explain = None;
+                extras.results_view = ResultsView::Results;
+            }
         }
-        if self
-            .tools
-            .er
-            .as_ref()
-            .is_some_and(|s| s.profile_id == profile_id)
-        {
-            self.tools.er = None;
-        }
-        let diff_uses_profile = self.tools.diff.as_ref().is_some_and(|d| {
-            [&d.source, &d.target].iter().any(|side| {
-                side.endpoint
-                    .as_ref()
-                    .is_some_and(|e| e.profile_id == profile_id)
+        let doomed: Vec<u64> = self
+            .editor_tabs
+            .iter()
+            .filter(|tab| {
+                let bound = tab.core.profile_id.as_deref() == Some(profile_id);
+                match self.tab_kinds.get(&tab.core.id.0) {
+                    Some(TabKind::Er(_) | TabKind::Monitor(_)) => bound,
+                    Some(TabKind::Diff(diff)) => [&diff.source, &diff.target].iter().any(|side| {
+                        side.endpoint
+                            .as_ref()
+                            .is_some_and(|e| e.profile_id == profile_id)
+                    }),
+                    Some(TabKind::Table(_)) | None => false,
+                }
             })
-        });
-        if diff_uses_profile {
-            self.tools.diff = None;
-        }
-        if self
-            .tools
-            .monitor
-            .as_ref()
-            .is_some_and(|m| m.profile_id == profile_id)
-        {
-            self.tools.monitor = None;
-        }
-        let orphaned = match self.main_mode {
-            MainViewMode::Explain => self.tools.explain.is_none(),
-            MainViewMode::Monitor => self.tools.monitor.is_none(),
-            MainViewMode::SchemaDiff => self.tools.diff.is_none(),
-            MainViewMode::ErDiagram => self.tools.er.is_none(),
-            MainViewMode::SqlEditor | MainViewMode::DdlViewer => false,
-        };
-        if orphaned {
-            self.main_mode = MainViewMode::SqlEditor;
+            .map(|tab| tab.core.id.0)
+            .collect();
+        for tab_id in doomed {
+            if let Some(index) = self.tab_index(tab_id) {
+                self.remove_tab_at(index);
+            }
         }
     }
 
     // --------------------------------------------------------------- Rendering
 
-    /// The active tool view, or `None` when the main area shows editor / DDL.
-    pub(super) fn render_tool_view(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// Body of an ER, monitor or diff tab.
+    pub(super) fn render_tool_tab(&self, tab_id: u64, cx: &mut Context<Self>) -> AnyElement {
         let view = cx.entity().clone();
-        let content = match self.main_mode {
-            MainViewMode::SqlEditor | MainViewMode::DdlViewer => return None,
-            MainViewMode::Explain => {
-                let session = self.tools.explain.as_ref()?;
-                render_explain_view(&session.view, &self.tokens, move |action, _window, cx| {
-                    view.update(cx, |this, cx| this.handle_explain_action(action, cx));
-                })
-            }
-            MainViewMode::Monitor => {
-                let monitor = self.tools.monitor.as_ref()?;
+        let content = match self.tab_kinds.get(&tab_id) {
+            Some(TabKind::Monitor(monitor)) => {
                 let filter = div()
                     .w(px(220.0))
                     .child(self.render_input_field(
@@ -668,59 +730,43 @@ impl InvokeDbView {
                         cx,
                     ))
                     .into_any_element();
-                let close =
-                    div()
-                        .flex()
-                        .flex_row()
-                        .justify_end()
-                        .p(px(4.0))
-                        .child(self.render_button(
-                            "btn-close-monitor",
-                            "Close monitor",
-                            self.tokens.bg_surface_elevated,
-                            self.tokens.bg_hover,
-                            self.tokens.text_secondary,
-                            |this, _window, cx| this.close_monitor(cx),
-                            cx,
-                        ));
-                let body = render_monitor_view(
+                render_monitor_view(
                     monitor,
                     self.monitor_now_ms(),
                     Some(filter),
                     &self.tokens,
                     move |action, _window, cx| {
-                        view.update(cx, |this, cx| this.handle_monitor_action(action, cx));
-                    },
-                );
-                div()
-                    .flex()
-                    .flex_col()
-                    .size_full()
-                    .child(close)
-                    .child(div().flex().flex_col().flex_1().min_h(px(0.0)).child(body))
-                    .into_any_element()
-            }
-            MainViewMode::SchemaDiff => {
-                let diff = self.tools.diff.as_ref()?;
-                let choices = self.diff_endpoint_choices();
-                render_diff_view(diff, &choices, &self.tokens, move |action, _window, cx| {
-                    view.update(cx, |this, cx| this.handle_diff_action(action, cx));
-                })
-            }
-            MainViewMode::ErDiagram => {
-                let er = self.tools.er.as_ref()?;
-                render_er_view(
-                    &er.view,
-                    &er.canvas,
-                    self.active_field == ActiveField::ErFilter,
-                    &self.tokens,
-                    cx,
-                    move |action, window, cx| {
-                        view.update(cx, |this, cx| this.handle_er_action(action, window, cx));
+                        view.update(cx, |this, cx| {
+                            this.handle_monitor_action(tab_id, action, cx);
+                        });
                     },
                 )
             }
+            Some(TabKind::Diff(diff)) => {
+                let choices = self.diff_endpoint_choices();
+                render_diff_view(diff, &choices, &self.tokens, move |action, _window, cx| {
+                    view.update(cx, |this, cx| this.handle_diff_action(tab_id, action, cx));
+                })
+            }
+            Some(TabKind::Er(er)) => render_er_view(
+                &er.view,
+                &er.canvas,
+                self.active_field == ActiveField::ErFilter,
+                &self.tokens,
+                cx,
+                move |action, window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.handle_er_action(tab_id, action, window, cx);
+                    });
+                },
+            ),
+            Some(TabKind::Table(_)) | None => div().into_any_element(),
         };
-        Some(tool_container(content))
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .child(content)
+            .into_any_element()
     }
 }

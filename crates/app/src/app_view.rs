@@ -1,4 +1,8 @@
-//! Linear-inspired, mouse-first GPUI desktop shell for Invoke DB (Phase 0 & Phase 1).
+//! Desktop shell for Invoke DB: state, runtime events and input routing.
+//!
+//! The visuals live in the child modules: `chrome` (top and status bars),
+//! `sidebar` (the connection tree), `workspace` and `table_tab` (tabs), `menu`,
+//! `palette`. User actions are data in `commands`.
 //!
 //! Hard cold-start discipline (`< 300 ms`):
 //! - Zero blocking I/O in [`InvokeDbView::new`] or the first `render()` pass.
@@ -6,44 +10,40 @@
 //!   that records `cold_start_ms`, steps profiles with `Q3` `ProfileInput::AppStart`,
 //!   and dispatches `RuntimeCommand::LoadProfiles` asynchronously to the Tokio thread.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use db_core::connection::{ConnOwner, ProfileEffect, ProfileInput, ProfileState, SessionId};
+use db_core::connection::{ConnOwner, ProfileEffect, ProfileInput, SessionId};
 use db_core::driver::{DbEngine, NamedParam, SslMode};
 use db_core::export::ExportSource;
-use db_core::schema::{DatabaseInfo, ObjectKind, SchemaCache, TablePrivileges};
+use db_core::schema::{DatabaseInfo, SchemaCache};
 use db_core::session::{
     SessionCore, SessionInput, SessionMode, SessionState, step as session_step,
 };
 use gpui::{
-    App, AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
+    AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
     ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use ui_kit::{
-    CompletionKey, GridAction, SqlEditorAction, SqlEditorElement, SqlEditorState, ThemeTokens,
-    TreeAction, VirtualGridElement, VirtualGridState, VirtualTreeElement, VirtualTreeState, theme,
+    ButtonVariant, CompletionKey, GridAction, Icon, IconName, SqlEditorAction, SqlEditorState,
+    ThemeTokens, VirtualGridState, VirtualTreeState, icon_button, theme,
 };
 
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::editor_tab::{
-    ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction,
-    ExecutionDispatch, QueryResultTab, ResultTabStatus, RunScope, SchemaCacheCatalog,
-    SqlFileBindings, render_autocomplete_popup, render_connection_picker_banner,
-    render_editor_toolbar, render_unsafe_dml_dialog,
+    EditorTab, EditorTabCore, EditorTabId, ExecutionDispatch, QueryResultTab, ResultTabStatus,
+    RunScope, SchemaCacheCatalog, SqlFileBindings,
 };
 use crate::export_ui::{
     ExportDialogAction, ExportDialogState, default_database_for_engine, default_port_for_engine,
-    default_username_for_engine, engine_label, engine_short_badge, render_engine_switcher,
-    render_export_modal,
+    default_username_for_engine, engine_label, render_engine_switcher, render_export_modal,
 };
 use crate::grid_panel::{
     EditableTableTarget, GridEditController, GridPanelState, GridPanelToolbarAction,
-    ValueViewerState, build_fk_navigation_query, extract_fk_column_hints, render_grid_toolbar,
-    render_review_sql_modal, render_rls_error_banner, render_value_viewer_panel,
+    ValueViewerState, build_fk_navigation_query, extract_fk_column_hints,
 };
 use crate::history::{
     CloseTabOutcome, CloseTabPromptState, QueryHistory, cancel_close_prompt,
@@ -51,16 +51,13 @@ use crate::history::{
     render_history_panel, request_close_tab,
 };
 use crate::param_ui::{
-    HistoryParamValues, ParamContext, ParamFieldId, ParamFormAction, render_param_form,
+    HistoryParamValues, ParamContext, ParamFieldId, ParamFormAction,
 };
 use crate::profiles::{
     ConnectionProfile, PasswordPolicy, ProfileRuntimeState, ProfileStore, generate_profile_id,
 };
 use crate::runtime::{AppRuntimeHandle, RuntimeCommand, RuntimeEvent};
-use crate::schema_tree::{
-    FolderKind, NodeTarget, build_schema_tree, database_node_id, folder_node_id, parse_node_id,
-    schema_node_id,
-};
+use crate::schema_tree::{FolderKind, database_node_id, folder_node_id, schema_node_id};
 use crate::ssh_ui::{
     AgentStatus, HostKeyModalAction, HostKeyModalState, HostKeyUiRequest, SshField, SshFormAction,
     SshProfileFormState, SshSecretPromptAction, SshSecretPromptState, q3_receive_host_key,
@@ -68,10 +65,22 @@ use crate::ssh_ui::{
 };
 use db_transport::ssh::HostKeyVerdict;
 
+mod chrome;
+mod commands;
 mod data_tools;
+mod menu;
+mod palette;
+mod sidebar;
+mod table_tab;
 mod tools;
+mod workspace;
+use chrome::Toast;
+use commands::UiCommand;
 use data_tools::{DataTools, JobKind};
-use tools::ToolViews;
+use menu::MenuState;
+use palette::PaletteState;
+use tools::{ExplainSession, ToolViews};
+use workspace::{ResultsView, TabKind};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveField {
@@ -100,6 +109,8 @@ enum ActiveField {
     ErFilter,
     /// Session filter of the monitor (Phase 7).
     MonitorFilter,
+    /// `WHERE` condition of the active table tab.
+    TableFilter,
 }
 
 /// Phase 3 per-tab state pairing 90 fps `VirtualGridState`, `Q2` `GridPanelState`,
@@ -112,6 +123,10 @@ struct TabExtras {
     last_table_hint: Option<(String, String)>,
     /// Parameters of the last run, needed to reload a result after a commit.
     last_params: Vec<NamedParam>,
+    /// Section of the results panel being shown.
+    results_view: ResultsView,
+    /// EXPLAIN of this tab, shown as the "Plan" section.
+    explain: Option<ExplainSession>,
 }
 
 impl TabExtras {
@@ -133,6 +148,8 @@ impl TabExtras {
             bound_result_tab_id: None,
             last_table_hint: None,
             last_params: Vec::new(),
+            results_view: ResultsView::default(),
+            explain: None,
         }
     }
 
@@ -214,16 +231,6 @@ fn is_plain_select(sql: &str) -> bool {
         .iter()
         .find(|t| !t.kind.is_trivia())
         .is_some_and(|t| t.is_keyword("SELECT"))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MainViewMode {
-    SqlEditor,
-    DdlViewer,
-    Explain,
-    SchemaDiff,
-    ErDiagram,
-    Monitor,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,18 +336,6 @@ struct PasswordPromptState {
     password: String,
 }
 
-#[derive(Debug, Clone)]
-struct DdlViewerState {
-    profile_id: String,
-    schema: String,
-    object_name: String,
-    kind: ObjectKind,
-    ddl: Option<String>,
-    loading: bool,
-    error: Option<String>,
-    elapsed_ms: Option<f64>,
-}
-
 fn next_ssl_mode(mode: SslMode) -> SslMode {
     match mode {
         SslMode::Disable => SslMode::Prefer,
@@ -361,14 +356,14 @@ fn ssl_mode_label(mode: SslMode) -> &'static str {
     }
 }
 
-fn object_kind_badge(kind: ObjectKind) -> &'static str {
-    match kind {
-        ObjectKind::Table => "TABLE",
-        ObjectKind::View => "VIEW",
-        ObjectKind::MaterializedView => "MATVIEW",
-        ObjectKind::Function => "FUNCTION",
-        ObjectKind::Procedure => "PROCEDURE",
-    }
+/// Text a key press types into a field drawn by the app itself.
+///
+/// GPUI on Windows reports the space bar without a `key_char`.
+fn typed_text(keystroke: &gpui::Keystroke) -> Option<String> {
+    keystroke
+        .key_char
+        .clone()
+        .or_else(|| (keystroke.key == "space").then(|| " ".to_string()))
 }
 
 /// Root GPUI view for Invoke DB.
@@ -391,9 +386,9 @@ pub struct InvokeDbView {
     tree_state: Entity<VirtualTreeState>,
 
     active_field: ActiveField,
+    field_all_selected: bool,
     profile_form: Option<ProfileFormState>,
     password_prompt: Option<PasswordPromptState>,
-    ddl_viewer: Option<DdlViewerState>,
     /// Pending mandatory host-key modals (front = shown). Phase 5.
     host_key_modals: VecDeque<HostKeyModalState>,
     /// Pending SSH password / passphrase prompts (front = shown).
@@ -401,8 +396,11 @@ pub struct InvokeDbView {
     /// DB password typed before an SSH connect, used once the tunnel is up.
     pending_db_passwords: HashMap<String, Option<String>>,
 
-    main_mode: MainViewMode,
+    /// Every workspace tab, whatever it shows.
     editor_tabs: Vec<EditorTab>,
+    /// Table, ER, monitor and diff tabs; tabs without an entry are SQL editors.
+    tab_kinds: HashMap<u64, TabKind>,
+    next_query_number: u64,
     tab_extras: HashMap<u64, TabExtras>,
     /// Autocomplete catalog per profile, with the `(tables, schemas)` counts it was built from.
     /// Building it sorts every table, so it is memoised instead of rebuilt on each keystroke.
@@ -424,7 +422,23 @@ pub struct InvokeDbView {
     /// Phase 8 import / backup dialogs.
     data_tools: DataTools,
 
-    status_message: String,
+    sidebar_open: bool,
+    /// Connected connections folded shut in the tree.
+    collapsed_connections: HashSet<String>,
+    menu: Option<MenuState>,
+    palette: Option<PaletteState>,
+    palette_scroll: ScrollHandle,
+    /// Connection waiting for a delete confirmation.
+    delete_confirm: Option<String>,
+    /// Connection of the open table export.
+    export_profile_id: Option<String>,
+    /// Give the SQL editor the keyboard on the next frame.
+    focus_editor: bool,
+
+    /// Message waiting to be shown as a toast.
+    notice: String,
+    toast: Option<Toast>,
+    toast_seq: u64,
 }
 
 impl InvokeDbView {
@@ -491,14 +505,15 @@ impl InvokeDbView {
             schema_filter: String::new(),
             tree_state,
             active_field: ActiveField::None,
+            field_all_selected: false,
             profile_form: None,
             password_prompt: None,
-            ddl_viewer: None,
             host_key_modals: VecDeque::new(),
             ssh_secret_prompts: VecDeque::new(),
             pending_db_passwords: HashMap::new(),
-            main_mode: MainViewMode::SqlEditor,
             editor_tabs: vec![initial_tab],
+            tab_kinds: HashMap::new(),
+            next_query_number: 2,
             tab_extras,
             autocomplete_catalogs: HashMap::new(),
             autocomplete_scroll: ScrollHandle::new(),
@@ -513,7 +528,17 @@ impl InvokeDbView {
             export_dialog: None,
             tools: ToolViews::default(),
             data_tools: DataTools::default(),
-            status_message: "Ready — no auto-connect on startup".into(),
+            sidebar_open: true,
+            collapsed_connections: HashSet::new(),
+            menu: None,
+            palette: None,
+            palette_scroll: ScrollHandle::new(),
+            delete_confirm: None,
+            export_profile_id: None,
+            focus_editor: true,
+            notice: String::new(),
+            toast: None,
+            toast_seq: 0,
         }
     }
 
@@ -535,15 +560,7 @@ impl InvokeDbView {
         let _ = self.runtime.try_send(RuntimeCommand::LoadProfiles);
         let _ = self.runtime.try_send(RuntimeCommand::LoadFileBindings);
         let _ = self.runtime.try_send(RuntimeCommand::LoadQueryHistory);
-        self.status_message = format!("Ready ({elapsed:.1} ms cold start)");
         cx.notify();
-    }
-
-    fn total_active_connections(&self) -> usize {
-        self.profiles
-            .iter()
-            .map(ProfileRuntimeState::active_connection_count)
-            .sum()
     }
 
     fn active_profile(&self) -> Option<&ProfileRuntimeState> {
@@ -555,17 +572,6 @@ impl InvokeDbView {
         self.profiles
             .iter_mut()
             .find(|p| p.profile.id == profile_id)
-    }
-
-    fn rebuild_schema_tree(&mut self, cx: &mut Context<Self>) {
-        let nodes = self
-            .active_profile()
-            .map(|p| build_schema_tree(p, &self.schema_filter))
-            .unwrap_or_default();
-        self.tree_state.update(cx, |state, cx| {
-            state.set_nodes(nodes);
-            cx.notify();
-        });
     }
 
     fn handle_runtime_event(&mut self, event: RuntimeEvent, cx: &mut Context<Self>) {
@@ -588,41 +594,33 @@ impl InvokeDbView {
                     self.active_profile_id = Some(first.profile.id.clone());
                 }
                 self.mirror_save_param_flags();
-                self.status_message = if self.profiles.is_empty() {
-                    "No saved profiles yet — click '+ New Connection'".into()
-                } else {
-                    format!(
-                        "Loaded {} profile(s) (disconnected — Q3 no auto-connect)",
-                        self.profiles.len()
-                    )
-                };
                 self.rebuild_schema_tree(cx);
             }
             RuntimeEvent::ProfilesLoadFailed { error } => {
-                self.status_message = format!("Failed to load profiles: {error}");
+                self.notice = format!("Failed to load profiles: {error}");
             }
             RuntimeEvent::ProfilesSaved => {}
             RuntimeEvent::ProfilesSaveFailed { error } => {
-                self.status_message = format!("Failed to save profiles: {error}");
+                self.notice = format!("Failed to save profiles: {error}");
             }
             RuntimeEvent::PasswordSaved { .. } | RuntimeEvent::PasswordDeleted { .. } => {}
             RuntimeEvent::PasswordError { profile_id, error } => {
-                self.status_message = format!("Credential error ({profile_id}): {error}");
+                self.notice = format!("Credential error ({profile_id}): {error}");
             }
             RuntimeEvent::ProfileConnected {
                 profile_id,
-                elapsed_ms,
+                elapsed_ms: _,
             } => {
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     rt.connecting = false;
                     rt.last_error = None;
                     let name = rt.profile.name.clone();
-                    self.status_message =
-                        format!("Connected to {name} in {elapsed_ms:.1} ms — loading catalog...");
+                    self.notice = format!("Connected to {name}");
                 }
                 self.active_profile_id = Some(profile_id.clone());
                 // Auto-bind initial empty SQL tab if it has no connection yet.
-                if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab)
+                if self.active_is_query()
+                    && let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab)
                     && tab.core.profile_id.is_none()
                     && tab.core.file_path.is_none()
                 {
@@ -650,7 +648,7 @@ impl InvokeDbView {
                         });
                     }
                 }
-                self.status_message = format!("Connect failed: {error}");
+                self.notice = format!("Connect failed: {error}");
                 self.rebuild_schema_tree(cx);
             }
             RuntimeEvent::SshHostKey(request) => self.handle_ssh_host_key_request(request),
@@ -688,14 +686,7 @@ impl InvokeDbView {
                     let _ = rt.teardown_complete();
                     rt.reset_metadata_state();
                     let name = rt.profile.name.clone();
-                    self.status_message = format!("Disconnected from {name}");
-                }
-                if self
-                    .ddl_viewer
-                    .as_ref()
-                    .is_some_and(|d| d.profile_id == profile_id)
-                {
-                    self.ddl_viewer = None;
+                    self.notice = format!("Disconnected from {name}");
                 }
                 self.rebuild_schema_tree(cx);
             }
@@ -714,9 +705,7 @@ impl InvokeDbView {
                         rt.schema_cache.upsert_database(db);
                     }
                 }
-                if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-                    self.rebuild_schema_tree(cx);
-                }
+                self.rebuild_schema_tree(cx);
             }
             RuntimeEvent::SchemasLoaded {
                 profile_id,
@@ -731,8 +720,11 @@ impl InvokeDbView {
                         schemas: schema_names,
                     });
                     rt.expanded_nodes.insert(database_node_id(&database));
+                    // Open `public`, or the only schema there is (SQLite, MySQL).
+                    // The runtime loads the tables of that schema itself.
+                    let only_one = schemas.len() == 1;
                     for schema in schemas {
-                        if schema.name == "public" {
+                        if only_one || schema.name == "public" {
                             rt.expanded_nodes
                                 .insert(schema_node_id(&database, &schema.name));
                             rt.expanded_nodes.insert(folder_node_id(
@@ -745,9 +737,7 @@ impl InvokeDbView {
                         rt.schema_cache.upsert_schema(schema);
                     }
                 }
-                if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-                    self.rebuild_schema_tree(cx);
-                }
+                self.rebuild_schema_tree(cx);
             }
             RuntimeEvent::TablesLoaded {
                 profile_id,
@@ -757,18 +747,12 @@ impl InvokeDbView {
             } => {
                 ui_kit::perf::record("tables_load_ms", elapsed_ms);
                 let perf_ui = ui_kit::perf::start();
-                let count = tables.len();
                 if let Some(rt) = self.profile_mut(&profile_id) {
                     rt.loading_schemas.remove(&schema);
                     rt.loaded_schemas.insert(schema.clone());
                     rt.schema_cache.upsert_tables_batch(tables);
-                    self.status_message = format!(
-                        "Schema '{schema}': loaded {count} object(s) in {elapsed_ms:.1} ms"
-                    );
                 }
-                if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-                    self.rebuild_schema_tree(cx);
-                }
+                self.rebuild_schema_tree(cx);
                 self.sync_editor_schema_caches(cx);
                 self.tools_after_tables_loaded(&profile_id, &schema, cx);
                 ui_kit::perf::finish("tables_ui_ms", perf_ui);
@@ -779,55 +763,29 @@ impl InvokeDbView {
                     rt.loading_schemas.clear();
                     rt.last_error = Some(error.clone());
                 }
-                self.status_message = format!("Metadata error: {error}");
-                if self.active_profile_id.as_deref() == Some(profile_id.as_str()) {
-                    self.rebuild_schema_tree(cx);
-                }
+                self.notice = format!("Metadata error: {error}");
+                self.rebuild_schema_tree(cx);
             }
             RuntimeEvent::DdlLoaded {
                 profile_id,
                 schema,
                 object_name,
-                kind,
+                kind: _,
                 ddl,
-                elapsed_ms,
-            } => {
-                if let Some(viewer) = &mut self.ddl_viewer
-                    && viewer.profile_id == profile_id
-                    && viewer.schema == schema
-                    && viewer.object_name == object_name
-                {
-                    viewer.kind = kind;
-                    viewer.ddl = Some(ddl);
-                    viewer.loading = false;
-                    viewer.error = None;
-                    viewer.elapsed_ms = Some(elapsed_ms);
-                }
-                self.status_message =
-                    format!("Loaded DDL for {schema}.{object_name} in {elapsed_ms:.1} ms");
-            }
+                elapsed_ms: _,
+            } => self.apply_ddl(&profile_id, &schema, &object_name, Ok(ddl)),
             RuntimeEvent::DdlError {
                 profile_id,
                 schema,
                 object_name,
                 error,
-            } => {
-                if let Some(viewer) = &mut self.ddl_viewer
-                    && viewer.profile_id == profile_id
-                    && viewer.schema == schema
-                    && viewer.object_name == object_name
-                {
-                    viewer.loading = false;
-                    viewer.error = Some(error.clone());
-                }
-                self.status_message = format!("DDL error ({schema}.{object_name}): {error}");
-            }
+            } => self.apply_ddl(&profile_id, &schema, &object_name, Err(error)),
             RuntimeEvent::FileBindingsLoaded(bindings) => {
                 self.file_bindings = bindings;
             }
             RuntimeEvent::FileBindingsSaved => {}
             RuntimeEvent::FileBindingsError { error } => {
-                self.status_message = format!("SQL file bindings error: {error}");
+                self.notice = format!("SQL file bindings error: {error}");
             }
             RuntimeEvent::SqlFileOpened {
                 tab_id,
@@ -841,7 +799,7 @@ impl InvokeDbView {
                         tab.core.open_file_loaded(editor, path, content, &bindings);
                         cx.notify();
                     });
-                    self.status_message = format!("Opened {title_before}");
+                    self.notice = format!("Opened {title_before}");
                     self.sync_editor_schema_caches(cx);
                 }
             }
@@ -855,7 +813,7 @@ impl InvokeDbView {
                                 .mark_file_saved(editor, path, &mut self.file_bindings);
                         cx.notify();
                     });
-                    self.status_message = format!("Saved {display}");
+                    self.notice = format!("Saved {display}");
                 }
                 if bindings_changed {
                     let _ = self
@@ -864,7 +822,7 @@ impl InvokeDbView {
                 }
             }
             RuntimeEvent::SqlFileError { tab_id: _, error } => {
-                self.status_message = error;
+                self.notice = error;
             }
             RuntimeEvent::TabSessionOpened { tab_id, profile_id } => {
                 if let Some(rt) = self.profile_mut(&profile_id) {
@@ -992,7 +950,9 @@ impl InvokeDbView {
                         }
                     }
                 }
-                if let (Some(pid), Some((sql, hist_params))) = (profile_id_for_tab, sql_for_history)
+                if !self.tab_kinds.contains_key(&tab_id)
+                    && let (Some(pid), Some((sql, hist_params))) =
+                        (profile_id_for_tab, sql_for_history)
                 {
                     self.record_query_history(
                         pid,
@@ -1049,7 +1009,9 @@ impl InvokeDbView {
                         hist = Some((pid, rtab.sql.clone(), rtab.history_params.clone()));
                     }
                 }
-                if let Some((pid, sql, hist_params)) = hist {
+                if !self.tab_kinds.contains_key(&tab_id)
+                    && let Some((pid, sql, hist_params)) = hist
+                {
                     self.record_query_history(
                         pid,
                         sql,
@@ -1060,7 +1022,10 @@ impl InvokeDbView {
                         Some(error.clone()),
                     );
                 }
-                self.status_message = format!("Query error: {error}");
+                // The results panel of the tab shows the message itself.
+                if self.active_tab_id() != Some(tab_id) {
+                    self.notice = format!("Query error: {error}");
+                }
             }
             RuntimeEvent::QueryCancelled {
                 tab_id,
@@ -1072,7 +1037,7 @@ impl InvokeDbView {
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core.on_query_cancelled(result_tab_id);
                 }
-                self.status_message = "Query cancelled".into();
+                self.notice = "Query cancelled".into();
             }
             RuntimeEvent::EditCommitSucceeded {
                 tab_id,
@@ -1087,7 +1052,7 @@ impl InvokeDbView {
                     });
                 }
                 // The grid still holds the rows fetched before the commit.
-                self.status_message = if self.reload_result(tab_id, result_tab_id) {
+                self.notice = if self.reload_result(tab_id, result_tab_id) {
                     "Inline edits committed; result reloaded".into()
                 } else {
                     "Inline edits committed; run the query again to see the new values".into()
@@ -1108,7 +1073,7 @@ impl InvokeDbView {
                         cx.notify();
                     });
                 }
-                self.status_message = format!("Commit blocked by server permission/RLS: {message}");
+                self.notice = format!("Commit blocked by server permission/RLS: {message}");
             }
             RuntimeEvent::EditCommitFailed {
                 tab_id,
@@ -1118,7 +1083,7 @@ impl InvokeDbView {
                 if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
                     let _ = extras.grid_panel.on_commit_other_error(message.clone());
                 }
-                self.status_message = format!("Commit failed: {message}");
+                self.notice = format!("Commit failed: {message}");
             }
             RuntimeEvent::TabTxUpdated {
                 tab_id,
@@ -1136,7 +1101,7 @@ impl InvokeDbView {
                     let (next, _) = session_step(&extras.session_core, input);
                     extras.session_core = next;
                 }
-                self.status_message = message;
+                self.notice = message;
             }
             RuntimeEvent::QueryHistoryLoaded(history) => {
                 self.query_history = history;
@@ -1144,7 +1109,7 @@ impl InvokeDbView {
             }
             RuntimeEvent::QueryHistorySaved => {}
             RuntimeEvent::QueryHistoryError { error } => {
-                self.status_message = format!("Query history error: {error}");
+                self.notice = format!("Query history error: {error}");
             }
             RuntimeEvent::ExportCompleted {
                 profile_id,
@@ -1160,7 +1125,7 @@ impl InvokeDbView {
                     dialog.error = None;
                     dialog.last_stats = Some(stats);
                 }
-                self.status_message = format!(
+                self.notice = format!(
                     "Exported {} row(s) ({} bytes) to {}",
                     stats.rows_written,
                     stats.bytes_written,
@@ -1175,7 +1140,7 @@ impl InvokeDbView {
                     dialog.exporting = false;
                     dialog.error = Some(error.clone());
                 }
-                self.status_message = format!("Export failed: {error}");
+                self.notice = format!("Export failed: {error}");
             }
         }
     }
@@ -1392,16 +1357,87 @@ impl InvokeDbView {
 
         self.profile_form = None;
         self.active_field = ActiveField::None;
-        self.status_message = format!("Saved profile '{name}'");
+        self.notice = format!("Saved profile '{name}'");
         self.rebuild_schema_tree(cx);
         cx.notify();
     }
 
+    /// Close the sessions of tabs that have nothing to lose, so that browsing a
+    /// table does not block Disconnect. Nothing is closed when any tab of the
+    /// connection holds a transaction, a running statement or staged edits.
+    fn release_idle_sessions(&mut self, profile_id: &str) -> Result<(), String> {
+        let mut idle = Vec::new();
+        for tab in &self.editor_tabs {
+            if tab.core.profile_id.as_deref() != Some(profile_id) {
+                continue;
+            }
+            let Some(extras) = self.tab_extras.get(&tab.core.id.0) else {
+                continue;
+            };
+            let reason = if extras.is_in_explicit_tx() {
+                Some("an open transaction")
+            } else if tab.core.result_tabs.iter().any(|r| {
+                matches!(r.status, ResultTabStatus::Pending | ResultTabStatus::Running)
+            }) {
+                Some("a running query")
+            } else if extras
+                .grid_panel
+                .edit
+                .as_ref()
+                .is_some_and(|ctrl| ctrl.pending_count() > 0)
+            {
+                Some("uncommitted edits")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                return Err(format!(
+                    "Cannot disconnect: tab '{}' has {reason}",
+                    tab.core.title
+                ));
+            }
+            if extras.session_core.session_connected {
+                idle.push(tab.core.id.0);
+            }
+        }
+
+        for tab_id in idle {
+            let _ = self
+                .runtime
+                .try_send(RuntimeCommand::CloseTabSession { tab_id });
+            if let Some(rt) = self.profile_mut(profile_id) {
+                let _ = rt.close_tab_session(SessionId(tab_id));
+            }
+            if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+                extras.session_core.session_connected = false;
+            }
+            // A result still streaming cannot fetch any further rows.
+            if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
+                let streaming: Vec<u64> = tab
+                    .core
+                    .result_tabs
+                    .iter()
+                    .filter(|r| r.status == ResultTabStatus::Streaming)
+                    .map(|r| r.id)
+                    .collect();
+                for result_id in streaming {
+                    tab.core.on_query_cancelled(result_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn delete_profile(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        if let Err(reason) = self.release_idle_sessions(profile_id) {
+            self.notice = reason.replace("disconnect", "delete");
+            cx.notify();
+            return;
+        }
         if let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id)
             && !rt.core.active_session_ids.is_empty()
         {
-            self.status_message = format!(
+            self.notice = format!(
                 "Cannot delete '{}': {} active session(s) open (tabs or a running import/backup/export)",
                 rt.profile.name,
                 rt.core.active_session_ids.len()
@@ -1420,15 +1456,35 @@ impl InvokeDbView {
         }
 
         self.profiles.retain(|p| p.profile.id != profile_id);
+        // Browsing tabs of the connection go with it; queries keep their text.
+        let doomed: Vec<u64> = self
+            .editor_tabs
+            .iter()
+            .filter(|t| {
+                t.core.profile_id.as_deref() == Some(profile_id)
+                    && self.tab_kinds.contains_key(&t.core.id.0)
+            })
+            .map(|t| t.core.id.0)
+            .collect();
+        for tab_id in doomed {
+            if let Some(index) = self.tab_index(tab_id) {
+                self.remove_tab_at(index);
+            }
+        }
+        self.collapsed_connections.remove(profile_id);
+        for tab in &mut self.editor_tabs {
+            if tab.core.profile_id.as_deref() == Some(profile_id) {
+                tab.core.profile_id = None;
+            }
+        }
         if self.active_profile_id.as_deref() == Some(profile_id) {
             self.active_profile_id = self.profiles.first().map(|p| p.profile.id.clone());
-            self.ddl_viewer = None;
         }
         let _ = self.runtime.try_send(RuntimeCommand::DeletePassword {
             profile_id: profile_id.to_string(),
         });
         self.persist_profiles();
-        self.status_message = "Profile deleted".into();
+        self.notice = "Profile deleted".into();
         self.rebuild_schema_tree(cx);
         cx.notify();
     }
@@ -1439,22 +1495,32 @@ impl InvokeDbView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id) else {
+        let Some((already_busy, ask_password_info)) = self
+            .profiles
+            .iter()
+            .find(|p| p.profile.id == profile_id)
+            .map(|rt| {
+                let busy = rt.is_connected() || rt.connecting;
+                let ask = (rt.profile.password_policy == PasswordPolicy::AlwaysAsk
+                    && rt.profile.config.engine != DbEngine::Sqlite)
+                    .then(|| (rt.profile.id.clone(), rt.profile.name.clone()));
+                (busy, ask)
+            })
+        else {
             return;
         };
-        if rt.is_connected() || rt.connecting {
+        if already_busy {
             return;
         }
+        self.auto_bind_active_tab_if_needed(profile_id);
 
         // SQLite files have no password: its profiles default to `AlwaysAsk`, which must not
         // produce a password prompt.
-        if rt.profile.password_policy == PasswordPolicy::AlwaysAsk
-            && rt.profile.config.engine != DbEngine::Sqlite
-        {
+        if let Some((pid, pname)) = ask_password_info {
             self.profile_form = None;
             self.password_prompt = Some(PasswordPromptState {
-                profile_id: rt.profile.id.clone(),
-                profile_name: rt.profile.name.clone(),
+                profile_id: pid,
+                profile_name: pname,
                 password: String::new(),
             });
             self.active_field = ActiveField::PromptPassword;
@@ -1501,7 +1567,7 @@ impl InvokeDbView {
             let (Some(settings), Some(target)) = (settings, target) else {
                 let _ = rt.request_disconnect();
                 rt.last_error = Some("SSH tunnel settings or DB endpoint missing".into());
-                self.status_message = format!("Cannot connect '{name}': SSH settings incomplete");
+                self.notice = format!("Cannot connect '{name}': SSH settings incomplete");
                 cx.notify();
                 return;
             };
@@ -1515,7 +1581,7 @@ impl InvokeDbView {
                 settings,
                 target,
             });
-            self.status_message = format!("Opening SSH tunnel for {name}...");
+            self.notice = format!("Opening SSH tunnel for {name}...");
             cx.notify();
             return;
         }
@@ -1536,12 +1602,17 @@ impl InvokeDbView {
                 prompt_password,
                 policy,
             });
-            self.status_message = format!("Connecting to {name}...");
+            self.notice = format!("Connecting to {name}...");
         }
         cx.notify();
     }
 
     fn request_disconnect_profile(&mut self, profile_id: &str, cx: &mut Context<Self>) {
+        if let Err(reason) = self.release_idle_sessions(profile_id) {
+            self.notice = reason;
+            cx.notify();
+            return;
+        }
         let Some(rt) = self.profile_mut(profile_id) else {
             return;
         };
@@ -1553,7 +1624,7 @@ impl InvokeDbView {
         for effect in effects {
             match effect {
                 ProfileEffect::RejectDisconnect(active_sessions) => {
-                    self.status_message = format!(
+                    self.notice = format!(
                         "Cannot disconnect '{name}': {active_sessions} active session(s) open (tabs or a running import/backup/export)"
                     );
                 }
@@ -1561,7 +1632,7 @@ impl InvokeDbView {
                     let _ = self.runtime.try_send(RuntimeCommand::DisconnectProfile {
                         profile_id: profile_id.to_string(),
                     });
-                    self.status_message = format!("Disconnecting from {name}...");
+                    self.notice = format!("Disconnecting from {name}...");
                 }
                 ProfileEffect::CloseSshTunnel if !closes_metadata => {
                     // Tunnel up but metadata never opened: the runtime still
@@ -1569,11 +1640,11 @@ impl InvokeDbView {
                     let _ = self.runtime.try_send(RuntimeCommand::DisconnectProfile {
                         profile_id: profile_id.to_string(),
                     });
-                    self.status_message = format!("Disconnecting from {name}...");
+                    self.notice = format!("Disconnecting from {name}...");
                 }
                 ProfileEffect::AbortSshHandshake => {
                     self.abort_pending_ssh(profile_id);
-                    self.status_message = format!("SSH connect to {name} cancelled");
+                    self.notice = format!("SSH connect to {name} cancelled");
                 }
                 _ => {}
             }
@@ -1670,7 +1741,7 @@ impl InvokeDbView {
                     rt.connecting = false;
                     rt.last_error = Some("SSH host key changed — connection refused".into());
                 }
-                self.status_message = format!(
+                self.notice = format!(
                     "Host key of {}:{} changed — connection refused",
                     notice.check.host, notice.check.port
                 );
@@ -1680,7 +1751,7 @@ impl InvokeDbView {
             HostKeyUiRequest::PersistFailed {
                 host_key, message, ..
             } => {
-                self.status_message =
+                self.notice =
                     format!("Accepted host key for {host_key} could not be saved: {message}");
             }
             HostKeyUiRequest::EntryTrusted {
@@ -1716,7 +1787,7 @@ impl InvokeDbView {
         }
         let verdict = modal.resolve(action);
         if verdict == HostKeyVerdict::Reject && !modal.is_mismatch() {
-            self.status_message = format!("Host key of {} rejected", modal.endpoint());
+            self.notice = format!("Host key of {} rejected", modal.endpoint());
         }
         cx.notify();
     }
@@ -1772,7 +1843,7 @@ impl InvokeDbView {
                 policy,
             });
         }
-        self.status_message = format!(
+        self.notice = format!(
             "SSH tunnel for {name} ready on {local_endpoint} in {elapsed_ms:.0} ms — connecting..."
         );
     }
@@ -1791,7 +1862,7 @@ impl InvokeDbView {
             rt.last_error = Some(error.clone());
         }
         let name = rt.profile.name.clone();
-        self.status_message = format!("SSH tunnel for {name} failed: {error}");
+        self.notice = format!("SSH tunnel for {name} failed: {error}");
     }
 
     fn on_ssh_tunnel_dropped(&mut self, profile_id: &str) {
@@ -1818,117 +1889,9 @@ impl InvokeDbView {
         let _ = self.runtime.try_send(RuntimeCommand::CloseSshTunnel {
             profile_id: profile_id.to_string(),
         });
-        self.status_message = format!(
+        self.notice = format!(
             "SSH tunnel for {name} dropped — {lost} tab session(s) lost; reconnect to continue"
         );
-    }
-
-    fn handle_tree_action(&mut self, action: TreeAction, cx: &mut Context<Self>) {
-        let Some(profile_id) = self.active_profile_id.clone() else {
-            return;
-        };
-
-        match action {
-            TreeAction::Select(node_id) => {
-                self.tree_state.update(cx, |s, cx| {
-                    s.set_selected(Some(node_id.clone()));
-                    cx.notify();
-                });
-                if let Some(NodeTarget::Object { schema, name, kind }) = parse_node_id(&node_id) {
-                    self.open_ddl(&profile_id, schema, name, kind, cx);
-                }
-            }
-            TreeAction::ToggleExpand(node_id) => {
-                self.toggle_tree_node(&profile_id, node_id, cx);
-            }
-            TreeAction::Activate(node_id) => {
-                self.tree_state.update(cx, |s, cx| {
-                    s.set_selected(Some(node_id.clone()));
-                    cx.notify();
-                });
-                match parse_node_id(&node_id) {
-                    Some(NodeTarget::Object { schema, name, kind }) => {
-                        self.open_ddl(&profile_id, schema, name, kind, cx);
-                    }
-                    Some(
-                        NodeTarget::Database { .. }
-                        | NodeTarget::Schema { .. }
-                        | NodeTarget::Folder { .. },
-                    ) => {
-                        self.toggle_tree_node(&profile_id, node_id, cx);
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    fn toggle_tree_node(
-        &mut self,
-        profile_id: &str,
-        node_id: SharedString,
-        cx: &mut Context<Self>,
-    ) {
-        let mut load_schema_cmd: Option<String> = None;
-
-        if let Some(rt) = self.profile_mut(profile_id) {
-            let now_expanded = if rt.expanded_nodes.contains(&node_id) {
-                rt.expanded_nodes.remove(&node_id);
-                false
-            } else {
-                rt.expanded_nodes.insert(node_id.clone());
-                true
-            };
-
-            if now_expanded
-                && let Some(NodeTarget::Schema { schema, .. }) = parse_node_id(&node_id)
-                && !rt.loaded_schemas.contains(&schema)
-                && !rt.loading_schemas.contains(&schema)
-            {
-                rt.loading_schemas.insert(schema.clone());
-                load_schema_cmd = Some(schema);
-            }
-        }
-
-        if let Some(schema) = load_schema_cmd {
-            let _ = self.runtime.try_send(RuntimeCommand::LoadSchemaTables {
-                profile_id: profile_id.to_string(),
-                schema: schema.clone(),
-            });
-            self.status_message = format!("Loading tables for schema '{schema}'...");
-        }
-
-        self.rebuild_schema_tree(cx);
-        cx.notify();
-    }
-
-    fn open_ddl(
-        &mut self,
-        profile_id: &str,
-        schema: String,
-        object_name: String,
-        kind: ObjectKind,
-        cx: &mut Context<Self>,
-    ) {
-        self.main_mode = MainViewMode::DdlViewer;
-        self.ddl_viewer = Some(DdlViewerState {
-            profile_id: profile_id.to_string(),
-            schema: schema.clone(),
-            object_name: object_name.clone(),
-            kind,
-            ddl: None,
-            loading: true,
-            error: None,
-            elapsed_ms: None,
-        });
-        let _ = self.runtime.try_send(RuntimeCommand::LoadDdl {
-            profile_id: profile_id.to_string(),
-            schema: schema.clone(),
-            object_name: object_name.clone(),
-            kind,
-        });
-        self.status_message = format!("Loading DDL for {schema}.{object_name}...");
-        cx.notify();
     }
 
     fn sync_editor_schema_caches(&mut self, cx: &mut Context<Self>) {
@@ -1954,25 +1917,10 @@ impl InvokeDbView {
         }
     }
 
-    fn open_new_editor_tab(&mut self, cx: &mut Context<Self>) {
-        let id = EditorTabId(self.next_editor_tab_id);
-        self.next_editor_tab_id += 1;
-        let title = format!("Query {}", id.0);
-        let bound = self.active_profile_id.clone();
-        let editor = cx.new(|cx| SqlEditorState::new(cx.focus_handle(), ""));
-        self.editor_tabs
-            .push(EditorTab::new(EditorTabCore::new(id, title, bound), editor));
-        self.tab_extras.insert(id.0, TabExtras::new(cx));
-        self.active_editor_tab = self.editor_tabs.len() - 1;
-        self.main_mode = MainViewMode::SqlEditor;
-        self.sync_editor_schema_caches(cx);
-        cx.notify();
-    }
-
     /// `Q1` Close-Tab Guard: closes immediately when idle/streaming, or prompts Commit/Rollback
     /// when an explicit user transaction is open (`InvNoCloseWithOpenTx`).
     fn close_editor_tab(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self.editor_tabs.len() <= 1 || index >= self.editor_tabs.len() {
+        if index >= self.editor_tabs.len() {
             return;
         }
         let tab_id = self.editor_tabs[index].core.id.0;
@@ -1983,7 +1931,7 @@ impl InvokeDbView {
                     let prompt =
                         CloseTabPromptState::from_session(tab_id, tab_title, &extras.session_core);
                     self.close_tab_prompt = Some((index, prompt));
-                    self.status_message =
+                    self.notice =
                         "Open transaction: choose Commit or Rollback before closing tab".into();
                     cx.notify();
                     return;
@@ -2003,12 +1951,8 @@ impl InvokeDbView {
         if index >= self.editor_tabs.len() {
             return;
         }
-        let removed = self.editor_tabs.remove(index);
-        self.tab_extras.remove(&removed.core.id.0);
+        self.remove_tab_at(index);
         let _ = self.runtime.try_send(close_cmd);
-        if self.active_editor_tab >= self.editor_tabs.len() {
-            self.active_editor_tab = self.editor_tabs.len().saturating_sub(1);
-        }
         cx.notify();
     }
 
@@ -2032,7 +1976,7 @@ impl InvokeDbView {
                 );
             }
             Err(msg) => {
-                self.status_message = msg.into();
+                self.notice = msg.into();
                 cx.notify();
             }
         }
@@ -2122,6 +2066,10 @@ impl InvokeDbView {
     }
 
     fn handle_grid_action(&mut self, tab_id: u64, action: GridAction, cx: &mut Context<Self>) {
+        // Working in the grid takes the keyboard away from any text field.
+        if !matches!(action, GridAction::PrefetchNextPage) {
+            self.active_field = ActiveField::None;
+        }
         match action {
             GridAction::SelectCell { row, col } => {
                 if let Some(extras) = self.tab_extras.get_mut(&tab_id)
@@ -2166,7 +2114,7 @@ impl InvokeDbView {
                             cx.notify();
                         });
                     } else {
-                        self.status_message = "Column is read-only under current DB grants".into();
+                        self.notice = "Column is read-only under current DB grants".into();
                     }
                 }
                 cx.notify();
@@ -2186,11 +2134,11 @@ impl InvokeDbView {
                                 extras.grid_panel.sync_overlay_to_grid(g);
                                 cx.notify();
                             });
-                            self.status_message =
+                            self.notice =
                                 "Edit staged — click Review SQL before committing".into();
                         }
                         Err(err) => {
-                            self.status_message = err;
+                            self.notice = err;
                         }
                     }
                 }
@@ -2220,7 +2168,16 @@ impl InvokeDbView {
                 Ok(nav) => {
                     let sql = nav.sql.clone();
                     let title = nav.title.clone();
-                    if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+                    if !self.active_is_query() {
+                        // A table tab only ever shows its own table.
+                        if let Some(profile_id) = self.context_profile_id() {
+                            self.open_query_with_sql(profile_id, &sql, cx);
+                            if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+                                tab.core.title = title;
+                            }
+                            self.run_active_editor(RunScope::All, cx);
+                        }
+                    } else if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
                         let rtab_id =
                             tab.core.result_tabs.iter().map(|r| r.id).max().unwrap_or(0) + 100;
                         let mut fk_tab = crate::editor_tab::QueryResultTab::new(
@@ -2241,7 +2198,7 @@ impl InvokeDbView {
                     }
                 }
                 Err(err) => {
-                    self.status_message = format!("FK navigation error: {err}");
+                    self.notice = format!("FK navigation error: {err}");
                 }
             },
             GridAction::OpenValueViewer { row, col } => {
@@ -2291,10 +2248,10 @@ impl InvokeDbView {
                                 extras.grid_panel.sync_overlay_to_grid(g);
                                 cx.notify();
                             });
-                            self.status_message =
+                            self.notice =
                                 "Draft row inserted — edit cells and Review SQL".into();
                         }
-                        Err(err) => self.status_message = err,
+                        Err(err) => self.notice = err,
                     }
                 }
             }
@@ -2308,9 +2265,9 @@ impl InvokeDbView {
                                 extras.grid_panel.sync_overlay_to_grid(g);
                                 cx.notify();
                             });
-                            self.status_message = format!("Staged DELETE for row {}", row + 1);
+                            self.notice = format!("Staged DELETE for row {}", row + 1);
                         }
-                        Err(err) => self.status_message = err,
+                        Err(err) => self.notice = err,
                     }
                 }
             }
@@ -2320,9 +2277,9 @@ impl InvokeDbView {
                         extras.grid_panel.sync_overlay_to_grid(g);
                         cx.notify();
                     });
-                    self.status_message = "Reviewing SQL batch before commit".into();
+                    self.notice = "Reviewing SQL batch before commit".into();
                 }
-                Err(err) => self.status_message = err,
+                Err(err) => self.notice = err,
             },
             GridPanelToolbarAction::RollbackLocal => match extras.grid_panel.rollback_local() {
                 Ok(()) => {
@@ -2330,9 +2287,9 @@ impl InvokeDbView {
                         extras.grid_panel.sync_overlay_to_grid(g);
                         cx.notify();
                     });
-                    self.status_message = "Rolled back local edits to server state".into();
+                    self.notice = "Rolled back local edits to server state".into();
                 }
-                Err(err) => self.status_message = err,
+                Err(err) => self.notice = err,
             },
             GridPanelToolbarAction::OpenValueViewer => {
                 if let Some((row, col)) = grid_entity.read(cx).selected_cell() {
@@ -2355,7 +2312,7 @@ impl InvokeDbView {
                 let _ = self
                     .runtime
                     .try_send(RuntimeCommand::CancelTabQuery { tab_id });
-                self.status_message = "Cancelling active query...".into();
+                self.notice = "Cancelling active query...".into();
             }
         }
         cx.notify();
@@ -2373,10 +2330,10 @@ impl InvokeDbView {
                     result_tab_id,
                     sql_batch,
                 });
-                self.status_message = "Committing reviewed SQL transaction...".into();
+                self.notice = "Committing reviewed SQL transaction...".into();
             }
             Err(err) => {
-                self.status_message = err;
+                self.notice = err;
             }
         }
         cx.notify();
@@ -2479,7 +2436,7 @@ impl InvokeDbView {
             cx.notify();
         });
         if let Some(msg) = tab.core.status_message.clone() {
-            self.status_message = msg;
+            self.notice = msg;
         }
         cx.notify();
     }
@@ -2504,7 +2461,7 @@ impl InvokeDbView {
                 self.active_field = ActiveField::ParamField(focus);
             }
             if let Some(msg) = core.status_message.clone() {
-                self.status_message = msg;
+                self.notice = msg;
             }
         }
         cx.notify();
@@ -2549,7 +2506,7 @@ impl InvokeDbView {
                 if matches!(self.active_field, ActiveField::ParamField(_)) {
                     self.active_field = ActiveField::None;
                 }
-                self.status_message = "Execution cancelled".into();
+                self.notice = "Execution cancelled".into();
             }
         }
         cx.notify();
@@ -2568,7 +2525,7 @@ impl InvokeDbView {
         if let Some(dispatch) = dispatch {
             self.dispatch_editor_statements(dispatch, cx);
         } else if let Some(msg) = msg {
-            self.status_message = msg;
+            self.notice = msg;
         }
         cx.notify();
     }
@@ -2587,14 +2544,42 @@ impl InvokeDbView {
         if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
             tab.core.cancel_unsafe_execution();
             if let Some(msg) = tab.core.status_message.clone() {
-                self.status_message = msg;
+                self.notice = msg;
             }
         }
         cx.notify();
     }
 
+    fn auto_bind_active_tab_if_needed(&mut self, profile_id: &str) {
+        let valid_ids: std::collections::HashSet<&str> = self
+            .profiles
+            .iter()
+            .map(|p| p.profile.id.as_str())
+            .collect();
+        let is_query = self
+            .editor_tabs
+            .get(self.active_editor_tab)
+            .is_some_and(|t| !self.tab_kinds.contains_key(&t.core.id.0));
+        if !valid_ids.contains(profile_id) || !is_query {
+            return;
+        }
+        if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
+            let needs_bind = match tab.core.profile_id.as_deref() {
+                None => true,
+                Some(pid) => !valid_ids.contains(pid),
+            };
+            if needs_bind {
+                tab.core.profile_id = Some(profile_id.to_string());
+                tab.core.needs_connection_picker = false;
+            }
+        }
+    }
+
     fn dispatch_editor_statements(&mut self, dispatch: ExecutionDispatch, _cx: &mut Context<Self>) {
         let ExecutionDispatch { statements, params } = dispatch;
+        if let Some(active_pid) = self.active_profile_id.clone() {
+            self.auto_bind_active_tab_if_needed(&active_pid);
+        }
         let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) else {
             return;
         };
@@ -2607,7 +2592,7 @@ impl InvokeDbView {
                     "Select a connection profile before running SQL".into(),
                 );
             }
-            self.status_message = "Select a connection for this SQL tab first".into();
+            self.notice = "Select a connection for this SQL tab first".into();
             return;
         };
         let Some(profile) = self
@@ -2622,13 +2607,14 @@ impl InvokeDbView {
                     format!("Connection profile '{profile_id}' not found"),
                 );
             }
-            self.status_message = "Bound connection profile no longer exists".into();
+            self.notice = "Bound connection profile no longer exists".into();
             return;
         };
 
-        let stmt_count = statements.len();
         if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
             extras.last_params = params.clone();
+            extras.results_view = ResultsView::Results;
+            extras.explain = None;
         }
         let _ = self.runtime.try_send(RuntimeCommand::ExecuteStatements {
             tab_id,
@@ -2639,7 +2625,6 @@ impl InvokeDbView {
             statements,
             params,
         });
-        self.status_message = format!("Executing {stmt_count} statement(s)...");
     }
 
     /// Run one `SELECT` result again in place. `false` when it is not safe or
@@ -2730,7 +2715,7 @@ impl InvokeDbView {
                 path,
                 content,
             });
-            self.status_message = "Saving .sql file...".into();
+            self.notice = "Saving .sql file...".into();
             cx.notify();
         } else {
             self.open_file_dialog(FilePathDialogMode::Save, window, cx);
@@ -2743,7 +2728,7 @@ impl InvokeDbView {
         };
         let raw = dialog.path.trim();
         if raw.is_empty() {
-            self.status_message = "Enter a .sql file path".into();
+            self.notice = "Enter a .sql file path".into();
             cx.notify();
             return;
         }
@@ -2757,7 +2742,7 @@ impl InvokeDbView {
                 let _ = self
                     .runtime
                     .try_send(RuntimeCommand::OpenSqlFile { tab_id, path });
-                self.status_message = format!("Opening {raw}...");
+                self.notice = format!("Opening {raw}...");
             }
             FilePathDialogMode::Save => {
                 let content = tab.editor.read(cx).text();
@@ -2766,7 +2751,7 @@ impl InvokeDbView {
                     path,
                     content,
                 });
-                self.status_message = format!("Saving {raw}...");
+                self.notice = format!("Saving {raw}...");
             }
         }
         self.file_dialog = None;
@@ -2795,7 +2780,7 @@ impl InvokeDbView {
                 cx.notify();
             }
             SqlEditorAction::RunAtCursor => {
-                self.run_active_editor(RunScope::AtCursor, cx);
+                self.run_editor_smart(cx);
             }
             SqlEditorAction::FormatDocument => {
                 self.format_active_editor(cx);
@@ -2803,51 +2788,6 @@ impl InvokeDbView {
             SqlEditorAction::SaveFile => {
                 self.save_active_sql_or_prompt(window, cx);
             }
-        }
-    }
-
-    fn handle_toolbar_action(
-        &mut self,
-        action: EditorToolbarAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match action {
-            EditorToolbarAction::RunAtCursor => self.run_active_editor(RunScope::AtCursor, cx),
-            EditorToolbarAction::RunSelection => self.run_active_editor(RunScope::Selection, cx),
-            EditorToolbarAction::RunAll => self.run_active_editor(RunScope::All, cx),
-            EditorToolbarAction::FormatSql => self.format_active_editor(cx),
-            EditorToolbarAction::OpenFile => {
-                self.open_file_dialog(FilePathDialogMode::Open, window, cx)
-            }
-            EditorToolbarAction::SaveFile => self.save_active_sql_or_prompt(window, cx),
-            EditorToolbarAction::PickConnection => {
-                if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
-                    tab.core.needs_connection_picker = !tab.core.needs_connection_picker;
-                }
-                cx.notify();
-            }
-        }
-    }
-
-    fn refresh_current_ddl(&mut self, cx: &mut Context<Self>) {
-        let Some(viewer) = self.ddl_viewer.clone() else {
-            return;
-        };
-        self.open_ddl(
-            &viewer.profile_id,
-            viewer.schema,
-            viewer.object_name,
-            viewer.kind,
-            cx,
-        );
-    }
-
-    fn copy_current_ddl(&mut self, cx: &mut Context<Self>) {
-        if let Some(ddl) = self.ddl_viewer.as_ref().and_then(|v| v.ddl.as_ref()) {
-            cx.write_to_clipboard(ClipboardItem::new_string(ddl.clone()));
-            self.status_message = "DDL copied to clipboard".into();
-            cx.notify();
         }
     }
 
@@ -2883,6 +2823,7 @@ impl InvokeDbView {
             .map(|rt| rt.profile.config.engine)
             .unwrap_or(DbEngine::Postgres);
         self.export_dialog = Some(ExportDialogState::for_schema_table(engine, schema, table));
+        self.export_profile_id = Some(profile_id.to_string());
         self.active_field = ActiveField::ExportPath;
         cx.notify();
     }
@@ -2965,16 +2906,13 @@ impl InvokeDbView {
                             pages,
                             options,
                         });
-                        self.status_message = "Exporting query result...".into();
+                        self.notice = "Exporting query result...".into();
                     }
                     ExportSource::Table { schema, table } => {
                         let profile_opt = self
-                            .ddl_viewer
-                            .as_ref()
-                            .and_then(|v| {
-                                self.profiles.iter().find(|p| p.profile.id == v.profile_id)
-                            })
-                            .or_else(|| self.active_profile())
+                            .export_profile_id
+                            .as_deref()
+                            .and_then(|id| self.profiles.iter().find(|p| p.profile.id == id))
                             .map(|rt| rt.profile.clone());
                         let Some(profile) = profile_opt else {
                             if let Some(d) = &mut self.export_dialog {
@@ -2999,13 +2937,13 @@ impl InvokeDbView {
                         });
                         if sent {
                             self.begin_job_session(JobKind::Export, &profile_id);
-                            self.status_message = "Streaming table export...".into();
+                            self.notice = "Streaming table export...".into();
                         } else {
                             if let Some(d) = &mut self.export_dialog {
                                 d.exporting = false;
                                 d.error = Some("Runtime busy — export not started".into());
                             }
-                            self.status_message = "Runtime busy — export not started".into();
+                            self.notice = "Runtime busy — export not started".into();
                         }
                     }
                 }
@@ -3018,6 +2956,10 @@ impl InvokeDbView {
         match self.active_field {
             ActiveField::None | ActiveField::ErFilter => None,
             ActiveField::MonitorFilter => self.monitor_filter_mut(),
+            ActiveField::TableFilter => {
+                let tab_id = self.active_tab_id()?;
+                self.table_tab_mut(tab_id).map(|t| &mut t.filter)
+            }
             ActiveField::SchemaFilter => Some(&mut self.schema_filter),
             ActiveField::HistorySearch => Some(&mut self.history_search),
             ActiveField::PromptPassword => self.password_prompt.as_mut().map(|p| &mut p.password),
@@ -3049,11 +2991,12 @@ impl InvokeDbView {
         }
     }
 
-    /// A dialog covers the window: keys belong to its fields, not to the editor
-    /// or grid behind it.
-    fn dialog_open(&self) -> bool {
-        self.data_tools.dialog_open()
+    /// A modal dialog covers the window; global shortcuts are off.
+    fn modal_open(&self) -> bool {
+        self.profile_form.is_some() || self.data_tools.dialog_open()
             || self.export_dialog.is_some()
+            || self.password_prompt.is_some()
+            || self.delete_confirm.is_some()
             || self.close_tab_prompt.is_some()
             || !self.ssh_secret_prompts.is_empty()
             || !self.host_key_modals.is_empty()
@@ -3070,7 +3013,45 @@ impl InvokeDbView {
                 })
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    /// Something covers the window: keys belong to it, not to the editor or grid
+    /// behind it.
+    fn dialog_open(&self) -> bool {
+        self.modal_open() || self.palette.is_some() || self.menu.is_some()
+    }
+
+    /// Application-wide shortcuts. The editor and grid consume their own keys
+    /// first.
+    fn handle_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let key = event.keystroke.key.to_ascii_lowercase();
+        let mods = &event.keystroke.modifiers;
+        let primary = mods.control || mods.platform;
+        let command = match (primary, mods.alt, mods.shift, key.as_str()) {
+            (true, false, false, "k") => UiCommand::OpenPalette,
+            (true, false, false, "b") => UiCommand::ToggleSidebar,
+            (true, false, false, "e") => UiCommand::Explain,
+            (true, false, false, "o") => UiCommand::OpenFile,
+            (true, false, false, "s") => UiCommand::SaveFile,
+            (true, false, _, "enter") => UiCommand::Run,
+            (false, true, false, "n") => UiCommand::NewQuery { profile_id: None },
+            (false, true, false, "x") => UiCommand::RunAll,
+            (false, true, true, "f") => UiCommand::Format,
+            _ => return false,
+        };
+        self.run_command(command, window, cx);
+        true
+    }
+
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // The mandatory host-key modal is modal: it swallows keys; Escape = Reject.
         if !self.host_key_modals.is_empty() {
             if event.keystroke.key.as_str() == "escape" {
@@ -3081,13 +3062,27 @@ impl InvokeDbView {
         if self.handle_data_tool_key(event, cx) {
             return;
         }
+        if self.palette.is_some() {
+            self.handle_palette_key(event, window, cx);
+            return;
+        }
+        if event.keystroke.key.as_str() == "escape"
+            && (self.menu.is_some() || self.delete_confirm.is_some())
+        {
+            self.menu = None;
+            self.delete_confirm = None;
+            self.focus_editor = true;
+            cx.notify();
+            return;
+        }
+        if !self.modal_open() && self.handle_shortcut(event, window, cx) {
+            return;
+        }
         if self.active_field == ActiveField::None {
             return;
         }
         if self.active_field == ActiveField::ErFilter {
-            if self.main_mode == MainViewMode::ErDiagram {
-                self.handle_er_filter_key(event, cx);
-            }
+            self.handle_er_filter_key(event, cx);
             return;
         }
 
@@ -3140,7 +3135,7 @@ impl InvokeDbView {
                     tab.core.cancel_param_form();
                 }
                 self.active_field = ActiveField::None;
-                self.status_message = "Execution cancelled".into();
+                self.notice = "Execution cancelled".into();
                 cx.notify();
                 return;
             }
@@ -3178,7 +3173,12 @@ impl InvokeDbView {
                 return;
             }
             "enter" => {
-                if self.active_field == ActiveField::SqlFilePath {
+                if self.active_field == ActiveField::TableFilter {
+                    if let Some(tab_id) = self.active_tab_id() {
+                        self.load_table_data(tab_id, cx);
+                    }
+                    cx.notify();
+                } else if self.active_field == ActiveField::SqlFilePath {
                     self.submit_file_dialog(cx);
                 } else if self.active_field == ActiveField::PromptPassword {
                     self.submit_password_prompt(cx);
@@ -3198,6 +3198,7 @@ impl InvokeDbView {
                 return;
             }
             "tab" => {
+                self.field_all_selected = false;
                 self.active_field = match self.active_field {
                     ActiveField::FormName => ActiveField::FormHost,
                     ActiveField::FormHost => ActiveField::FormPort,
@@ -3210,9 +3211,32 @@ impl InvokeDbView {
                 cx.notify();
                 return;
             }
-            "backspace" => {
+            "a" if mods.control || mods.platform => {
+                if self.active_field_mut().is_some_and(|b| !b.is_empty()) {
+                    self.field_all_selected = true;
+                    cx.notify();
+                }
+                return;
+            }
+            "c" if (mods.control || mods.platform) && self.field_all_selected => {
+                if !matches!(
+                    self.active_field,
+                    ActiveField::FormPassword | ActiveField::PromptPassword | ActiveField::SshSecret
+                ) && let Some(buf) = self.active_field_mut()
+                {
+                    let text = buf.clone();
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                return;
+            }
+            "backspace" | "delete" => {
+                let clear_all = std::mem::take(&mut self.field_all_selected);
                 if let Some(buf) = self.active_field_mut() {
-                    buf.pop();
+                    if clear_all {
+                        buf.clear();
+                    } else if key == "backspace" {
+                        buf.pop();
+                    }
                 }
                 if self.active_field == ActiveField::SchemaFilter {
                     self.rebuild_schema_tree(cx);
@@ -3224,7 +3248,11 @@ impl InvokeDbView {
                 if let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     let clean: String = text.chars().filter(|&c| c != '\r' && c != '\n').collect();
                     let is_port = self.active_field == ActiveField::FormPort;
+                    let clear_all = std::mem::take(&mut self.field_all_selected);
                     if let Some(buf) = self.active_field_mut() {
+                        if clear_all {
+                            buf.clear();
+                        }
                         if is_port {
                             buf.extend(clean.chars().filter(char::is_ascii_digit));
                         } else {
@@ -3245,9 +3273,8 @@ impl InvokeDbView {
             return;
         }
 
-        if let (ActiveField::Ssh(field), Some(key_char)) =
-            (self.active_field, event.keystroke.key_char.as_ref())
-        {
+        let typed = typed_text(&event.keystroke);
+        if let (ActiveField::Ssh(field), Some(key_char)) = (self.active_field, typed.as_ref()) {
             let clean: String = key_char.chars().filter(|c| !c.is_control()).collect();
             if let Some(form) = &mut self.profile_form
                 && form.ssh.insert_text(field, &clean)
@@ -3257,10 +3284,14 @@ impl InvokeDbView {
             return;
         }
 
-        if let Some(ref key_char) = event.keystroke.key_char {
+        if let Some(ref key_char) = typed {
             let is_port = self.active_field == ActiveField::FormPort;
+            let clear_all = std::mem::take(&mut self.field_all_selected);
             let mut changed = false;
             if let Some(buf) = self.active_field_mut() {
+                if clear_all && key_char.chars().any(|ch| !ch.is_control() && (!is_port || ch.is_ascii_digit())) {
+                    buf.clear();
+                }
                 for ch in key_char.chars() {
                     if ch.is_control() {
                         continue;
@@ -3343,207 +3374,86 @@ impl InvokeDbView {
             t.border_default
         };
 
+        let selected = focused && self.field_all_selected && !value.is_empty();
+        let caret = div()
+            .flex_none()
+            .w(px(1.5))
+            .h(px(14.0))
+            .bg(t.border_focus);
+
+        let content = if value.is_empty() {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .when(focused, |row| row.child(caret))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.text_muted)
+                        .child(placeholder),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(text_color)
+                        .when(selected, |d| d.bg(t.bg_selected).rounded(px(2.0)).px(px(2.0)))
+                        .child(display),
+                )
+                .when(focused && !selected, |row| row.child(caret))
+        };
+
         div()
             .flex()
             .flex_col()
-            .gap(px(2.0))
+            .gap(px(3.0))
             .child(
                 div()
                     .text_size(px(t.text_xs))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(t.text_secondary)
                     .child(label),
             )
             .child(
                 div()
                     .id(id)
+                    .flex()
+                    .flex_row()
+                    .items_center()
                     .w_full()
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .min_w_0()
+                    .overflow_hidden()
+                    .h(px(30.0))
+                    .px(px(9.0))
                     .rounded(px(t.radius_sm))
                     .bg(t.bg_input)
                     .border_1()
                     .border_color(border_color)
                     .text_size(px(t.text_sm))
-                    .text_color(text_color)
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _ev, window, cx| {
                             this.active_field = field;
+                            this.field_all_selected = false;
                             window.focus(&this.focus_handle);
                             cx.notify();
                         }),
                     )
-                    .child(if focused {
-                        format!("{display}|")
-                    } else {
-                        display
-                    }),
-            )
-    }
-
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.tokens;
-        let total_conns = self.total_active_connections();
-        let active_summary = match self.active_profile() {
-            Some(rt) => {
-                let state_txt = match rt.core.profile_state {
-                    ProfileState::Connected if rt.connecting => "Connecting",
-                    ProfileState::Connected => "Connected",
-                    ProfileState::Closing => "Closing",
-                    ProfileState::Dropped => "Dropped",
-                    _ => "Disconnected",
-                };
-                format!("{} · {state_txt}", rt.profile.name)
-            }
-            None => "No profile selected".into(),
-        };
-
-        let cold_pill = match self.cold_start_ms {
-            Some(ms) => format!("Cold: {ms:.1} ms"),
-            None => "Cold: --".into(),
-        };
-
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(t.spacing_sm))
-            .h(px(t.header_height))
-            .px(px(t.spacing_md))
-            .bg(t.bg_surface)
-            .border_b_1()
-            .border_color(t.border_subtle)
-            .child(
-                div()
-                    .text_size(px(t.text_md))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .child("Invoke DB"),
-            )
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(t.radius_sm))
-                    .bg(t.bg_surface_elevated)
-                    .border_1()
-                    .border_color(t.border_subtle)
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_secondary)
-                    .child(active_summary),
-            )
-            .child(
-                div()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(t.radius_sm))
-                    .bg(if total_conns > 0 {
-                        t.accent_muted
-                    } else {
-                        t.bg_surface_elevated
-                    })
-                    .text_size(px(t.text_xs))
-                    .text_color(if total_conns > 0 {
-                        t.text_primary
-                    } else {
-                        t.text_muted
-                    })
-                    .child(format!("Active conns: {total_conns}")),
-            )
-            .child(
-                div()
-                    .ml_auto()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded(px(t.radius_sm))
-                            .bg(t.bg_input)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .text_size(px(t.text_xs))
-                            .text_color(t.text_muted)
-                            .child(cold_pill),
-                    )
-                    .child(self.render_button(
-                        "btn-toggle-history",
-                        if self.history_open {
-                            "History ●"
-                        } else {
-                            "History"
-                        },
-                        if self.history_open {
-                            t.accent_muted
-                        } else {
-                            t.bg_surface_elevated
-                        },
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| {
-                            this.history_open = !this.history_open;
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        "btn-backup",
-                        "Backup",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| this.open_backup(cx),
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        "btn-monitor",
-                        "Monitor",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| this.open_monitor(cx),
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        "btn-schema-diff",
-                        "Diff",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| this.open_schema_diff(cx),
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        "btn-er-diagram",
-                        "ER",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| this.open_er_diagram(cx),
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        "btn-new-sql-tab",
-                        "+ New SQL",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        |this, _window, cx| this.open_new_editor_tab(cx),
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        "btn-new-connection",
-                        "+ New Connection",
-                        t.accent,
-                        t.accent_hover,
-                        t.text_primary,
-                        |this, window, cx| this.open_new_profile_form(window, cx),
-                        cx,
-                    )),
+                    .child(content),
             )
     }
 
@@ -3570,28 +3480,19 @@ impl InvokeDbView {
             });
         });
 
-        let mut container = div()
+        let mut body = div()
+            .id("profile-form-scroll")
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .p(px(t.spacing_sm))
-            .mx(px(t.spacing_sm))
-            .my(px(t.spacing_xs))
-            .rounded(px(t.radius_md))
-            .bg(t.bg_surface)
-            .border_1()
-            .border_color(t.border_default)
-            .child(
-                div()
-                    .text_size(px(t.text_sm))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .child(title),
-            )
+            .gap(px(10.0))
+            .max_h(px(520.0))
+            .overflow_y_scroll()
+            .px(px(t.spacing_lg))
+            .py(px(t.spacing_md))
             .child(engine_switcher)
             .child(self.render_input_field(
                 "field-name",
-                "Name",
+                "Connection Name",
                 &form.name,
                 "Local Database",
                 false,
@@ -3600,7 +3501,7 @@ impl InvokeDbView {
             ));
 
         if form.engine == DbEngine::Sqlite {
-            container = container
+            body = body
                 .child(self.render_input_field(
                     "field-sqlite-path",
                     "SQLite File Path (or :memory:)",
@@ -3616,7 +3517,13 @@ impl InvokeDbView {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(t.radius_sm))
+                        .bg(t.bg_surface)
+                        .border_1()
+                        .border_color(t.border_subtle)
                         .child(
                             div()
                                 .text_size(px(t.text_xs))
@@ -3653,13 +3560,13 @@ impl InvokeDbView {
             } else {
                 "postgres"
             };
-            container = container
+            body = body
                 .child(
                     div()
                         .flex()
                         .flex_row()
-                        .gap(px(6.0))
-                        .child(div().flex_1().child(self.render_input_field(
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(self.render_input_field(
                             "field-host",
                             "Host",
                             &form.host,
@@ -3668,7 +3575,7 @@ impl InvokeDbView {
                             ActiveField::FormHost,
                             cx,
                         )))
-                        .child(div().w(px(74.0)).child(self.render_input_field(
+                        .child(div().w(px(96.0)).child(self.render_input_field(
                             "field-port",
                             "Port",
                             &form.port,
@@ -3678,27 +3585,33 @@ impl InvokeDbView {
                             cx,
                         ))),
                 )
-                .child(self.render_input_field(
-                    "field-db",
-                    "Database",
-                    &form.database,
-                    "postgres",
-                    false,
-                    ActiveField::FormDatabase,
-                    cx,
-                ))
-                .child(self.render_input_field(
-                    "field-user",
-                    "Username",
-                    &form.username,
-                    user_ph,
-                    false,
-                    ActiveField::FormUsername,
-                    cx,
-                ));
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .gap(px(8.0))
+                        .child(div().flex_1().min_w_0().child(self.render_input_field(
+                            "field-db",
+                            "Database",
+                            &form.database,
+                            "postgres",
+                            false,
+                            ActiveField::FormDatabase,
+                            cx,
+                        )))
+                        .child(div().flex_1().min_w_0().child(self.render_input_field(
+                            "field-user",
+                            "Username",
+                            &form.username,
+                            user_ph,
+                            false,
+                            ActiveField::FormUsername,
+                            cx,
+                        ))),
+                );
 
             if form.password_policy == PasswordPolicy::Save {
-                container = container.child(self.render_input_field(
+                body = body.child(self.render_input_field(
                     "field-password",
                     "Password (stored in Credential Manager)",
                     &form.password,
@@ -3713,63 +3626,80 @@ impl InvokeDbView {
                 ));
             }
 
-            container = container
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(t.text_xs))
-                                .text_color(t.text_secondary)
-                                .child("SSL Mode"),
-                        )
-                        .child(self.render_button(
-                            "btn-cycle-ssl",
-                            ssl_mode_label(form.ssl_mode),
-                            t.bg_surface_elevated,
-                            t.bg_hover,
-                            t.text_primary,
-                            |this, _window, cx| {
-                                if let Some(f) = &mut this.profile_form {
-                                    f.ssl_mode = next_ssl_mode(f.ssl_mode);
-                                    cx.notify();
-                                }
-                            },
-                            cx,
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(t.text_xs))
-                                .text_color(t.text_secondary)
-                                .child("Password Policy"),
-                        )
-                        .child(self.render_button(
-                            "btn-toggle-policy",
-                            form.password_policy.label(),
-                            t.bg_surface_elevated,
-                            t.bg_hover,
-                            t.text_primary,
-                            |this, _window, cx| {
-                                if let Some(f) = &mut this.profile_form {
-                                    f.password_policy = f.password_policy.toggle();
-                                    cx.notify();
-                                }
-                            },
-                            cx,
-                        )),
-                );
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(t.radius_sm))
+                            .bg(t.bg_surface)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(px(t.text_xs))
+                                    .text_color(t.text_secondary)
+                                    .child("SSL Mode"),
+                            )
+                            .child(self.render_button(
+                                "btn-cycle-ssl",
+                                ssl_mode_label(form.ssl_mode),
+                                t.bg_surface_elevated,
+                                t.bg_hover,
+                                t.text_primary,
+                                |this, _window, cx| {
+                                    if let Some(f) = &mut this.profile_form {
+                                        f.ssl_mode = next_ssl_mode(f.ssl_mode);
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(t.radius_sm))
+                            .bg(t.bg_surface)
+                            .border_1()
+                            .border_color(t.border_subtle)
+                            .child(
+                                div()
+                                    .text_size(px(t.text_xs))
+                                    .text_color(t.text_secondary)
+                                    .child("Password"),
+                            )
+                            .child(self.render_button(
+                                "btn-toggle-policy",
+                                form.password_policy.label(),
+                                t.bg_surface_elevated,
+                                t.bg_hover,
+                                t.text_primary,
+                                |this, _window, cx| {
+                                    if let Some(f) = &mut this.profile_form {
+                                        f.password_policy = f.password_policy.toggle();
+                                        cx.notify();
+                                    }
+                                },
+                                cx,
+                            )),
+                    ),
+            );
         }
 
         if form.engine != DbEngine::Sqlite {
@@ -3778,7 +3708,7 @@ impl InvokeDbView {
                 _ => None,
             };
             let view_ssh = cx.entity().clone();
-            container = container.child(render_ssh_profile_form(
+            body = body.child(render_ssh_profile_form(
                 &form.ssh,
                 focused,
                 t,
@@ -3791,491 +3721,100 @@ impl InvokeDbView {
         }
 
         if let Some(ref err) = form.validation_error {
-            container = container.child(
+            body = body.child(
                 div()
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(t.radius_sm))
+                    .bg(gpui::hsla(t.danger.h, t.danger.s, t.danger.l, 0.12))
+                    .border_1()
+                    .border_color(gpui::hsla(t.danger.h, t.danger.s, t.danger.l, 0.35))
                     .text_size(px(t.text_xs))
                     .text_color(t.danger)
                     .child(err.clone()),
             );
         }
 
-        container.child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(6.0))
-                .pt(px(4.0))
-                .child(self.render_button(
-                    "btn-form-cancel",
-                    "Cancel",
-                    t.bg_surface_elevated,
-                    t.bg_hover,
-                    t.text_secondary,
-                    |this, _window, cx| {
-                        this.profile_form = None;
-                        this.active_field = ActiveField::None;
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(self.render_button(
-                    "btn-form-save",
-                    "Save",
-                    t.accent,
-                    t.accent_hover,
-                    t.text_primary,
-                    |this, _window, cx| this.submit_profile_form(cx),
-                    cx,
-                )),
-        )
-    }
-
-    fn render_password_prompt(
-        &self,
-        prompt: &PasswordPromptState,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = &self.tokens;
         div()
+            .id("profile-form-modal")
             .flex()
             .flex_col()
-            .gap(px(6.0))
-            .p(px(t.spacing_sm))
-            .mx(px(t.spacing_sm))
-            .my(px(t.spacing_xs))
+            .w(px(520.0))
+            .max_h(px(680.0))
             .rounded(px(t.radius_md))
-            .bg(t.bg_surface)
+            .bg(t.bg_surface_elevated)
             .border_1()
-            .border_color(t.warning)
+            .border_color(t.border_strong)
             .child(
-                div()
-                    .text_size(px(t.text_xs))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .child(format!("Password for {}", prompt.profile_name)),
-            )
-            .child(self.render_input_field(
-                "field-prompt-pw",
-                "Always Ask (not saved to disk)",
-                &prompt.password,
-                "Enter password...",
-                true,
-                ActiveField::PromptPassword,
-                cx,
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(6.0))
-                    .child(self.render_button(
-                        "btn-prompt-cancel",
-                        "Cancel",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_secondary,
-                        |this, _window, cx| {
-                            this.password_prompt = None;
-                            this.active_field = ActiveField::None;
-                            cx.notify();
-                        },
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        "btn-prompt-connect",
-                        "Connect",
-                        t.accent,
-                        t.accent_hover,
-                        t.text_primary,
-                        |this, _window, cx| this.submit_password_prompt(cx),
-                        cx,
-                    )),
-            )
-    }
-
-    fn render_connection_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.tokens;
-        let mut list = div().flex().flex_col().gap(px(4.0)).px(px(t.spacing_sm));
-
-        if self.profiles.is_empty() {
-            return list.child(
-                div()
-                    .p(px(t.spacing_sm))
-                    .rounded(px(t.radius_sm))
-                    .bg(t.bg_surface)
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_muted)
-                    .child("No connections saved. Click '+ New Connection' to add PostgreSQL."),
-            );
-        }
-
-        for rt in &self.profiles {
-            let pid = rt.profile.id.clone();
-            let is_active = self.active_profile_id.as_deref() == Some(pid.as_str());
-            let connected = rt.is_connected();
-            let active_conns = rt.active_connection_count();
-            let dot_color = if rt.connecting || rt.core.profile_state == ProfileState::Closing {
-                t.warning
-            } else if connected {
-                t.success
-            } else if rt.last_error.is_some() || rt.core.profile_state == ProfileState::Dropped {
-                t.danger
-            } else {
-                t.text_disabled
-            };
-
-            let row_bg = if is_active {
-                t.bg_selected
-            } else {
-                t.bg_surface
-            };
-            let pid_select = pid.clone();
-            let pid_toggle = pid.clone();
-            let pid_edit = pid.clone();
-            let pid_delete = pid.clone();
-
-            let mut card = div()
-                .id(SharedString::from(format!("profile-row-{pid}")))
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .p(px(8.0))
-                .rounded(px(t.radius_md))
-                .bg(row_bg)
-                .border_1()
-                .border_color(if is_active {
-                    t.border_focus
-                } else {
-                    t.border_subtle
-                })
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        this.active_profile_id = Some(pid_select.clone());
-                        this.rebuild_schema_tree(cx);
-                        cx.notify();
-                    }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().w(px(8.0)).h(px(8.0)).rounded(px(4.0)).bg(dot_color))
-                        .child(
-                            div()
-                                .px(px(4.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(t.bg_input)
-                                .font_family(t.font_mono.clone())
-                                .text_size(px(10.0))
-                                .text_color(t.text_secondary)
-                                .child(engine_short_badge(rt.profile.config.engine)),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(t.text_sm))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(t.text_primary)
-                                .child(rt.profile.name.clone()),
-                        )
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(t.radius_sm))
-                                .bg(t.bg_input)
-                                .text_size(px(t.text_xs))
-                                .text_color(if active_conns > 0 {
-                                    t.success
-                                } else {
-                                    t.text_muted
-                                })
-                                .child(format!("{active_conns} conn")),
-                        ),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.text_xs))
-                        .text_color(t.text_muted)
-                        .child(rt.profile.endpoint_display()),
-                );
-
-            if let Some(ref err) = rt.last_error {
-                card = card.child(
-                    div()
-                        .text_size(px(t.text_xs))
-                        .text_color(t.danger)
-                        .child(err.clone()),
-                );
-            }
-
-            let connect_label = if rt.connecting {
-                "Connecting..."
-            } else if connected {
-                "Disconnect"
-            } else {
-                "Connect"
-            };
-
-            card = card.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .pt(px(2.0))
-                    .child(self.render_button(
-                        format!("btn-conn-{pid}"),
-                        connect_label,
-                        if connected {
-                            t.bg_surface_elevated
-                        } else {
-                            t.accent
-                        },
-                        if connected {
-                            t.bg_hover
-                        } else {
-                            t.accent_hover
-                        },
-                        t.text_primary,
-                        move |this, window, cx| {
-                            if connected {
-                                this.request_disconnect_profile(&pid_toggle, cx);
-                            } else {
-                                this.request_connect_profile(&pid_toggle, window, cx);
-                            }
-                        },
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        format!("btn-edit-{pid}"),
-                        "Edit",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_secondary,
-                        move |this, window, cx| this.open_edit_profile_form(&pid_edit, window, cx),
-                        cx,
-                    ))
-                    .child(self.render_button(
-                        format!("btn-del-{pid}"),
-                        "Delete",
-                        t.bg_surface_elevated,
-                        t.danger,
-                        t.text_secondary,
-                        move |this, _window, cx| this.delete_profile(&pid_delete, cx),
-                        cx,
-                    )),
-            );
-
-            list = list.child(card);
-        }
-
-        list
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.tokens;
-        let view_entity: Entity<Self> = cx.entity().clone();
-        let filter_focused = self.active_field == ActiveField::SchemaFilter;
-        let filter_display = if self.schema_filter.is_empty() {
-            "Filter tables, views, functions...".to_string()
-        } else {
-            self.schema_filter.clone()
-        };
-
-        let table_count = self
-            .active_profile()
-            .map(|p| p.schema_cache.table_count())
-            .unwrap_or(0);
-
-        let mut sidebar = div()
-            .flex()
-            .flex_col()
-            .w(px(t.sidebar_width))
-            .h_full()
-            .bg(t.bg_sidebar)
-            .border_r_1()
-            .border_color(t.border_subtle);
-
-        // Connection Manager header
-        sidebar = sidebar.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .px(px(t.spacing_md))
-                .py(px(t.spacing_sm))
-                .child(
-                    div()
-                        .text_size(px(t.text_xs))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(t.text_muted)
-                        .child("CONNECTIONS"),
-                )
-                .child(
-                    div()
-                        .text_size(px(t.text_xs))
-                        .text_color(t.text_muted)
-                        .child(format!("{}", self.profiles.len())),
-                ),
-        );
-
-        // With SSH hops the form is taller than the window: it gets the whole
-        // sidebar and scrolls, so Save stays reachable.
-        if let Some(ref form) = self.profile_form {
-            return sidebar.child(
-                div()
-                    .id("profile-form-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .child(self.render_profile_form(form, cx)),
-            );
-        }
-
-        if let Some(ref prompt) = self.password_prompt {
-            sidebar = sidebar.child(self.render_password_prompt(prompt, cx));
-        }
-
-        sidebar = sidebar.child(
-            div()
-                .id("connection-list-scroll")
-                .max_h(px(260.0))
-                .overflow_y_scroll()
-                .pb(px(t.spacing_sm))
-                .child(self.render_connection_list(cx)),
-        );
-
-        // Divider + Schema Browser header
-        sidebar = sidebar
-            .child(
+                // Modal header
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .px(px(t.spacing_md))
-                    .py(px(t.spacing_sm))
-                    .border_t_1()
+                    .px(px(t.spacing_lg))
+                    .py(px(t.spacing_md))
+                    .border_b_1()
                     .border_color(t.border_subtle)
                     .child(
                         div()
-                            .text_size(px(t.text_xs))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(t.text_muted)
-                            .child("SCHEMA BROWSER"),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(Icon::new(IconName::Database, t.accent).size(15.0))
+                            .child(
+                                div()
+                                    .text_size(px(t.text_md))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text_primary)
+                                    .child(title),
+                            ),
                     )
                     .child(
-                        div()
-                            .text_size(px(t.text_xs))
-                            .text_color(t.text_muted)
-                            .child(format!("{table_count} cached")),
+                        icon_button("btn-form-close", IconName::Close, ButtonVariant::Ghost, t)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.profile_form = None;
+                                this.active_field = ActiveField::None;
+                                this.field_all_selected = false;
+                                cx.notify();
+                            })),
                     ),
             )
-            // Filter box
+            .child(body)
             .child(
-                div().px(px(t.spacing_sm)).pb(px(t.spacing_sm)).child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(8.0))
-                        .py(px(5.0))
-                        .rounded(px(t.radius_sm))
-                        .bg(t.bg_input)
-                        .border_1()
-                        .border_color(if filter_focused {
-                            t.border_focus
-                        } else {
-                            t.border_default
-                        })
-                        .child(
-                            div()
-                                .id("schema-filter-input")
-                                .flex_1()
-                                .text_size(px(t.text_xs))
-                                .text_color(if self.schema_filter.is_empty() {
-                                    t.text_muted
-                                } else {
-                                    t.text_primary
-                                })
-                                .cursor_text()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _ev, window, cx| {
-                                        this.active_field = ActiveField::SchemaFilter;
-                                        window.focus(&this.focus_handle);
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(if filter_focused {
-                                    format!("{filter_display}|")
-                                } else {
-                                    filter_display
-                                }),
-                        )
-                        .when(!self.schema_filter.is_empty(), |row| {
-                            row.child(self.render_button(
-                                "btn-clear-filter",
-                                "×",
-                                t.bg_surface_elevated,
-                                t.bg_hover,
-                                t.text_secondary,
-                                |this, _window, cx| {
-                                    this.schema_filter.clear();
-                                    this.rebuild_schema_tree(cx);
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                        }),
-                ),
-            )
-            // VirtualTreeElement for 10,000+ tables
-            .child(
+                // Sticky modal footer
                 div()
-                    .flex_1()
-                    .min_h(px(0.0))
-                    .size_full()
-                    .child(VirtualTreeElement::new(
-                        "schema-virtual-tree",
-                        self.tree_state.clone(),
-                        move |action, _window, cx: &mut App| {
-                            view_entity.update(cx, |this, cx| {
-                                this.handle_tree_action(action, cx);
-                            });
-                        },
-                    )),
-            );
-
-        sidebar
-    }
-
-    fn render_privilege_badge(&self, label: &'static str, allowed: bool) -> impl IntoElement {
-        let t = &self.tokens;
-        div()
-            .px(px(6.0))
-            .py(px(2.0))
-            .rounded(px(t.radius_sm))
-            .bg(if allowed {
-                t.bg_surface_elevated
-            } else {
-                t.bg_input
-            })
-            .border_1()
-            .border_color(if allowed { t.success } else { t.border_subtle })
-            .text_size(px(t.text_xs))
-            .text_color(if allowed { t.success } else { t.text_disabled })
-            .child(label)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .px(px(t.spacing_lg))
+                    .py(px(t.spacing_md))
+                    .border_t_1()
+                    .border_color(t.border_subtle)
+                    .child(
+                        ui_kit::button_base("btn-form-cancel", "Cancel", ButtonVariant::Ghost, t)
+                            .on_click(cx.listener(|this, _ev, _window, cx| {
+                                this.profile_form = None;
+                                this.active_field = ActiveField::None;
+                                this.field_all_selected = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui_kit::button_base(
+                            "btn-form-save",
+                            "Save Connection",
+                            ButtonVariant::Primary,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _ev, _window, cx| {
+                            this.submit_profile_form(cx);
+                        })),
+                    ),
+            )
     }
 
     fn render_file_path_bar(
@@ -4341,758 +3880,6 @@ impl InvokeDbView {
             ))
     }
 
-    fn render_sql_editor_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = &self.tokens;
-        let Some(tab) = self.editor_tabs.get(self.active_editor_tab) else {
-            return div().flex_1().bg(t.bg_app).into_any_element();
-        };
-
-        // Editor tab strip
-        let mut tab_bar = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .h(px(30.0))
-            .px(px(t.spacing_sm))
-            .bg(t.bg_sidebar)
-            .border_b_1()
-            .border_color(t.border_subtle);
-
-        for (idx, item) in self.editor_tabs.iter().enumerate() {
-            let is_active = idx == self.active_editor_tab;
-            let dirty = item.editor.read(cx).is_dirty();
-            let title = if dirty {
-                format!("{} •", item.core.title)
-            } else {
-                item.core.title.clone()
-            };
-            let bg = if is_active { t.bg_app } else { t.bg_sidebar };
-            let text_col = if is_active {
-                t.text_primary
-            } else {
-                t.text_muted
-            };
-            let can_close = self.editor_tabs.len() > 1;
-            let mut pill = div()
-                .id(("sql-tab", item.core.id.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .h(px(26.0))
-                .px(px(10.0))
-                .rounded_t(px(t.radius_sm))
-                .bg(bg)
-                .text_size(px(t.text_xs))
-                .text_color(text_col)
-                .cursor_pointer()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, _ev, _window, cx| {
-                        this.active_editor_tab = idx;
-                        this.main_mode = MainViewMode::SqlEditor;
-                        cx.notify();
-                    }),
-                )
-                .child(title);
-            if can_close {
-                pill = pill.child(
-                    div()
-                        .id(("sql-tab-close", item.core.id.0))
-                        .px(px(3.0))
-                        .text_color(t.text_muted)
-                        .hover(|s| s.text_color(t.text_primary))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _window, cx| {
-                                this.close_editor_tab(idx, cx);
-                            }),
-                        )
-                        .child("×"),
-                );
-            }
-            tab_bar = tab_bar.child(pill);
-        }
-
-        if self.ddl_viewer.is_some() {
-            tab_bar = tab_bar.child(div().ml_auto().child(self.render_button(
-                "btn-switch-ddl",
-                "View DDL",
-                t.bg_surface_elevated,
-                t.bg_hover,
-                t.text_secondary,
-                |this, _window, cx| {
-                    this.main_mode = MainViewMode::DdlViewer;
-                    cx.notify();
-                },
-                cx,
-            )));
-        }
-
-        let editor_read = tab.editor.read(cx);
-        let has_selection = !editor_read.selection_range().is_empty();
-        let is_dirty = editor_read.is_dirty();
-        let cursor_pos = editor_read.cursor_local_position();
-        let editor_width = editor_read.viewport_pixel_width();
-
-        let bound_label = tab.core.profile_id.as_deref().and_then(|pid| {
-            self.profiles
-                .iter()
-                .find(|p| p.profile.id == pid)
-                .map(|p| p.profile.name.as_str())
-        });
-
-        let view_for_toolbar = cx.entity().clone();
-        let toolbar = render_editor_toolbar(
-            &tab.core,
-            bound_label,
-            has_selection,
-            is_dirty,
-            t,
-            move |action, window, cx| {
-                view_for_toolbar.update(cx, |this, cx| {
-                    this.handle_toolbar_action(action, window, cx);
-                });
-            },
-        );
-
-        let conn_options: Vec<ConnectionOption> = self
-            .profiles
-            .iter()
-            .map(|rt| ConnectionOption {
-                id: rt.profile.id.clone(),
-                label: rt.profile.name.clone(),
-                connected: rt.is_connected(),
-            })
-            .collect();
-        let view_for_picker = cx.entity().clone();
-        let conn_banner = render_connection_picker_banner(
-            &tab.core,
-            &conn_options,
-            t,
-            move |pid, _window, cx| {
-                view_for_picker.update(cx, |this, cx| {
-                    this.bind_active_tab_profile(pid, cx);
-                });
-            },
-        );
-
-        let view_for_editor = cx.entity().clone();
-        let editor_el = SqlEditorElement::new(
-            ("sql-editor", tab.core.id.0),
-            tab.editor.clone(),
-            move |action, window, cx| {
-                view_for_editor.update(cx, |this, cx| {
-                    this.handle_editor_action(action, window, cx);
-                });
-            },
-        );
-        let view_for_completion = cx.entity().clone();
-        let editor_el = editor_el.on_completion_key(move |key, _window, cx| {
-            view_for_completion.update(cx, |this, cx| this.handle_completion_key(key, cx))
-        });
-
-        let mut editor_pane = div()
-            .relative()
-            .flex()
-            .flex_1()
-            .min_h(px(180.0))
-            .w_full()
-            .bg(t.bg_app)
-            .child(editor_el);
-
-        if tab.core.autocomplete.is_open() {
-            let view_for_ac = cx.entity().clone();
-            let popup = render_autocomplete_popup(
-                &tab.core.autocomplete,
-                t,
-                &self.autocomplete_scroll,
-                move |idx, _window, cx| {
-                    view_for_ac.update(cx, |this, cx| {
-                        this.accept_active_autocomplete(idx, cx);
-                    });
-                },
-            );
-            let popup_top = cursor_pos.map_or(px(36.0), |p| px((f32::from(p.y) + 22.0).max(24.0)));
-            // 368 = popup width plus a margin, so it never runs off the right edge.
-            let max_left = (f32::from(editor_width) - 368.0).max(48.0);
-            let popup_left =
-                cursor_pos.map_or(px(64.0), |p| px(f32::from(p.x).clamp(48.0, max_left)));
-            editor_pane = editor_pane.child(
-                div()
-                    .absolute()
-                    .top(popup_top)
-                    .left(popup_left)
-                    .child(popup),
-            );
-        }
-
-        let tab_id = tab.core.id.0;
-        let extras = self.tab_extras.get(&tab_id);
-        let in_explicit_tx = extras.is_some_and(TabExtras::is_in_explicit_tx);
-        let has_session = extras.is_some_and(|e| e.session_core.session_connected);
-
-        // Phase 3 Result Tabs strip + Explicit TX controls (Begin / Commit / Rollback)
-        let mut result_header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .h(px(30.0))
-            .px(px(t.spacing_sm))
-            .bg(t.bg_sidebar)
-            .border_t_1()
-            .border_b_1()
-            .border_color(t.border_subtle);
-
-        if tab.core.result_tabs.is_empty() {
-            result_header = result_header.child(
-                div()
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_muted)
-                    .child("Results"),
-            );
-        } else {
-            for (r_idx, rtab) in tab.core.result_tabs.iter().enumerate() {
-                let active = r_idx == tab.core.active_result_tab;
-                let bg = if active { t.bg_app } else { t.bg_sidebar };
-                let fg = if active { t.text_primary } else { t.text_muted };
-                result_header = result_header.child(
-                    div()
-                        .id(("res-tab-btn", rtab.id))
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(6.0))
-                        .h(px(24.0))
-                        .px(px(8.0))
-                        .rounded(px(t.radius_sm))
-                        .bg(bg)
-                        .text_size(px(t.text_xs))
-                        .text_color(fg)
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _ev, _window, cx| {
-                                this.sync_result_tab_to_grid(tab_id, r_idx, cx);
-                            }),
-                        )
-                        .child(format!("{} ({})", rtab.title, rtab.summary_badge())),
-                );
-            }
-        }
-
-        // Export button + Explicit TX controls for Q1 dogfooding
-        let mut tx_controls = div()
-            .ml_auto()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(4.0))
-            .child(self.render_button(
-                "btn-explain",
-                "Explain",
-                t.bg_surface_elevated,
-                t.bg_hover,
-                t.text_primary,
-                |this, _window, cx| this.open_explain(cx),
-                cx,
-            ))
-            .child(self.render_button(
-                "btn-export-result",
-                "Export",
-                t.bg_surface_elevated,
-                t.bg_hover,
-                t.text_primary,
-                move |this, _window, cx| {
-                    this.open_export_for_query_result(tab_id, cx);
-                },
-                cx,
-            ));
-        if in_explicit_tx {
-            tx_controls = tx_controls
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(t.radius_sm))
-                        .bg(t.accent_muted)
-                        .text_size(px(t.text_xs))
-                        .text_color(t.warning)
-                        .child("IN TX"),
-                )
-                .child(self.render_button(
-                    "btn-tx-commit",
-                    "Commit",
-                    t.success,
-                    t.accent_hover,
-                    t.bg_app,
-                    move |this, _window, _cx| {
-                        let _ = this
-                            .runtime
-                            .try_send(RuntimeCommand::CommitTabTx { tab_id });
-                    },
-                    cx,
-                ))
-                .child(self.render_button(
-                    "btn-tx-rollback",
-                    "Rollback",
-                    t.danger,
-                    t.bg_hover,
-                    t.text_primary,
-                    move |this, _window, _cx| {
-                        let _ = this
-                            .runtime
-                            .try_send(RuntimeCommand::RollbackTabTx { tab_id });
-                    },
-                    cx,
-                ));
-        } else if has_session {
-            tx_controls = tx_controls.child(self.render_button(
-                "btn-tx-begin",
-                "Begin TX",
-                t.bg_surface_elevated,
-                t.bg_hover,
-                t.text_secondary,
-                move |this, _window, _cx| {
-                    let _ = this.runtime.try_send(RuntimeCommand::BeginTabTx { tab_id });
-                },
-                cx,
-            ));
-        }
-        result_header = result_header.child(tx_controls);
-
-        let is_running = tab.core.active_result().is_some_and(|r| {
-            matches!(
-                r.status,
-                ResultTabStatus::Running | ResultTabStatus::Streaming
-            )
-        });
-
-        let results_body = if let Some(extras) = extras {
-            let grid_read = extras.grid_state.read(cx);
-            let selected_cell = grid_read.selected_cell();
-            let memory_status = grid_read.memory_status();
-
-            let view_toolbar = cx.entity().clone();
-            let grid_toolbar = render_grid_toolbar(
-                &extras.grid_panel,
-                selected_cell,
-                is_running,
-                memory_status,
-                t,
-                move |action, _window, cx| {
-                    view_toolbar.update(cx, |this, cx| {
-                        this.handle_grid_toolbar_action(tab_id, action, cx);
-                    });
-                },
-            );
-
-            let view_rls_rb = cx.entity().clone();
-            let view_rls_dismiss = cx.entity().clone();
-            let rls_banner = render_rls_error_banner(
-                &extras.grid_panel,
-                t,
-                move |_window, cx| {
-                    view_rls_rb.update(cx, |this, cx| {
-                        this.handle_grid_toolbar_action(
-                            tab_id,
-                            GridPanelToolbarAction::RollbackLocal,
-                            cx,
-                        );
-                    });
-                },
-                move |_window, cx| {
-                    view_rls_dismiss.update(cx, |this, cx| {
-                        if let Some(ex) = this.tab_extras.get_mut(&tab_id) {
-                            ex.grid_panel.dismiss_rls_banner();
-                        }
-                        cx.notify();
-                    });
-                },
-            );
-
-            let view_grid = cx.entity().clone();
-            let grid_el = VirtualGridElement::new(
-                ("result-virtual-grid", tab_id),
-                extras.grid_state.clone(),
-                move |action, _window, cx| {
-                    view_grid.update(cx, |this, cx| {
-                        this.handle_grid_action(tab_id, action, cx);
-                    });
-                },
-            );
-
-            let mut grid_row = div()
-                .flex()
-                .flex_row()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .child(div().flex_1().min_w(px(0.0)).h_full().child(grid_el));
-
-            if let Some(ref viewer) = extras.grid_panel.value_viewer {
-                let view_copy = cx.entity().clone();
-                let view_close = cx.entity().clone();
-                let vv_panel = render_value_viewer_panel(
-                    viewer,
-                    t,
-                    move |text, _window, cx| {
-                        view_copy.update(cx, |this, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
-                            this.status_message = "Cell value copied to clipboard".into();
-                            cx.notify();
-                        });
-                    },
-                    move |_window, cx| {
-                        view_close.update(cx, |this, cx| {
-                            if let Some(ex) = this.tab_extras.get_mut(&tab_id) {
-                                ex.grid_panel.close_value_viewer();
-                            }
-                            cx.notify();
-                        });
-                    },
-                );
-                grid_row = grid_row.child(div().w(px(320.0)).h_full().child(vv_panel));
-            }
-
-            div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h(px(0.0))
-                .w_full()
-                .child(grid_toolbar)
-                .child(rls_banner)
-                .child(grid_row)
-                .into_any_element()
-        } else {
-            div().flex_1().bg(t.bg_app).into_any_element()
-        };
-
-        let mut workspace = div()
-            .relative()
-            .flex()
-            .flex_1()
-            .flex_col()
-            .min_w(px(0.0))
-            .h_full()
-            .bg(t.bg_app)
-            .child(tab_bar)
-            .child(toolbar)
-            .when_some(self.file_dialog.as_ref(), |col, dialog| {
-                col.child(self.render_file_path_bar(dialog, cx))
-            })
-            .child(conn_banner)
-            .child(editor_pane)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .h(px(300.0))
-                    .w_full()
-                    .child(result_header)
-                    .child(results_body),
-            );
-
-        if let Some(extras) = extras
-            && extras.grid_panel.review_sql_open
-        {
-            let view_commit = cx.entity().clone();
-            let view_back = cx.entity().clone();
-            let review_modal = render_review_sql_modal(
-                &extras.grid_panel,
-                t,
-                move |_window, cx| {
-                    view_commit.update(cx, |this, cx| this.confirm_grid_review_commit(tab_id, cx));
-                },
-                move |_window, cx| {
-                    view_back.update(cx, |this, cx| this.close_grid_review_modal(tab_id, cx));
-                },
-            );
-            workspace = workspace.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    // Clicks and scrolling must not reach the editor or grid behind.
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
-                    .child(review_modal),
-            );
-        }
-
-        if let Some(ref param_form) = tab.core.pending_param_form {
-            let view = cx.entity().clone();
-            let modal = render_param_form(param_form, t, move |action, window, cx| {
-                view.update(cx, |this, cx| {
-                    this.handle_param_form_action(action, window, cx)
-                });
-            });
-            workspace = workspace.child(modal);
-        }
-
-        if let Some(ref unsafe_dialog) = tab.core.pending_unsafe_confirm {
-            let view_confirm = cx.entity().clone();
-            let view_cancel = cx.entity().clone();
-            let modal = render_unsafe_dml_dialog(
-                unsafe_dialog,
-                t,
-                move |_window, cx| {
-                    view_confirm.update(cx, |this, cx| this.confirm_unsafe_dml(cx));
-                },
-                move |_window, cx| {
-                    view_cancel.update(cx, |this, cx| this.cancel_unsafe_dml(cx));
-                },
-            );
-            workspace = workspace.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    // Clicks and scrolling must not reach the editor or grid behind.
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
-                    .child(modal),
-            );
-        }
-
-        workspace.into_any_element()
-    }
-
-    fn render_main_content(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(tool) = self.render_tool_view(cx) {
-            return tool;
-        }
-        if self.main_mode == MainViewMode::SqlEditor || self.ddl_viewer.is_none() {
-            return self.render_sql_editor_workspace(cx).into_any_element();
-        }
-        let t = &self.tokens;
-        let Some(ref viewer) = self.ddl_viewer else {
-            return self.render_sql_editor_workspace(cx).into_any_element();
-        };
-
-        let privileges: Option<TablePrivileges> = self
-            .profiles
-            .iter()
-            .find(|p| p.profile.id == viewer.profile_id)
-            .and_then(|p| {
-                p.schema_cache
-                    .table_privileges(&viewer.schema, &viewer.object_name)
-            });
-
-        let mut header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(t.spacing_sm))
-            .px(px(t.spacing_lg))
-            .py(px(t.spacing_md))
-            .bg(t.bg_surface)
-            .border_b_1()
-            .border_color(t.border_subtle)
-            .child(
-                div()
-                    .px(px(6.0))
-                    .py(px(2.0))
-                    .rounded(px(t.radius_sm))
-                    .bg(t.accent_muted)
-                    .text_size(px(t.text_xs))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .child(object_kind_badge(viewer.kind)),
-            )
-            .child(
-                div()
-                    .text_size(px(t.text_md))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(t.text_primary)
-                    .child(format!("{}.{}", viewer.schema, viewer.object_name)),
-            );
-
-        if let Some(privs) = privileges {
-            header = header.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(4.0))
-                    .ml(px(8.0))
-                    .child(self.render_privilege_badge("SELECT", privs.can_select))
-                    .child(self.render_privilege_badge("INSERT", privs.can_insert))
-                    .child(self.render_privilege_badge("UPDATE", privs.can_update))
-                    .child(self.render_privilege_badge("DELETE", privs.can_delete)),
-            );
-        }
-
-        header = header.child(
-            div()
-                .ml_auto()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(6.0))
-                .when_some(viewer.elapsed_ms, |row, ms| {
-                    row.child(
-                        div()
-                            .text_size(px(t.text_xs))
-                            .text_color(t.text_muted)
-                            .child(format!("{ms:.1} ms")),
-                    )
-                })
-                .child(self.render_button(
-                    "btn-back-to-editor",
-                    "← SQL Editor",
-                    t.bg_surface_elevated,
-                    t.bg_hover,
-                    t.text_secondary,
-                    |this, _window, cx| {
-                        this.main_mode = MainViewMode::SqlEditor;
-                        cx.notify();
-                    },
-                    cx,
-                ))
-                .child(self.render_button(
-                    "btn-export-schema-table",
-                    "Export Table",
-                    t.bg_surface_elevated,
-                    t.bg_hover,
-                    t.text_primary,
-                    {
-                        let pid = viewer.profile_id.clone();
-                        let schema = viewer.schema.clone();
-                        let table = viewer.object_name.clone();
-                        move |this, _window, cx| {
-                            this.open_export_for_schema_table(
-                                &pid,
-                                schema.clone(),
-                                table.clone(),
-                                cx,
-                            );
-                        }
-                    },
-                    cx,
-                ))
-                .when(viewer.kind == ObjectKind::Table, |row| {
-                    row.child(self.render_button(
-                        "btn-import-schema-table",
-                        "Import Data",
-                        t.bg_surface_elevated,
-                        t.bg_hover,
-                        t.text_primary,
-                        {
-                            let pid = viewer.profile_id.clone();
-                            let schema = viewer.schema.clone();
-                            let table = viewer.object_name.clone();
-                            move |this, _window, cx| {
-                                this.open_import_for_table(&pid, &schema, &table, cx);
-                            }
-                        },
-                        cx,
-                    ))
-                })
-                .child(self.render_button(
-                    "btn-refresh-ddl",
-                    "Refresh DDL",
-                    t.bg_surface_elevated,
-                    t.bg_hover,
-                    t.text_primary,
-                    |this, _window, cx| this.refresh_current_ddl(cx),
-                    cx,
-                ))
-                .child(self.render_button(
-                    "btn-copy-ddl",
-                    "Copy DDL",
-                    t.accent,
-                    t.accent_hover,
-                    t.text_primary,
-                    |this, _window, cx| this.copy_current_ddl(cx),
-                    cx,
-                )),
-        );
-
-        let body = if viewer.loading {
-            div()
-                .p(px(t.spacing_lg))
-                .text_size(px(t.text_sm))
-                .text_color(t.text_muted)
-                .child("Loading DDL from pg_catalog...")
-                .into_any_element()
-        } else if let Some(ref err) = viewer.error {
-            div()
-                .p(px(t.spacing_lg))
-                .text_size(px(t.text_sm))
-                .text_color(t.danger)
-                .child(format!("Failed to load DDL: {err}"))
-                .into_any_element()
-        } else if let Some(ref ddl) = viewer.ddl {
-            let mut lines_div = div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .p(px(t.spacing_md))
-                .rounded(px(t.radius_md))
-                .bg(t.bg_input)
-                .border_1()
-                .border_color(t.border_subtle)
-                .font_family(t.font_mono.clone())
-                .text_size(px(t.text_sm));
-
-            for (idx, line) in ddl.lines().enumerate() {
-                lines_div = lines_div.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .w(px(36.0))
-                                .text_color(t.text_disabled)
-                                .child(format!("{:>4}", idx + 1)),
-                        )
-                        .child(div().flex_1().text_color(t.text_primary).child(
-                            if line.is_empty() {
-                                " ".to_string()
-                            } else {
-                                line.to_string()
-                            },
-                        )),
-                );
-            }
-
-            div()
-                .id("ddl-code-scroll")
-                .flex_1()
-                .min_h(px(0.0))
-                .overflow_y_scroll()
-                .p(px(t.spacing_lg))
-                .child(lines_div)
-                .into_any_element()
-        } else {
-            div()
-                .p(px(t.spacing_lg))
-                .text_size(px(t.text_sm))
-                .text_color(t.text_muted)
-                .child("No DDL returned.")
-                .into_any_element()
-        };
-
-        div()
-            .flex()
-            .flex_1()
-            .flex_col()
-            .min_w(px(0.0))
-            .h_full()
-            .bg(t.bg_app)
-            .child(header)
-            .child(body)
-            .into_any_element()
-    }
 }
 
 trait FluentWhen: Sized {
@@ -5110,11 +3897,42 @@ trait FluentWhen: Sized {
 
 impl<E> FluentWhen for E {}
 
-impl Render for InvokeDbView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.dialog_open() && !self.focus_handle.is_focused(window) {
+impl InvokeDbView {
+    /// Keep the keyboard somewhere useful. A focused element that disappears
+    /// (closed tab, dismissed overlay) would otherwise swallow every shortcut.
+    fn settle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open() {
+            if !self.focus_handle.is_focused(window) {
+                window.focus(&self.focus_handle);
+            }
+            return;
+        }
+        let tab = self.editor_tabs.get(self.active_editor_tab);
+        let editor = tab.and_then(|t| t.editor.read(cx).focus_handle().cloned());
+        if std::mem::take(&mut self.focus_editor) {
+            let is_query = self.active_is_query() && self.active_field == ActiveField::None;
+            match &editor {
+                Some(handle) if is_query => window.focus(handle),
+                _ => window.focus(&self.focus_handle),
+            }
+            return;
+        }
+        let grid = tab
+            .and_then(|t| self.tab_extras.get(&t.core.id.0))
+            .and_then(|e| e.grid_state.read(cx).focus_handle().cloned());
+        let held = self.focus_handle.is_focused(window)
+            || editor.is_some_and(|h| h.is_focused(window))
+            || grid.is_some_and(|h| h.is_focused(window));
+        if !held {
             window.focus(&self.focus_handle);
         }
+    }
+}
+
+impl Render for InvokeDbView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.collect_notice(cx);
+        self.settle_focus(window, cx);
         // Schedule post-first-paint hook ONCE so cold start (< 300 ms) performs zero blocking I/O.
         if !self.first_frame_scheduled {
             self.first_frame_scheduled = true;
@@ -5133,9 +3951,11 @@ impl Render for InvokeDbView {
             .flex_row()
             .flex_1()
             .min_h(px(0.0))
-            .size_full()
-            .child(self.render_sidebar(cx))
-            .child(self.render_main_content(cx));
+            .w_full();
+        if self.sidebar_open {
+            body_row = body_row.child(self.render_sidebar(cx));
+        }
+        body_row = body_row.child(self.render_workspace(cx));
 
         if self.history_open {
             let active_pid = self
@@ -5177,13 +3997,15 @@ impl Render for InvokeDbView {
                 },
                 move |sql, _window, cx| {
                     v_select.update(cx, |this, cx| {
+                        if !this.active_is_query() {
+                            this.open_new_editor_tab(cx);
+                        }
                         if let Some(tab) = this.editor_tabs.get(this.active_editor_tab) {
                             tab.editor.update(cx, |ed, cx| {
                                 ed.replace_all(&sql);
                                 cx.notify();
                             });
-                            this.main_mode = MainViewMode::SqlEditor;
-                            this.status_message = "Loaded query from history".into();
+                            this.notice = "Loaded query from history".into();
                         }
                         cx.notify();
                     });
@@ -5215,8 +4037,8 @@ impl Render for InvokeDbView {
             .id("invoke-db-root")
             .relative()
             .track_focus(&self.focus_handle)
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _window, cx| {
-                this.handle_key_down(ev, cx);
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                this.handle_key_down(ev, window, cx);
             }))
             .flex()
             .flex_col()
@@ -5224,28 +4046,24 @@ impl Render for InvokeDbView {
             .bg(t.bg_app)
             .text_color(t.text_primary)
             .font_family(t.font_sans.clone())
+            .text_size(px(t.text_md))
             .child(self.render_top_bar(cx))
             .child(body_row)
-            .child(
+            .child(self.render_status_bar(cx));
+
+        if let Some(ref form) = self.profile_form {
+            root = root.child(
                 div()
+                    .absolute()
+                    .inset_0()
+                    .occlude()
                     .flex()
-                    .flex_row()
                     .items_center()
-                    .justify_between()
-                    .h(px(24.0))
-                    .px(px(t.spacing_md))
-                    .bg(t.bg_surface)
-                    .border_t_1()
-                    .border_color(t.border_subtle)
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_secondary)
-                    .child(self.status_message.clone())
-                    .child(
-                        div()
-                            .text_color(t.text_muted)
-                            .child("PostgreSQL · MySQL · SQLite · MVP"),
-                    ),
+                    .justify_center()
+                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+                    .child(self.render_profile_form(form, cx)),
             );
+        }
 
         if let Some(ref export_dialog) = self.export_dialog {
             let v_export = cx.entity().clone();
@@ -5273,6 +4091,14 @@ impl Render for InvokeDbView {
                     .child(modal),
             );
         }
+
+        if let Some(ref prompt) = self.password_prompt {
+            root = root.child(self.render_password_prompt(prompt, cx));
+        }
+        root = root
+            .children(self.render_delete_confirm(cx))
+            .children(self.render_palette(cx))
+            .children(self.render_menu(cx));
 
         for modal in self.render_data_tool_modals(cx) {
             root = root.child(modal);
@@ -5330,6 +4156,7 @@ impl Render for InvokeDbView {
                 },
             ));
         }
+        root = root.children(self.render_toast(cx));
         if let Some(modal) = self.host_key_modals.front() {
             let v_host = cx.entity().clone();
             root = root.child(render_host_key_modal(
@@ -5348,6 +4175,20 @@ impl Render for InvokeDbView {
 #[cfg(test)]
 mod tests {
     use super::is_plain_select;
+
+    #[test]
+    fn the_space_bar_types_a_space() {
+        let space = gpui::Keystroke {
+            key: "space".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::typed_text(&space).as_deref(), Some(" "));
+        let enter = gpui::Keystroke {
+            key: "enter".into(),
+            ..Default::default()
+        };
+        assert_eq!(super::typed_text(&enter), None);
+    }
 
     #[test]
     fn only_a_leading_select_may_be_repeated() {

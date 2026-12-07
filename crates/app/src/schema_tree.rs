@@ -223,7 +223,7 @@ fn push_table_node(
     let has_columns = !table.columns.is_empty();
     let expanded = has_columns && !filtering && expanded_nodes.contains(&id);
     let detail = if has_columns {
-        Some(SharedString::from(format!("{} cols", table.columns.len())))
+        Some(SharedString::from(table.columns.len().to_string()))
     } else {
         None
     };
@@ -237,6 +237,7 @@ fn push_table_node(
         expandable: has_columns,
         expanded,
         loading: false,
+        status: None,
     });
 
     if expanded {
@@ -250,6 +251,7 @@ fn push_table_node(
                 expandable: false,
                 expanded: false,
                 loading: false,
+                status: None,
             });
         }
     }
@@ -304,12 +306,13 @@ pub fn build_schema_tree(profile: &ProfileRuntimeState, filter: &str) -> Vec<Tre
                 id: db_id,
                 label: SharedString::from(db_name.to_string()),
                 detail: (!schemas.is_empty())
-                    .then(|| SharedString::from(format!("{} schemas", schemas.len()))),
+                    .then(|| SharedString::from(schemas.len().to_string())),
                 kind: TreeNodeKind::Database,
                 depth: 0,
                 expandable: true,
                 expanded: true,
                 loading: false,
+                status: None,
             });
 
             for schema in &schemas {
@@ -333,12 +336,13 @@ pub fn build_schema_tree(profile: &ProfileRuntimeState, filter: &str) -> Vec<Tre
             id: db_id,
             label: SharedString::from(db_name.to_string()),
             detail: (!schemas.is_empty())
-                .then(|| SharedString::from(format!("{} schemas", schemas.len()))),
+                .then(|| SharedString::from(schemas.len().to_string())),
             kind: TreeNodeKind::Database,
             depth: 0,
             expandable: true,
             expanded: db_expanded,
             loading: false,
+            status: None,
         });
 
         if !db_expanded {
@@ -385,14 +389,11 @@ fn append_schema_unfiltered(
     };
 
     let detail = if loading {
-        Some(SharedString::from("loading..."))
+        Some(SharedString::from("loading…"))
     } else if profile.loaded_schemas.contains(&schema.name)
         || table_count + view_count + fn_count > 0
     {
-        Some(SharedString::from(format!(
-            "{} objs",
-            table_count + view_count + fn_count
-        )))
+        Some(SharedString::from((table_count + view_count + fn_count).to_string()))
     } else {
         None
     };
@@ -406,6 +407,7 @@ fn append_schema_unfiltered(
         expandable: true,
         expanded,
         loading,
+        status: None,
     });
 
     if !expanded {
@@ -424,6 +426,7 @@ fn append_schema_unfiltered(
         expandable: table_count > 0,
         expanded: tables_expanded && table_count > 0,
         loading: false,
+        status: None,
     });
     if tables_expanded {
         if !tables.is_empty() {
@@ -442,6 +445,7 @@ fn append_schema_unfiltered(
                     expandable: false,
                     expanded: false,
                     loading: false,
+                    status: None,
                 });
             }
         }
@@ -459,6 +463,7 @@ fn append_schema_unfiltered(
         expandable: view_count > 0,
         expanded: views_expanded && view_count > 0,
         loading: false,
+        status: None,
     });
     if views_expanded {
         if !views.is_empty() {
@@ -476,6 +481,7 @@ fn append_schema_unfiltered(
                     expandable: false,
                     expanded: false,
                     loading: false,
+                    status: None,
                 });
             }
         }
@@ -493,6 +499,7 @@ fn append_schema_unfiltered(
         expandable: fn_count > 0,
         expanded: fns_expanded && fn_count > 0,
         loading: false,
+        status: None,
     });
     if fns_expanded {
         if !functions.is_empty() {
@@ -507,6 +514,7 @@ fn append_schema_unfiltered(
                     expandable: false,
                     expanded: false,
                     loading: false,
+                    status: None,
                 });
             }
         } else {
@@ -520,6 +528,7 @@ fn append_schema_unfiltered(
                     expandable: false,
                     expanded: false,
                     loading: false,
+                    status: None,
                 });
             }
         }
@@ -599,6 +608,7 @@ fn append_schema_filtered(
         expandable: true,
         expanded: total_hits > 0,
         loading: profile.loading_schemas.contains(&schema.name),
+        status: None,
     });
 
     if table_hits > 0 {
@@ -611,6 +621,7 @@ fn append_schema_filtered(
             expandable: true,
             expanded: true,
             loading: false,
+            status: None,
         });
         for table in matched_tables {
             push_table_node(out, table, &profile.expanded_nodes, true);
@@ -625,6 +636,7 @@ fn append_schema_filtered(
                 expandable: false,
                 expanded: false,
                 loading: false,
+                status: None,
             });
         }
     }
@@ -639,6 +651,7 @@ fn append_schema_filtered(
             expandable: true,
             expanded: true,
             loading: false,
+            status: None,
         });
         for view in matched_views {
             push_table_node(out, view, &profile.expanded_nodes, true);
@@ -653,6 +666,7 @@ fn append_schema_filtered(
                 expandable: false,
                 expanded: false,
                 loading: false,
+                status: None,
             });
         }
     }
@@ -667,6 +681,7 @@ fn append_schema_filtered(
             expandable: true,
             expanded: true,
             loading: false,
+            status: None,
         });
         for func in matched_fns {
             out.push(TreeNode {
@@ -679,6 +694,7 @@ fn append_schema_filtered(
                 expandable: false,
                 expanded: false,
                 loading: false,
+                status: None,
             });
         }
         for name in matched_summary_fns {
@@ -691,6 +707,7 @@ fn append_schema_filtered(
                 expandable: false,
                 expanded: false,
                 loading: false,
+                status: None,
             });
         }
     }

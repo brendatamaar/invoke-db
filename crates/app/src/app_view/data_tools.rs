@@ -17,7 +17,7 @@ use crate::backup_ui::{
 use crate::import_ui::{ImportDialogAction, ImportDialogState, ImportEffect, render_import_modal};
 use crate::runtime::{RuntimeCommand, RuntimeEvent};
 
-use super::InvokeDbView;
+use super::{InvokeDbView, typed_text};
 
 pub(super) struct ImportSession {
     profile_id: String,
@@ -118,7 +118,7 @@ impl InvokeDbView {
             return;
         };
         if !rt.is_connected() {
-            self.status_message = "Connect the profile before importing".into();
+            self.notice = "Connect the profile before importing".into();
             cx.notify();
             return;
         }
@@ -127,7 +127,7 @@ impl InvokeDbView {
             .get_table(schema, table)
             .filter(|t| t.kind == ObjectKind::Table)
         else {
-            self.status_message = format!("{schema}.{table} is not a loaded table");
+            self.notice = format!("{schema}.{table} is not a loaded table");
             cx.notify();
             return;
         };
@@ -167,7 +167,7 @@ impl InvokeDbView {
                 if sent {
                     self.begin_job_session(JobKind::Import, &profile_id);
                 }
-                self.status_message = if sent {
+                self.notice = if sent {
                     "Importing...".into()
                 } else {
                     "Runtime busy — import not started".into()
@@ -199,7 +199,7 @@ impl InvokeDbView {
             }
             _ if mods.control || mods.alt || mods.platform => return true,
             _ => {
-                if let Some(text) = event.keystroke.key_char.as_ref() {
+                if let Some(text) = typed_text(&event.keystroke) {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         session.dialog.type_text(&clean);
@@ -244,7 +244,7 @@ impl InvokeDbView {
             }
             _ if mods.control || mods.alt || mods.platform => return true,
             _ => {
-                if let Some(text) = event.keystroke.key_char.as_ref() {
+                if let Some(text) = typed_text(&event.keystroke) {
                     let clean: String = text.chars().filter(|c| !c.is_control()).collect();
                     if !clean.is_empty() {
                         session.dialog.type_text(&clean);
@@ -269,12 +269,12 @@ impl InvokeDbView {
             return;
         }
         let Some(rt) = self.active_profile().filter(|rt| rt.is_connected()) else {
-            self.status_message = "Connect a Postgres or MySQL profile first".into();
+            self.notice = "Connect a Postgres or MySQL profile first".into();
             cx.notify();
             return;
         };
         if rt.profile.config.engine == DbEngine::Sqlite {
-            self.status_message =
+            self.notice =
                 "SQLite has no pg_dump/mysqldump — copy the database file instead".into();
             cx.notify();
             return;
@@ -353,9 +353,9 @@ impl InvokeDbView {
                 });
                 if sent {
                     self.begin_job_session(JobKind::Backup, &profile_id);
-                    self.status_message = "Backup / restore running...".into();
+                    self.notice = "Backup / restore running...".into();
                 } else {
-                    self.status_message = "Runtime busy — backup not started".into();
+                    self.notice = "Runtime busy — backup not started".into();
                 }
             }
             BackupDialogEffect::Cancel => {
@@ -413,7 +413,7 @@ impl InvokeDbView {
             }
             RuntimeEvent::BackupFinished { profile_id, result } => {
                 self.end_job_session(JobKind::Backup, &profile_id);
-                self.status_message = match &result {
+                self.notice = match &result {
                     Ok(report) => format!("Backup / restore finished: {:?}", report.outcome),
                     Err(e) => format!("Backup / restore failed: {e}"),
                 };
@@ -427,7 +427,7 @@ impl InvokeDbView {
             RuntimeEvent::Import { profile_id, event } => {
                 if let crate::import_ui::ImportEvent::Finished(report) = &event {
                     self.end_job_session(JobKind::Import, &profile_id);
-                    self.status_message = if report.committed() {
+                    self.notice = if report.committed() {
                         format!("Import committed: {} row(s)", report.rows_inserted)
                     } else {
                         "Import rolled back".into()

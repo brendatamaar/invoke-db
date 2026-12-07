@@ -12,10 +12,14 @@ use std::rc::Rc;
 use db_core::storage::{CellKind, ColumnMeta, ResultPage};
 use db_sql::format_sql;
 use gpui::{
-    AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, hsla, px, white,
 };
-use ui_kit::{ButtonVariant, SqlEditorState, ThemeTokens, button_base, empty_state, status_pill};
+use ui_kit::{
+    ButtonVariant, Icon, IconName, SqlEditorState, ThemeTokens, button_base, button_with_icon,
+    empty_state, icon_button, status_pill, tooltip,
+};
 
 use db_core::driver::NamedParam;
 
@@ -445,16 +449,15 @@ impl EditorTab {
     }
 }
 
-/// Mouse-first toolbar actions emitted by [`render_editor_toolbar`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Actions emitted by [`render_editor_toolbar`]. Menu actions carry the
+/// pointer position so the dropdown opens next to its button.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EditorToolbarAction {
-    RunAtCursor,
-    RunSelection,
-    RunAll,
-    FormatSql,
-    OpenFile,
-    SaveFile,
-    PickConnection,
+    Run,
+    RunMenu(Point<Pixels>),
+    Format,
+    MoreMenu(Point<Pixels>),
+    ConnectionMenu(Point<Pixels>),
 }
 
 /// Connection entry displayed in [`render_connection_picker_banner`].
@@ -479,122 +482,83 @@ fn status_color(status: ResultTabStatus, tokens: &ThemeTokens) -> Hsla {
     }
 }
 
-/// Mouse-first SQL editor toolbar with Run / Run Selection / Run All, Format SQL,
-/// Open / Save `.sql`, and bound connection indicator/picker button.
+/// Editor toolbar: one primary Run button with its dropdown, Format, a menu for
+/// the rest, and the connection this tab runs on.
+///
+/// `connected` is `None` when no connection is bound.
 pub fn render_editor_toolbar(
     core: &EditorTabCore,
-    bound_connection_label: Option<&str>,
-    has_selection: bool,
-    is_dirty: bool,
+    context_label: &str,
+    connected: Option<bool>,
     tokens: &ThemeTokens,
     on_action: impl Fn(EditorToolbarAction, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let on_action = Rc::new(on_action);
     let tab_key = core.id.0;
 
-    let make_cb = |action: EditorToolbarAction| {
+    let click = |action: EditorToolbarAction| {
         let cb = Rc::clone(&on_action);
         move |_ev: &gpui::ClickEvent, window: &mut Window, cx: &mut App| cb(action, window, cx)
     };
-
-    let run_sel_variant = if has_selection {
-        ButtonVariant::Secondary
-    } else {
-        ButtonVariant::Ghost
+    let open_menu = |menu: fn(Point<Pixels>) -> EditorToolbarAction| {
+        let cb = Rc::clone(&on_action);
+        move |ev: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            cb(menu(ev.position), window, cx);
+        }
     };
 
-    let conn_label = bound_connection_label.unwrap_or("Select Connection");
-    let conn_dot = if bound_connection_label.is_some() {
-        tokens.success
-    } else {
-        tokens.warning
-    };
-
-    let mut left_group = div()
+    let accent_hover = tokens.accent_hover;
+    let split = div()
         .flex()
         .flex_row()
-        .items_center()
-        .gap(px(tokens.spacing_xs))
+        .mr(px(6.0))
         .child(
-            button_base(
-                ("editor-run-cursor", tab_key),
+            button_with_icon(
+                ("editor-run", tab_key),
+                IconName::Play,
                 "Run",
                 ButtonVariant::Primary,
                 tokens,
             )
-            .on_click(make_cb(EditorToolbarAction::RunAtCursor)),
+            .rounded_r_none()
+            .tooltip(tooltip("Run statement  Ctrl ↵"))
+            .on_click(click(EditorToolbarAction::Run)),
         )
         .child(
-            button_base(
-                ("editor-run-selection", tab_key),
-                "Run Selection",
-                run_sel_variant,
-                tokens,
-            )
-            .on_click(make_cb(EditorToolbarAction::RunSelection)),
-        )
-        .child(
-            button_base(
-                ("editor-run-all", tab_key),
-                "Run All",
-                ButtonVariant::Secondary,
-                tokens,
-            )
-            .on_click(make_cb(EditorToolbarAction::RunAll)),
-        )
-        .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(tokens.border_subtle))
-        .child(
-            button_base(
-                ("editor-format-sql", tab_key),
-                "Format SQL",
-                ButtonVariant::Secondary,
-                tokens,
-            )
-            .on_click(make_cb(EditorToolbarAction::FormatSql)),
-        )
-        .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(tokens.border_subtle))
-        .child(
-            button_base(
-                ("editor-open-sql", tab_key),
-                "Open .sql",
-                ButtonVariant::Ghost,
-                tokens,
-            )
-            .on_click(make_cb(EditorToolbarAction::OpenFile)),
-        )
-        .child(
-            button_base(
-                ("editor-save-sql", tab_key),
-                if is_dirty { "Save .sql •" } else { "Save .sql" },
-                ButtonVariant::Ghost,
-                tokens,
-            )
-            .on_click(make_cb(EditorToolbarAction::SaveFile)),
-        );
-
-    if let Some(ref msg) = core.status_message {
-        left_group = left_group.child(
             div()
-                .ml(px(tokens.spacing_sm))
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
-                .child(SharedString::from(msg.clone())),
+                .id(("editor-run-menu", tab_key))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(20.0))
+                .h(px(tokens.control_height))
+                .rounded_r(px(tokens.radius_sm))
+                .bg(tokens.accent)
+                .border_l_1()
+                .border_color(hsla(0.0, 0.0, 1.0, 0.22))
+                .cursor_pointer()
+                .hover(move |s| s.bg(accent_hover))
+                .on_mouse_down(MouseButton::Left, open_menu(EditorToolbarAction::RunMenu))
+                .child(Icon::new(IconName::ChevronDown, white()).size(11.0)),
         );
-    }
 
-    let hover_bg = tokens.bg_hover;
+    let dot = match connected {
+        Some(true) => tokens.success,
+        Some(false) => tokens.text_disabled,
+        None => tokens.warning,
+    };
+    let hover_fg = tokens.text_primary;
     let strong_border = tokens.border_strong;
-    let conn_picker_btn = div()
+    let picker = div()
         .id(("editor-conn-picker", tab_key))
+        .ml_auto()
         .flex()
         .flex_row()
         .items_center()
         .gap(px(6.0))
-        .h(px(26.0))
-        .px(px(tokens.spacing_sm + 2.0))
+        .h(px(tokens.control_height))
+        .px(px(tokens.spacing_sm))
         .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface_elevated)
         .border_1()
         .border_color(if core.needs_connection_picker {
             tokens.warning
@@ -602,29 +566,51 @@ pub fn render_editor_toolbar(
             tokens.border_default
         })
         .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tokens.text_primary)
+        .text_size(px(tokens.text_sm))
+        .text_color(tokens.text_secondary)
         .cursor_pointer()
-        .hover(move |s| s.bg(hover_bg).border_color(strong_border))
-        .on_click(make_cb(EditorToolbarAction::PickConnection))
-        .child(div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(conn_dot))
-        .child(SharedString::from(conn_label.to_string()));
+        .hover(move |s| s.border_color(strong_border).text_color(hover_fg))
+        .on_mouse_down(
+            MouseButton::Left,
+            open_menu(EditorToolbarAction::ConnectionMenu),
+        )
+        .child(div().size(px(6.0)).rounded_full().bg(dot))
+        .child(SharedString::from(context_label.to_string()))
+        .child(Icon::new(IconName::ChevronDown, tokens.text_muted).size(11.0));
 
     div()
         .id(("editor-toolbar", tab_key))
         .flex()
+        .flex_none()
         .flex_row()
         .items_center()
-        .justify_between()
+        .gap(px(tokens.spacing_xs))
         .w_full()
-        .h(px(tokens.header_height))
-        .px(px(tokens.spacing_md))
-        .bg(tokens.bg_surface)
+        .h(px(38.0))
+        .px(px(10.0))
         .border_b_1()
         .border_color(tokens.border_subtle)
-        .child(left_group)
-        .child(conn_picker_btn)
+        .child(split)
+        .child(
+            icon_button(
+                ("editor-format-sql", tab_key),
+                IconName::Format,
+                ButtonVariant::Ghost,
+                tokens,
+            )
+            .tooltip(tooltip("Format SQL  Shift Alt F"))
+            .on_click(click(EditorToolbarAction::Format)),
+        )
+        .child(
+            icon_button(
+                ("editor-more", tab_key),
+                IconName::More,
+                ButtonVariant::Ghost,
+                tokens,
+            )
+            .on_mouse_down(MouseButton::Left, open_menu(EditorToolbarAction::MoreMenu)),
+        )
+        .child(picker)
         .into_any_element()
 }
 
@@ -1242,7 +1228,8 @@ mod tests {
 
         // Headless GPUI rendering of toolbar, connection banner, and all result tab states.
         let tokens = theme();
-        let _toolbar = render_editor_toolbar(&core, Some("Local PG"), false, false, &tokens, |_, _, _| {});
+        let _toolbar =
+            render_editor_toolbar(&core, "Local PG", Some(true), &tokens, |_, _, _| {});
         let _banner = render_connection_picker_banner(
             &core,
             &[ConnectionOption {
