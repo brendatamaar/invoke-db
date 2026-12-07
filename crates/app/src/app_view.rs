@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use db_core::connection::{ConnOwner, ProfileEffect, ProfileInput, ProfileState, SessionId};
-use db_core::driver::{DbEngine, SslMode};
+use db_core::driver::{DbEngine, NamedParam, SslMode};
 use db_core::export::ExportSource;
 use db_core::schema::{DatabaseInfo, ObjectKind, SchemaCache, TablePrivileges};
 use db_core::session::{
@@ -31,9 +31,9 @@ use ui_kit::{
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::editor_tab::{
     ConnectionOption, EditorTab, EditorTabCore, EditorTabId, EditorToolbarAction,
-    ExecutionDispatch, ResultTabStatus, RunScope, SchemaCacheCatalog, SqlFileBindings,
-    render_autocomplete_popup, render_connection_picker_banner, render_editor_toolbar,
-    render_unsafe_dml_dialog,
+    ExecutionDispatch, QueryResultTab, ResultTabStatus, RunScope, SchemaCacheCatalog,
+    SqlFileBindings, render_autocomplete_popup, render_connection_picker_banner,
+    render_editor_toolbar, render_unsafe_dml_dialog,
 };
 use crate::export_ui::{
     ExportDialogAction, ExportDialogState, default_database_for_engine, default_port_for_engine,
@@ -110,6 +110,8 @@ struct TabExtras {
     session_core: SessionCore,
     bound_result_tab_id: Option<u64>,
     last_table_hint: Option<(String, String)>,
+    /// Parameters of the last run, needed to reload a result after a commit.
+    last_params: Vec<NamedParam>,
 }
 
 impl TabExtras {
@@ -119,11 +121,18 @@ impl TabExtras {
             SessionInput::OpenTab(SessionMode::AutoCommit),
         );
         Self {
-            grid_state: cx.new(|_| VirtualGridState::new()),
+            // Without a focus handle the grid never receives key presses, so the
+            // inline cell editor ignores Enter, Escape and typing.
+            grid_state: cx.new(|cx| {
+                let mut grid = VirtualGridState::new();
+                grid.set_focus_handle(cx.focus_handle());
+                grid
+            }),
             grid_panel: GridPanelState::new(),
             session_core,
             bound_result_tab_id: None,
             last_table_hint: None,
+            last_params: Vec::new(),
         }
     }
 
@@ -195,6 +204,16 @@ fn infer_single_table_from_sql(sql: &str) -> Option<(Option<String>, String)> {
         }
         _ => None,
     }
+}
+
+/// Only a statement that starts with `SELECT` may be run again by itself.
+/// Grids can also be editable for e.g. `DELETE FROM t RETURNING *`, which must
+/// never be repeated behind the user's back.
+fn is_plain_select(sql: &str) -> bool {
+    db_sql::tokenize(sql)
+        .iter()
+        .find(|t| !t.kind.is_trivia())
+        .is_some_and(|t| t.is_keyword("SELECT"))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1057,7 +1076,7 @@ impl InvokeDbView {
             }
             RuntimeEvent::EditCommitSucceeded {
                 tab_id,
-                result_tab_id: _,
+                result_tab_id,
             } => {
                 if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
                     let _ = extras.grid_panel.on_commit_succeeded();
@@ -1067,7 +1086,12 @@ impl InvokeDbView {
                         cx.notify();
                     });
                 }
-                self.status_message = "Inline edits committed".into();
+                // The grid still holds the rows fetched before the commit.
+                self.status_message = if self.reload_result(tab_id, result_tab_id) {
+                    "Inline edits committed; result reloaded".into()
+                } else {
+                    "Inline edits committed; run the query again to see the new values".into()
+                };
             }
             RuntimeEvent::EditCommitPermissionDenied {
                 tab_id,
@@ -2603,6 +2627,9 @@ impl InvokeDbView {
         };
 
         let stmt_count = statements.len();
+        if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+            extras.last_params = params.clone();
+        }
         let _ = self.runtime.try_send(RuntimeCommand::ExecuteStatements {
             tab_id,
             profile_id,
@@ -2613,6 +2640,48 @@ impl InvokeDbView {
             params,
         });
         self.status_message = format!("Executing {stmt_count} statement(s)...");
+    }
+
+    /// Run one `SELECT` result again in place. `false` when it is not safe or
+    /// not possible to do so.
+    fn reload_result(&mut self, tab_id: u64, result_tab_id: u64) -> bool {
+        let params = self
+            .tab_extras
+            .get(&tab_id)
+            .map(|e| e.last_params.clone())
+            .unwrap_or_default();
+        let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) else {
+            return false;
+        };
+        let Some(profile) = tab.core.profile_id.as_deref().and_then(|pid| {
+            self.profiles
+                .iter()
+                .find(|p| p.profile.id == pid)
+                .map(|rt| rt.profile.clone())
+        }) else {
+            return false;
+        };
+        let Some(result) = tab
+            .core
+            .result_tabs
+            .iter_mut()
+            .find(|r| r.id == result_tab_id && is_plain_select(&r.sql))
+        else {
+            return false;
+        };
+        let sql = result.sql.clone();
+        let title = std::mem::take(&mut result.title);
+        *result = QueryResultTab::new(result_tab_id, result.statement_index, sql.clone());
+        result.title = title;
+        self.runtime.try_send(RuntimeCommand::ExecuteStatements {
+            tab_id,
+            profile_id: profile.id,
+            config: profile.config,
+            prompt_password: None,
+            policy: profile.password_policy,
+            statements: vec![(result_tab_id, sql)],
+            params,
+        })
     }
 
     fn bind_active_tab_profile(&mut self, profile_id: String, cx: &mut Context<Self>) {
@@ -5232,5 +5301,25 @@ impl Render for InvokeDbView {
         }
 
         root
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_plain_select;
+
+    #[test]
+    fn only_a_leading_select_may_be_repeated() {
+        assert!(is_plain_select("select * from t"));
+        assert!(is_plain_select("  -- note\n/* c */ SELECT id FROM t"));
+        for sql in [
+            "delete from t where id = 1 returning *",
+            "update t set a = 1 returning *",
+            "insert into t select * from u returning *",
+            "with gone as (delete from t returning *) select * from gone",
+            "",
+        ] {
+            assert!(!is_plain_select(sql), "{sql}");
+        }
     }
 }
