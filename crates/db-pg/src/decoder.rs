@@ -11,6 +11,8 @@ use postgres_types::{FromSql, Type};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Column, Row};
 
+use crate::binary_text::{is_plain_text, write_pg_text};
+
 /// Zero-copy raw wire slice decoder for `tokio-postgres` accepting any OID.
 struct RawPgBytes<'a>(&'a [u8]);
 
@@ -360,8 +362,15 @@ pub fn decode_pg_rows(rows: &[Row], col_types: &[Type]) -> ResultPage {
                     },
                 ) => match raw {
                     Some(b) => {
+                        let ty = &col_types[col_idx];
                         scratch.clear();
-                        decode_fallback_bytes(b, &mut scratch, bytes);
+                        if is_plain_text(ty) {
+                            decode_fallback_bytes(b, &mut scratch, bytes);
+                        } else if write_pg_text(ty, b, &mut scratch).is_some() {
+                            bytes.extend_from_slice(scratch.as_bytes());
+                        } else {
+                            decode_unknown_bytes(b, &mut scratch, bytes);
+                        }
                         offsets.push(
                             u32::try_from(bytes.len())
                                 .expect("ColumnData::Text page buffer exceeded 4 GiB"),
@@ -407,6 +416,27 @@ fn decode_fallback_bytes(raw: &[u8], scratch: &mut String, out_bytes: &mut Vec<u
             scratch.push('…');
         }
         out_bytes.extend_from_slice(scratch.as_bytes());
+    }
+}
+
+/// A type this driver cannot render: show printable text as is, anything with
+/// control bytes as hex (binary data is often valid UTF-8 and would look blank).
+fn decode_unknown_bytes(raw: &[u8], scratch: &mut String, out_bytes: &mut Vec<u8>) {
+    let binary = raw
+        .iter()
+        .any(|&b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'));
+    if binary {
+        scratch.clear();
+        scratch.push_str("\\x");
+        for byte in raw.iter().take(64) {
+            let _ = write!(scratch, "{byte:02x}");
+        }
+        if raw.len() > 64 {
+            scratch.push('…');
+        }
+        out_bytes.extend_from_slice(scratch.as_bytes());
+    } else {
+        decode_fallback_bytes(raw, scratch, out_bytes);
     }
 }
 

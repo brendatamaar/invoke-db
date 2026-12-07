@@ -2,6 +2,7 @@
 //! `db_core::session` (`Q1`) and `db_core::connection` (`Q3`).
 
 pub mod ddl;
+mod binary_text;
 pub mod decoder;
 pub mod interpreter;
 pub mod metadata;
