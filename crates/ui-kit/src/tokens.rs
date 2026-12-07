@@ -2,7 +2,7 @@ use gpui::{Font, FontStyle, FontWeight, Hsla, SharedString, hsla};
 
 use crate::virtual_tree::TreeNodeKind;
 
-/// Linear-inspired dark design tokens derived from Invoke Git.
+/// Linear- and Notion-inspired neutral dark design tokens.
 #[derive(Debug, Clone)]
 pub struct ThemeTokens {
     pub bg_app: Hsla,
@@ -46,6 +46,8 @@ pub struct ThemeTokens {
     pub text_lg: f32,
 
     pub row_height: f32,
+    /// Height of buttons, inputs and pickers.
+    pub control_height: f32,
     pub header_height: f32,
     pub sidebar_width: f32,
     pub radius_sm: f32,
@@ -57,35 +59,36 @@ pub struct ThemeTokens {
 }
 
 impl ThemeTokens {
-    /// Invoke Git-derived Linear dark palette with crisp 1px hairlines,
-    /// stepped elevated surfaces, and subtle hover/selection contrast.
+    /// Neutral dark palette (Linear / Notion): quiet grays, hairline borders,
+    /// and the accent reserved for primary actions and focus.
     pub fn dark() -> Self {
+        let gray = |l: f32| hsla(222.0 / 360.0, 0.075, l, 1.0);
         Self {
-            bg_app: hsla(226.0 / 360.0, 0.16, 0.075, 1.0),
-            bg_sidebar: hsla(226.0 / 360.0, 0.15, 0.092, 1.0),
-            bg_surface: hsla(226.0 / 360.0, 0.14, 0.115, 1.0),
-            bg_surface_elevated: hsla(226.0 / 360.0, 0.14, 0.145, 1.0),
-            bg_hover: hsla(226.0 / 360.0, 0.14, 0.168, 1.0),
-            bg_selected: hsla(234.0 / 360.0, 0.42, 0.225, 1.0),
-            bg_input: hsla(226.0 / 360.0, 0.18, 0.062, 1.0),
+            bg_app: gray(0.065),
+            bg_sidebar: gray(0.086),
+            bg_surface: gray(0.102),
+            bg_surface_elevated: gray(0.12),
+            bg_hover: gray(0.135),
+            bg_selected: gray(0.165),
+            bg_input: gray(0.055),
 
-            border_subtle: hsla(226.0 / 360.0, 0.12, 0.155, 1.0),
-            border_default: hsla(226.0 / 360.0, 0.12, 0.215, 1.0),
-            border_strong: hsla(226.0 / 360.0, 0.14, 0.295, 1.0),
-            border_focus: hsla(234.0 / 360.0, 0.76, 0.65, 1.0),
+            border_subtle: gray(0.147),
+            border_default: gray(0.194),
+            border_strong: gray(0.245),
+            border_focus: hsla(237.0 / 360.0, 0.80, 0.70, 1.0),
 
-            text_primary: hsla(220.0 / 360.0, 0.18, 0.94, 1.0),
-            text_secondary: hsla(220.0 / 360.0, 0.11, 0.73, 1.0),
-            text_muted: hsla(220.0 / 360.0, 0.09, 0.53, 1.0),
-            text_disabled: hsla(220.0 / 360.0, 0.07, 0.36, 1.0),
+            text_primary: hsla(222.0 / 360.0, 0.09, 0.91, 1.0),
+            text_secondary: hsla(222.0 / 360.0, 0.06, 0.66, 1.0),
+            text_muted: hsla(222.0 / 360.0, 0.06, 0.46, 1.0),
+            text_disabled: hsla(222.0 / 360.0, 0.06, 0.32, 1.0),
 
-            accent: hsla(234.0 / 360.0, 0.76, 0.64, 1.0),
-            accent_hover: hsla(234.0 / 360.0, 0.82, 0.71, 1.0),
-            accent_muted: hsla(234.0 / 360.0, 0.42, 0.225, 1.0),
-            success: hsla(152.0 / 360.0, 0.62, 0.50, 1.0),
-            warning: hsla(38.0 / 360.0, 0.86, 0.58, 1.0),
-            danger: hsla(0.0 / 360.0, 0.74, 0.60, 1.0),
-            info: hsla(202.0 / 360.0, 0.80, 0.60, 1.0),
+            accent: hsla(237.0 / 360.0, 0.76, 0.68, 1.0),
+            accent_hover: hsla(237.0 / 360.0, 0.84, 0.74, 1.0),
+            accent_muted: hsla(237.0 / 360.0, 0.40, 0.22, 1.0),
+            success: hsla(150.0 / 360.0, 0.42, 0.51, 1.0),
+            warning: hsla(36.0 / 360.0, 0.73, 0.57, 1.0),
+            danger: hsla(0.0 / 360.0, 0.78, 0.63, 1.0),
+            info: hsla(202.0 / 360.0, 0.70, 0.62, 1.0),
 
             badge_db: hsla(212.0 / 360.0, 0.76, 0.62, 1.0),
             badge_schema: hsla(268.0 / 360.0, 0.68, 0.68, 1.0),
@@ -101,10 +104,11 @@ impl ThemeTokens {
             text_md: 13.0,
             text_lg: 15.0,
 
-            row_height: 24.0,
+            row_height: 26.0,
+            control_height: 24.0,
             header_height: 36.0,
-            sidebar_width: 280.0,
-            radius_sm: 4.0,
+            sidebar_width: 252.0,
+            radius_sm: 5.0,
             radius_md: 6.0,
             spacing_xs: 4.0,
             spacing_sm: 8.0,
