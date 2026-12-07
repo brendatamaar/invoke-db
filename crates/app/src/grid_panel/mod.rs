@@ -12,7 +12,10 @@ use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
     SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
 };
-use ui_kit::{ButtonVariant, MemoryStatus, ThemeTokens, VirtualGridState, button_base, status_pill};
+use ui_kit::{
+    ButtonVariant, Icon, IconName, MemoryStatus, ThemeTokens, VirtualGridState, button_base,
+    button_with_icon, status_pill,
+};
 
 pub use edit_bridge::{
     EditableTableTarget, GridEditController, GridEditOverlay, ValueInterner,
@@ -191,6 +194,7 @@ fn format_memory_bytes(bytes: usize) -> String {
 
 fn disabled_toolbar_button(
     id: impl Into<gpui::ElementId>,
+    icon: IconName,
     label: impl Into<SharedString>,
     tokens: &ThemeTokens,
 ) -> AnyElement {
@@ -200,17 +204,16 @@ fn disabled_toolbar_button(
         .flex_row()
         .items_center()
         .justify_center()
-        .h(px(26.0))
-        .px(px(tokens.spacing_sm + 2.0))
+        .gap(px(5.0))
+        .h(px(24.0))
+        .px(px(tokens.spacing_sm))
         .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
-        .border_1()
-        .border_color(tokens.border_subtle)
         .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_sm))
+        .text_size(px(tokens.text_xs))
         .font_weight(FontWeight::MEDIUM)
         .text_color(tokens.text_disabled)
         .cursor_default()
+        .child(Icon::new(icon, tokens.text_disabled).size(12.0))
         .child(label.into())
         .into_any_element()
 }
@@ -252,29 +255,45 @@ pub fn render_grid_toolbar(
     let inspect_enabled = selected_cell.is_some();
 
     let insert_btn = if insert_enabled {
-        button_base(
+        button_with_icon(
             "grid-btn-insert-row",
-            "+ Insert Row",
-            ButtonVariant::Secondary,
+            IconName::Plus,
+            "Insert Row",
+            ButtonVariant::Ghost,
             tokens,
         )
+        .h(px(24.0))
+        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::InsertRow))
         .into_any_element()
     } else {
-        disabled_toolbar_button("grid-btn-insert-row-disabled", "+ Insert Row", tokens)
+        disabled_toolbar_button(
+            "grid-btn-insert-row-disabled",
+            IconName::Plus,
+            "Insert Row",
+            tokens,
+        )
     };
 
     let delete_btn = if delete_enabled {
-        button_base(
+        button_with_icon(
             "grid-btn-delete-row",
+            IconName::Trash,
             "Delete Row",
             ButtonVariant::Danger,
             tokens,
         )
+        .h(px(24.0))
+        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::DeleteSelectedRow))
         .into_any_element()
     } else {
-        disabled_toolbar_button("grid-btn-delete-row-disabled", "Delete Row", tokens)
+        disabled_toolbar_button(
+            "grid-btn-delete-row-disabled",
+            IconName::Trash,
+            "Delete Row",
+            tokens,
+        )
     };
 
     let review_label = if pending_count > 0 {
@@ -283,42 +302,66 @@ pub fn render_grid_toolbar(
         "Review SQL".to_string()
     };
     let review_btn = if review_enabled {
-        button_base(
+        button_with_icon(
             "grid-btn-review-sql",
+            IconName::Check,
             review_label,
             ButtonVariant::Primary,
             tokens,
         )
+        .h(px(24.0))
+        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::OpenReviewSql))
         .into_any_element()
     } else {
-        disabled_toolbar_button("grid-btn-review-sql-disabled", review_label, tokens)
+        disabled_toolbar_button(
+            "grid-btn-review-sql-disabled",
+            IconName::Check,
+            review_label,
+            tokens,
+        )
     };
 
     let rollback_btn = if rollback_enabled {
-        button_base(
+        button_with_icon(
             "grid-btn-rollback-local",
-            "Rollback Local",
+            IconName::Undo,
+            "Rollback",
             ButtonVariant::Ghost,
             tokens,
         )
+        .h(px(24.0))
+        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::RollbackLocal))
         .into_any_element()
     } else {
-        disabled_toolbar_button("grid-btn-rollback-local-disabled", "Rollback Local", tokens)
+        disabled_toolbar_button(
+            "grid-btn-rollback-local-disabled",
+            IconName::Undo,
+            "Rollback",
+            tokens,
+        )
     };
 
     let inspect_btn = if inspect_enabled {
-        button_base(
+        button_with_icon(
             "grid-btn-inspect-cell",
+            IconName::Eye,
             "Inspect Cell",
-            ButtonVariant::Secondary,
+            ButtonVariant::Ghost,
             tokens,
         )
+        .h(px(24.0))
+        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::OpenValueViewer))
         .into_any_element()
     } else {
-        disabled_toolbar_button("grid-btn-inspect-cell-disabled", "Inspect Cell", tokens)
+        disabled_toolbar_button(
+            "grid-btn-inspect-cell-disabled",
+            IconName::Eye,
+            "Inspect Cell",
+            tokens,
+        )
     };
 
     let mut left_group = div()
@@ -328,22 +371,25 @@ pub fn render_grid_toolbar(
         .gap(px(tokens.spacing_xs))
         .child(insert_btn)
         .child(delete_btn)
-        .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(tokens.border_subtle))
+        .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(tokens.border_subtle))
         .child(review_btn)
         .child(rollback_btn)
-        .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(tokens.border_subtle))
+        .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(tokens.border_subtle))
         .child(inspect_btn);
 
     if is_running {
         left_group = left_group
-            .child(div().w(px(1.0)).h(px(16.0)).mx(px(4.0)).bg(tokens.border_subtle))
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(tokens.border_subtle))
             .child(
-                button_base(
+                button_with_icon(
                     "grid-btn-cancel-query",
+                    IconName::Stop,
                     "Cancel Query",
                     ButtonVariant::Danger,
                     tokens,
                 )
+                .h(px(24.0))
+                .text_size(px(tokens.text_xs))
                 .on_click(make_cb(GridPanelToolbarAction::CancelQuery)),
             );
     }
@@ -484,11 +530,13 @@ pub fn render_review_sql_modal(
             ))
             .child(disabled_toolbar_button(
                 "btn-review-sql-back-busy",
+                IconName::Undo,
                 "Back to Draft",
                 tokens,
             ))
             .child(disabled_toolbar_button(
                 "btn-review-sql-commit-busy",
+                IconName::Check,
                 "Commit Transaction",
                 tokens,
             ))
