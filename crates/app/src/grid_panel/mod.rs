@@ -3,6 +3,7 @@
 
 pub mod edit_bridge;
 pub mod fk_nav;
+mod result_source;
 pub mod value_viewer;
 
 use std::rc::Rc;
@@ -20,6 +21,9 @@ use ui_kit::{
 pub use edit_bridge::{
     EditableTableTarget, GridEditController, GridEditOverlay, ValueInterner,
     format_qualified_table, format_sql_literal, is_permission_denied_error, quote_sql_string,
+};
+pub use result_source::{
+    changes_name_resolution, default_schema, disguises_a_column, source_table,
 };
 pub use fk_nav::{
     FK_NAVIGATION_LIMIT, FkNavigationQuery, build_fk_navigation_query, extract_fk_column_hints,

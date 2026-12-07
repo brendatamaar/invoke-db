@@ -43,7 +43,8 @@ use crate::export_ui::{
 };
 use crate::grid_panel::{
     EditableTableTarget, GridEditController, GridPanelState, GridPanelToolbarAction,
-    ValueViewerState, build_fk_navigation_query, extract_fk_column_hints,
+    ValueViewerState, build_fk_navigation_query, changes_name_resolution, default_schema,
+    disguises_a_column, extract_fk_column_hints, source_table,
 };
 use crate::history::{
     CloseTabOutcome, CloseTabPromptState, QueryHistory, cancel_close_prompt,
@@ -123,6 +124,9 @@ struct TabExtras {
     last_table_hint: Option<(String, String)>,
     /// Parameters of the last run, needed to reload a result after a commit.
     last_params: Vec<NamedParam>,
+    /// Connection on which this tab's session ran something like `USE`, after
+    /// which a table named without a schema can no longer be located.
+    moved_names_on: Option<String>,
     /// Section of the results panel being shown.
     results_view: ResultsView,
     /// EXPLAIN of this tab, shown as the "Plan" section.
@@ -148,6 +152,7 @@ impl TabExtras {
             bound_result_tab_id: None,
             last_table_hint: None,
             last_params: Vec::new(),
+            moved_names_on: None,
             results_view: ResultsView::default(),
             explain: None,
         }
@@ -162,64 +167,6 @@ impl TabExtras {
                     ..
                 })
         )
-    }
-}
-
-/// Best-effort single-table target extraction from a simple `SELECT ... FROM [schema.]table` query
-/// so `Q2` inline editing and FK column links attach automatically.
-fn infer_single_table_from_sql(sql: &str) -> Option<(Option<String>, String)> {
-    let tokens = db_sql::tokenize(sql);
-    let mut non_trivia = tokens.iter().filter(|t| !t.kind.is_trivia()).peekable();
-    let mut saw_from = false;
-    let mut table_parts: Vec<String> = Vec::new();
-    while let Some(tok) = non_trivia.next() {
-        if !saw_from {
-            if tok.is_keyword("FROM") {
-                saw_from = true;
-            }
-            continue;
-        }
-        if tok.is_keyword("JOIN")
-            || tok.is_keyword("UNION")
-            || tok.is_keyword("INTERSECT")
-            || tok.is_keyword("EXCEPT")
-            || tok.kind == db_sql::TokenKind::Comma
-        {
-            return None;
-        }
-        if table_parts.is_empty() {
-            if matches!(
-                tok.kind,
-                db_sql::TokenKind::Ident | db_sql::TokenKind::QuotedIdent
-            ) {
-                table_parts.push(db_sql::unquote_ident(&tok.text));
-                if non_trivia
-                    .peek()
-                    .is_some_and(|n| n.kind == db_sql::TokenKind::Dot)
-                {
-                    let _ = non_trivia.next();
-                    if let Some(next_tok) = non_trivia.next()
-                        && matches!(
-                            next_tok.kind,
-                            db_sql::TokenKind::Ident | db_sql::TokenKind::QuotedIdent
-                        )
-                    {
-                        table_parts.push(db_sql::unquote_ident(&next_tok.text));
-                    }
-                }
-            } else {
-                return None;
-            }
-        }
-    }
-    match table_parts.len() {
-        1 => Some((None, table_parts.remove(0))),
-        2 => {
-            let table = table_parts.remove(1);
-            let schema = table_parts.remove(0);
-            Some((Some(schema), table))
-        }
-        _ => None,
     }
 }
 
@@ -618,6 +565,12 @@ impl InvokeDbView {
                     self.notice = format!("Connected to {name}");
                 }
                 self.active_profile_id = Some(profile_id.clone());
+                // A new connection means new sessions with default name lookup.
+                for extras in self.tab_extras.values_mut() {
+                    if extras.moved_names_on.as_deref() == Some(profile_id.as_str()) {
+                        extras.moved_names_on = None;
+                    }
+                }
                 // Auto-bind initial empty SQL tab if it has no connection yet.
                 if self.active_is_query()
                     && let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab)
@@ -867,9 +820,24 @@ impl InvokeDbView {
                         .as_deref()
                         .zip(sql_for_tab.as_deref())
                         .and_then(|(pid, sql)| {
-                            let (schema_opt, tbl) = infer_single_table_from_sql(sql)?;
+                            let (schema_opt, tbl) = source_table(sql)?;
                             let rt = self.profiles.iter().find(|p| p.profile.id == pid)?;
-                            let schema = schema_opt.unwrap_or_else(|| "public".into());
+                            let moved = self
+                                .tab_extras
+                                .get(&tab_id)
+                                .is_some_and(|e| e.moved_names_on.as_deref() == Some(pid));
+                            let schema = match schema_opt {
+                                Some(schema) => schema,
+                                None if moved => return None,
+                                None => default_schema(
+                                    rt.profile.config.engine,
+                                    &rt.profile.config.database,
+                                )?,
+                            };
+                            let known = rt.schema_cache.columns_of(&schema, &tbl);
+                            if disguises_a_column(sql, known.iter().map(|c| c.name.as_str())) {
+                                return None;
+                            }
                             Some((
                                 schema.clone(),
                                 tbl.clone(),
@@ -2618,6 +2586,12 @@ impl InvokeDbView {
         };
 
         if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
+            if statements
+                .iter()
+                .any(|(_, sql)| changes_name_resolution(sql))
+            {
+                extras.moved_names_on = Some(profile_id.clone());
+            }
             extras.last_params = params.clone();
             extras.results_view = ResultsView::Results;
             extras.explain = None;
