@@ -935,6 +935,7 @@ pub fn render_ssh_profile_form(
 
     let check_box = div()
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
         .w(px(16.0))
@@ -944,12 +945,12 @@ pub fn render_ssh_profile_form(
         .bg(if state.enabled {
             tokens.accent
         } else {
-            tokens.bg_input
+            tokens.bg_surface_elevated
         })
         .border_color(if state.enabled {
             tokens.accent_hover
         } else {
-            tokens.border_default
+            tokens.border_strong
         })
         .text_size(px(10.0))
         .font_weight(FontWeight::BOLD)

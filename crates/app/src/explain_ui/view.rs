@@ -176,10 +176,13 @@ fn render_toolbar(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb)
         .flex()
         .flex_row()
         .items_center()
+        .flex_1()
         .gap(px(tokens.spacing_sm))
         .min_w_0()
+        .overflow_hidden()
         .child(
             div()
+                .flex_none()
                 .px(px(6.0))
                 .py(px(2.0))
                 .rounded(px(tokens.radius_sm))
@@ -192,13 +195,9 @@ fn render_toolbar(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb)
                 .text_color(tokens.accent)
                 .child("EXPLAIN"),
         )
-        .child(status_pill(
-            engine_label(state.engine),
-            tokens.badge_db,
-            tokens,
-        ))
-        .child(seg)
-        .child(run);
+        .child(status_pill(engine_label(state.engine), tokens.badge_db, tokens).flex_none())
+        .child(seg.flex_none())
+        .child(run.flex_none());
 
     // Summary pills.
     if let Some(plan) = &state.plan {
@@ -219,6 +218,7 @@ fn render_toolbar(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb)
 
     let mut right = div()
         .flex()
+        .flex_none()
         .flex_row()
         .items_center()
         .gap(px(tokens.spacing_xs));
@@ -510,6 +510,7 @@ fn render_row(
         .gap(px(6.0))
         .flex_1()
         .min_w_0()
+        .overflow_hidden()
         .child(div().flex_none().w(px(row.depth as f32 * INDENT_PX)))
         .child(chevron)
         .child(
@@ -580,6 +581,7 @@ fn render_row(
         let mut actual = div()
             .flex_none()
             .w(px(COL_ACTUAL))
+            .overflow_hidden()
             .flex()
             .flex_row()
             .items_center()
@@ -588,6 +590,7 @@ fn render_row(
         if let Some(mis) = &row.misestimate {
             actual = actual.child(
                 div()
+                    .flex_none()
                     .px(px(4.0))
                     .rounded(px(3.0))
                     .bg(with_alpha(tokens.warning, 0.16))

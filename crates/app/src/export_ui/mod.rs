@@ -477,12 +477,18 @@ pub fn render_export_modal(
     };
     let path_display = if dialog.output_path.is_empty() {
         div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
             .font_family(tokens.font_mono.clone())
             .text_size(px(tokens.text_sm))
             .text_color(tokens.text_muted)
             .child(format!("export.{}", dialog.format.extension()))
     } else {
         div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
             .font_family(tokens.font_mono.clone())
             .text_size(px(tokens.text_sm))
             .text_color(tokens.text_primary)
@@ -495,6 +501,8 @@ pub fn render_export_modal(
         .flex_row()
         .items_center()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .h(px(32.0))
         .px(px(tokens.spacing_sm + 2.0))
         .rounded(px(tokens.radius_sm))
