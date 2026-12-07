@@ -459,6 +459,8 @@ pub fn render_ssh_secret_prompt(
         .id("ssh-secret-backdrop")
         .absolute()
         .inset_0()
+        // Clicks and scrolling must not reach the editor or grid behind.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

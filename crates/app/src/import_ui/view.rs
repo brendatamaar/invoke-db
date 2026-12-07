@@ -324,6 +324,8 @@ pub fn render_import_modal(
         .id("import-modal-backdrop")
         .absolute()
         .inset_0()
+        // Clicks and scrolling must not reach the editor or grid behind.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

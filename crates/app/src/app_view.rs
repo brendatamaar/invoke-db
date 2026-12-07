@@ -3049,6 +3049,27 @@ impl InvokeDbView {
         }
     }
 
+    /// A dialog covers the window: keys belong to its fields, not to the editor
+    /// or grid behind it.
+    fn dialog_open(&self) -> bool {
+        self.data_tools.dialog_open()
+            || self.export_dialog.is_some()
+            || self.close_tab_prompt.is_some()
+            || !self.ssh_secret_prompts.is_empty()
+            || !self.host_key_modals.is_empty()
+            || self
+                .editor_tabs
+                .get(self.active_editor_tab)
+                .is_some_and(|tab| {
+                    tab.core.pending_param_form.is_some()
+                        || tab.core.pending_unsafe_confirm.is_some()
+                        || self
+                            .tab_extras
+                            .get(&tab.core.id.0)
+                            .is_some_and(|e| e.grid_panel.review_sql_open)
+                })
+    }
+
     fn handle_key_down(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
         // The mandatory host-key modal is modal: it swallows keys; Escape = Reject.
         if !self.host_key_modals.is_empty() {
@@ -4785,6 +4806,8 @@ impl InvokeDbView {
                 div()
                     .absolute()
                     .inset_0()
+                    // Clicks and scrolling must not reach the editor or grid behind.
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -4820,6 +4843,8 @@ impl InvokeDbView {
                 div()
                     .absolute()
                     .inset_0()
+                    // Clicks and scrolling must not reach the editor or grid behind.
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -5078,6 +5103,9 @@ impl<E> FluentWhen for E {}
 
 impl Render for InvokeDbView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.dialog_open() && !self.focus_handle.is_focused(window) {
+            window.focus(&self.focus_handle);
+        }
         // Schedule post-first-paint hook ONCE so cold start (< 300 ms) performs zero blocking I/O.
         if !self.first_frame_scheduled {
             self.first_frame_scheduled = true;
@@ -5227,6 +5255,8 @@ impl Render for InvokeDbView {
                 div()
                     .absolute()
                     .inset_0()
+                    // Clicks and scrolling must not reach the editor or grid behind.
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -5260,6 +5290,8 @@ impl Render for InvokeDbView {
                 div()
                     .absolute()
                     .inset_0()
+                    // Clicks and scrolling must not reach the editor or grid behind.
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()

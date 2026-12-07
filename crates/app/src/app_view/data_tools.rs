@@ -1,6 +1,9 @@
 //! Phase 8 data tools (CSV/JSON import, backup/restore) wired into the shell.
 
-use gpui::{AnyElement, Context, IntoElement, KeyDownEvent, ParentElement, Styled, Window, div};
+use gpui::{
+    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Styled,
+    Window, div,
+};
 
 use db_core::backup::CancelToken;
 use db_core::connection::SessionId;
@@ -34,6 +37,12 @@ pub(super) struct DataTools {
     import: Option<ImportSession>,
     backup: Option<BackupSession>,
     jobs: JobSessions,
+}
+
+impl DataTools {
+    pub(super) fn dialog_open(&self) -> bool {
+        self.import.is_some() || self.backup.is_some()
+    }
 }
 
 /// Kind of background job that owns a database connection of its own.
@@ -85,6 +94,8 @@ fn modal_backdrop(modal: AnyElement) -> AnyElement {
     div()
         .absolute()
         .inset_0()
+        // Clicks and scrolling must not reach the editor or grid behind.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

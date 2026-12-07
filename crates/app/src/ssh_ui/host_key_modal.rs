@@ -406,6 +406,8 @@ pub fn render_host_key_modal(
         .id("host-key-modal-backdrop")
         .absolute()
         .inset_0()
+        // Clicks and scrolling must not reach the editor or grid behind.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

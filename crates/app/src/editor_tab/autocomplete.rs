@@ -324,6 +324,7 @@ pub fn render_autocomplete_popup(
 
     div()
         .id("autocomplete-popup")
+        .occlude()
         .flex()
         .flex_col()
         .w(px(360.0))

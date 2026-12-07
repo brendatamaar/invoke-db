@@ -523,6 +523,8 @@ pub fn render_review_sql_modal(
         .id("review-sql-modal-backdrop")
         .absolute()
         .inset_0()
+        // Clicks and scrolling must not reach the editor or grid behind.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

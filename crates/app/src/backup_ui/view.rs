@@ -579,7 +579,19 @@ pub fn render_backup_modal(
             BackupDialogAction::SetMode,
             &cb,
             tokens,
-        ))
+        ));
+
+    // Only the middle scrolls: the header and the buttons stay on screen however
+    // long the options and the log get.
+    let mut body = div()
+        .id("backup-modal-body")
+        .flex()
+        .flex_col()
+        .gap(px(tokens.spacing_md))
+        .w_full()
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
         .child(tool_row(dialog, &cb, tokens));
 
     // --- options ---------------------------------------------------------
@@ -676,8 +688,44 @@ pub fn render_backup_modal(
                 i += 1;
             }
         }
-        card = card.child(options);
+        body = body.child(options);
     }
+
+    if let Some(progress) = progress_block(dialog, tokens) {
+        body = body.child(progress);
+    }
+    if let Some(result) = result_block(dialog, tokens) {
+        body = body.child(result);
+    }
+    if !dialog.log.is_empty() {
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(3.0))
+                .w_full()
+                .child(section_label("LOG", tokens))
+                .child(log_panel(dialog, &cb, tokens)),
+        );
+    }
+    if let Some(err) = &dialog.error {
+        body = body.child(
+            div()
+                .w_full()
+                .px(px(tokens.spacing_sm + 2.0))
+                .py(px(tokens.spacing_sm))
+                .rounded(px(tokens.radius_sm))
+                .bg(with_alpha(tokens.danger, 0.14))
+                .border_1()
+                .border_color(with_alpha(tokens.danger, 0.35))
+                .font_family(tokens.font_sans.clone())
+                .text_size(px(tokens.text_xs))
+                .text_color(tokens.danger)
+                .child(SharedString::from(err.clone())),
+        );
+    }
+
+    card = card.child(body);
 
     // --- destructive confirmation ------------------------------------------
     if dialog.stage == DialogStage::ConfirmRestore {
@@ -708,40 +756,6 @@ pub fn render_backup_modal(
                         .text_color(tokens.text_primary)
                         .child(SharedString::from(dialog.restore_confirmation_text())),
                 ),
-        );
-    }
-
-    if let Some(progress) = progress_block(dialog, tokens) {
-        card = card.child(progress);
-    }
-    if let Some(result) = result_block(dialog, tokens) {
-        card = card.child(result);
-    }
-    if !dialog.log.is_empty() {
-        card = card.child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(3.0))
-                .w_full()
-                .child(section_label("LOG", tokens))
-                .child(log_panel(dialog, &cb, tokens)),
-        );
-    }
-    if let Some(err) = &dialog.error {
-        card = card.child(
-            div()
-                .w_full()
-                .px(px(tokens.spacing_sm + 2.0))
-                .py(px(tokens.spacing_sm))
-                .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(tokens.danger, 0.14))
-                .border_1()
-                .border_color(with_alpha(tokens.danger, 0.35))
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.danger)
-                .child(SharedString::from(err.clone())),
         );
     }
 
@@ -825,6 +839,8 @@ pub fn render_backup_modal(
         .id("backup-modal-backdrop")
         .absolute()
         .inset_0()
+        // Clicks and scrolling must not reach the editor or grid behind.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()

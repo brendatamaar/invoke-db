@@ -262,6 +262,8 @@ pub fn render_close_tab_prompt_modal(
         .id("close-tab-guard-modal-backdrop")
         .absolute()
         .inset_0()
+        // Clicks and scrolling must not reach the editor or grid behind.
+        .occlude()
         .flex()
         .items_center()
         .justify_center()
