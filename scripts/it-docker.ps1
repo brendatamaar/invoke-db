@@ -153,7 +153,13 @@ function Invoke-Up {
     Invoke-Docker network create $Network | Out-Null
 
     Write-Host "Building $SshImage ..."
-    Invoke-Docker build -q -t $SshImage (Join-Path $Root 'scripts\it-sshd') | Out-Null
+    Invoke-Quiet { & docker build -q -t $SshImage (Join-Path $Root 'scripts\it-sshd') } | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        # Offline / registry unreachable: an image built earlier is still usable.
+        Invoke-Quiet { & docker image inspect $SshImage } | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "building $SshImage failed and no earlier image exists" }
+        Write-Warning "building $SshImage failed; reusing the existing image (changes in scripts\it-sshd are NOT applied)"
+    }
 
     Write-Host "Starting idb-it-pg ($PgImage) on 127.0.0.1:$PgPort"
     Invoke-Docker run -d --name idb-it-pg --network $Network --memory 256m --cpus 1 `
