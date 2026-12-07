@@ -3,6 +3,8 @@
 //! Inline edits and foreign-key links are built from this answer, so every doubt
 //! resolves to "unknown" and the result stays read-only.
 
+use std::collections::{BTreeSet, HashMap};
+
 use db_core::driver::DbEngine;
 use db_sql::{Token, TokenKind, tokenize, unquote_ident};
 
@@ -73,13 +75,74 @@ pub fn source_table(sql: &str) -> Option<(Option<String>, String)> {
     ))
 }
 
-/// Schema of a table named without one, on a session that has not changed it.
-pub fn default_schema(engine: DbEngine, database: &str) -> Option<String> {
+/// PostgreSQL: each relation visible through `search_path`, with the schema its
+/// unqualified name resolves to.
+pub const SEARCH_PATH_NAMES_SQL: &str = "\
+    SELECT DISTINCT ON (c.relname) c.relname::text, n.nspname::text \
+    FROM unnest(pg_catalog.current_schemas(false)) \
+         WITH ORDINALITY AS path(schema_name, position) \
+    JOIN pg_catalog.pg_namespace n ON n.nspname = path.schema_name \
+    JOIN pg_catalog.pg_class c ON c.relnamespace = n.oid \
+    WHERE c.relkind IN ('r', 'p', 'f', 'v', 'm') \
+    ORDER BY c.relname, path.position";
+
+/// The server's answer to [`SEARCH_PATH_NAMES_SQL`].
+#[derive(Debug, Clone, Default)]
+pub struct SearchPathNames(
+    /// Lower-cased name to schema; `None` when names differ only in case.
+    HashMap<String, Option<String>>,
+);
+
+impl SearchPathNames {
+    pub fn from_rows(rows: &[Vec<Option<String>>]) -> Self {
+        let mut names = HashMap::new();
+        for row in rows {
+            if let [Some(name), Some(schema)] = row.as_slice() {
+                names
+                    .entry(name.to_lowercase())
+                    .and_modify(|known| *known = None)
+                    .or_insert_with(|| Some(schema.clone()));
+            }
+        }
+        Self(names)
+    }
+
+    fn schema_of(&self, table: &str) -> Option<&str> {
+        self.0.get(&table.to_lowercase())?.as_deref()
+    }
+
+    /// Schemas that unqualified names can lead to.
+    pub fn schemas(&self) -> BTreeSet<&str> {
+        self.0.values().filter_map(Option::as_deref).collect()
+    }
+}
+
+/// Schema of a `table` named without one, on a session that has not changed how
+/// names are looked up. PostgreSQL needs the server's answer: guessing `public`
+/// could aim an edit at a table the query never read.
+pub fn unqualified_schema(
+    engine: DbEngine,
+    database: &str,
+    search_path: Option<&SearchPathNames>,
+    table: &str,
+) -> Option<String> {
     match engine {
-        DbEngine::Postgres => Some("public".into()),
+        DbEngine::Postgres => search_path?.schema_of(table).map(str::to_string),
         DbEngine::MySql => (!database.is_empty()).then(|| database.to_string()),
         DbEngine::Sqlite => Some("main".into()),
     }
+}
+
+/// Whether `sql` may add, remove or rename tables.
+pub fn changes_catalog(sql: &str) -> bool {
+    let tokens = meaningful_tokens(sql);
+    let Some(first) = tokens.first() else {
+        return false;
+    };
+    ["create", "alter", "drop", "do"]
+        .iter()
+        .any(|word| is_word(first, word))
+        || (is_word(first, "select") && tokens.iter().any(|t| is_word(t, "into")))
 }
 
 /// Whether running `sql` may change which table an unqualified name refers to
@@ -202,13 +265,65 @@ mod tests {
         }
     }
 
+    fn rows(pairs: &[(&str, &str)]) -> Vec<Vec<Option<String>>> {
+        pairs
+            .iter()
+            .map(|(name, schema)| vec![Some(name.to_string()), Some(schema.to_string())])
+            .collect()
+    }
+
     #[test]
-    fn default_schema_follows_the_engine() {
-        let schema = default_schema;
-        assert_eq!(schema(DbEngine::Postgres, "app").as_deref(), Some("public"));
+    fn postgres_follows_the_search_path_reported_by_the_server() {
+        let names = SearchPathNames::from_rows(&rows(&[("users", "sales"), ("orders", "public")]));
+        let schema = |table| unqualified_schema(DbEngine::Postgres, "app", Some(&names), table);
+        assert_eq!(schema("users").as_deref(), Some("sales"));
+        assert_eq!(schema("Orders").as_deref(), Some("public"));
+        assert_eq!(schema("missing"), None);
+        assert_eq!(
+            names.schemas().into_iter().collect::<Vec<_>>(),
+            ["public", "sales"]
+        );
+    }
+
+    #[test]
+    fn postgres_never_guesses_without_an_answer() {
+        assert_eq!(
+            unqualified_schema(DbEngine::Postgres, "app", None, "users"),
+            None
+        );
+        let clash = SearchPathNames::from_rows(&rows(&[("Users", "public"), ("users", "sales")]));
+        assert_eq!(
+            unqualified_schema(DbEngine::Postgres, "app", Some(&clash), "users"),
+            None
+        );
+    }
+
+    #[test]
+    fn mysql_and_sqlite_have_a_fixed_default() {
+        let schema = |engine, database| unqualified_schema(engine, database, None, "t");
         assert_eq!(schema(DbEngine::MySql, "app").as_deref(), Some("app"));
         assert_eq!(schema(DbEngine::MySql, ""), None);
         assert_eq!(schema(DbEngine::Sqlite, "x.db").as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn notices_statements_that_change_the_catalog() {
+        for sql in [
+            "create table sales.users (id int)",
+            "-- tidy\nDROP VIEW v",
+            "alter table t rename to u",
+            "do $$ begin end $$",
+            "select * into archive from t",
+        ] {
+            assert!(changes_catalog(sql), "{sql}");
+        }
+        for sql in [
+            "select * from t",
+            "insert into t values (1)",
+            "update t set a = 1",
+        ] {
+            assert!(!changes_catalog(sql), "{sql}");
+        }
     }
 
     #[test]

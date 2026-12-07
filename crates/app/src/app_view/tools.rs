@@ -13,7 +13,7 @@ use gpui::{
 };
 use ui_kit::er_canvas::ErCanvasState;
 
-use db_core::driver::DbEngine;
+use db_core::driver::{DbEngine, TextQueryOptions, TextResult};
 use db_core::schema::ObjectKind;
 
 use crate::diff_ui::{
@@ -24,6 +24,7 @@ use crate::er_ui::{
     ErViewAction, ErViewEffect, ErViewState, apply_er_filter_change, apply_er_view_action,
     render_er_view,
 };
+use crate::grid_panel::{SEARCH_PATH_NAMES_SQL, SearchPathNames, changes_catalog};
 use crate::explain_ui::{
     ExplainActionOutcome, ExplainViewAction, ExplainViewState,
 };
@@ -89,7 +90,69 @@ impl InvokeDbView {
             profile_id: profile_id.to_string(),
             schema: schema.to_string(),
         });
-        self.notice = format!("Loading tables for schema '{schema}'...");
+    }
+
+    // ------------------------------------------------- PostgreSQL search_path
+
+    /// Ask the server which schema each unqualified table name leads to.
+    pub(super) fn request_search_path_names(&mut self, profile_id: &str) {
+        if self.engine_of(profile_id) != Some(DbEngine::Postgres) {
+            return;
+        }
+        let request_id = self.tools.next_request_id();
+        self.name_lookups
+            .insert(request_id, profile_id.to_string());
+        let _ = self.runtime.try_send(RuntimeCommand::RunToolQuery {
+            request_id,
+            profile_id: profile_id.to_string(),
+            sql: SEARCH_PATH_NAMES_SQL.to_string(),
+            opts: TextQueryOptions {
+                max_rows: 200_000,
+                rollback_after: false,
+            },
+        });
+    }
+
+    fn on_search_path_names(&mut self, profile_id: &str, result: &Result<TextResult, String>) {
+        let names = match result {
+            Ok(result) => SearchPathNames::from_rows(&result.rows),
+            Err(error) => {
+                self.notice = format!(
+                    "Could not read search_path ({error}); queries without a schema are read-only"
+                );
+                return;
+            }
+        };
+        let Some(rt) = self.profiles.iter().find(|p| p.profile.id == profile_id) else {
+            return;
+        };
+        // Editing needs the columns and keys of every schema a name can lead to.
+        let missing: Vec<String> = names
+            .schemas()
+            .into_iter()
+            .filter(|s| !rt.loaded_schemas.contains(*s) && !rt.loading_schemas.contains(*s))
+            .map(str::to_string)
+            .collect();
+        for schema in missing {
+            self.request_schema_tables(profile_id, &schema);
+        }
+        if let Some(rt) = self.profile_mut(profile_id) {
+            rt.search_path_names = Some(names);
+        }
+    }
+
+    /// Tables may have been created, dropped or renamed: look the names up again.
+    pub(super) fn after_statement(&mut self, tab_id: u64, result_tab_id: u64) {
+        let changed = self.tab_index(tab_id).and_then(|index| {
+            let core = &self.editor_tabs[index].core;
+            let result = core.result_tabs.iter().find(|r| r.id == result_tab_id)?;
+            changes_catalog(&result.sql)
+                .then(|| core.profile_id.clone())
+                .flatten()
+        });
+        if let Some(profile_id) = changed {
+            self.request_search_path_names(&profile_id);
+        }
     }
 
     // ---------------------------------------------------------------- EXPLAIN
@@ -595,6 +658,14 @@ impl InvokeDbView {
     // ---------------------------------------------------------- Runtime events
 
     pub(super) fn on_tool_query_event(&mut self, event: RuntimeEvent) {
+        if let RuntimeEvent::ToolQueryResult {
+            request_id, result, ..
+        } = &event
+            && let Some(profile_id) = self.name_lookups.remove(request_id)
+        {
+            self.on_search_path_names(&profile_id, result);
+            return;
+        }
         for extras in self.tab_extras.values_mut() {
             if let Some(session) = extras.explain.as_mut() {
                 session.view.apply_runtime_event(&event);

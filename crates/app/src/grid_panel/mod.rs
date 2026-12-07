@@ -23,7 +23,8 @@ pub use edit_bridge::{
     format_qualified_table, format_sql_literal, is_permission_denied_error, quote_sql_string,
 };
 pub use result_source::{
-    changes_name_resolution, default_schema, disguises_a_column, source_table,
+    SEARCH_PATH_NAMES_SQL, SearchPathNames, changes_catalog, changes_name_resolution,
+    disguises_a_column, source_table, unqualified_schema,
 };
 pub use fk_nav::{
     FK_NAVIGATION_LIMIT, FkNavigationQuery, build_fk_navigation_query, extract_fk_column_hints,

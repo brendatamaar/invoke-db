@@ -43,8 +43,8 @@ use crate::export_ui::{
 };
 use crate::grid_panel::{
     EditableTableTarget, GridEditController, GridPanelState, GridPanelToolbarAction,
-    ValueViewerState, build_fk_navigation_query, changes_name_resolution, default_schema,
-    disguises_a_column, extract_fk_column_hints, source_table,
+    ValueViewerState, build_fk_navigation_query, changes_catalog, changes_name_resolution,
+    disguises_a_column, extract_fk_column_hints, source_table, unqualified_schema,
 };
 use crate::history::{
     CloseTabOutcome, CloseTabPromptState, QueryHistory, cancel_close_prompt,
@@ -377,6 +377,8 @@ pub struct InvokeDbView {
     palette_scroll: ScrollHandle,
     /// Connection waiting for a delete confirmation.
     delete_confirm: Option<String>,
+    /// Pending `search_path` lookups: request id to connection.
+    name_lookups: HashMap<u64, String>,
     /// Connection of the open table export.
     export_profile_id: Option<String>,
     /// Give the SQL editor the keyboard on the next frame.
@@ -481,6 +483,7 @@ impl InvokeDbView {
             palette: None,
             palette_scroll: ScrollHandle::new(),
             delete_confirm: None,
+            name_lookups: HashMap::new(),
             export_profile_id: None,
             focus_editor: true,
             notice: String::new(),
@@ -565,6 +568,7 @@ impl InvokeDbView {
                     self.notice = format!("Connected to {name}");
                 }
                 self.active_profile_id = Some(profile_id.clone());
+                self.request_search_path_names(&profile_id);
                 // A new connection means new sessions with default name lookup.
                 for extras in self.tab_extras.values_mut() {
                     if extras.moved_names_on.as_deref() == Some(profile_id.as_str()) {
@@ -829,9 +833,11 @@ impl InvokeDbView {
                             let schema = match schema_opt {
                                 Some(schema) => schema,
                                 None if moved => return None,
-                                None => default_schema(
+                                None => unqualified_schema(
                                     rt.profile.config.engine,
                                     &rt.profile.config.database,
+                                    rt.search_path_names.as_ref(),
+                                    &tbl,
                                 )?,
                             };
                             let known = rt.schema_cache.columns_of(&schema, &tbl);
@@ -940,6 +946,7 @@ impl InvokeDbView {
                 affected_rows,
                 elapsed_ms,
             } => {
+                self.after_statement(tab_id, result_tab_id);
                 let mut hist: Option<(String, String, Option<HistoryParamValues>)> = None;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core
@@ -968,6 +975,7 @@ impl InvokeDbView {
                 result_tab_id,
                 error,
             } => {
+                self.after_statement(tab_id, result_tab_id);
                 let mut hist: Option<(String, String, Option<HistoryParamValues>)> = None;
                 if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == tab_id) {
                     tab.core.on_query_error(result_tab_id, error.clone());
@@ -1000,6 +1008,7 @@ impl InvokeDbView {
                 tab_id,
                 result_tab_id,
             } => {
+                self.after_statement(tab_id, result_tab_id);
                 if let Some(sent) = self.perf_cancel_sent.remove(&tab_id) {
                     ui_kit::perf::record("cancel_ms", sent.elapsed().as_secs_f64() * 1000.0);
                 }
@@ -2595,6 +2604,11 @@ impl InvokeDbView {
             extras.last_params = params.clone();
             extras.results_view = ResultsView::Results;
             extras.explain = None;
+        }
+        if statements.iter().any(|(_, sql)| changes_catalog(sql))
+            && let Some(rt) = self.profile_mut(&profile_id)
+        {
+            rt.search_path_names = None;
         }
         let _ = self.runtime.try_send(RuntimeCommand::ExecuteStatements {
             tab_id,

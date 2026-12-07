@@ -24,6 +24,7 @@ use gpui::SharedString;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::grid_panel::SearchPathNames;
 use crate::ssh_ui::SshProfileSettings;
 
 static NEXT_PROFILE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -332,6 +333,8 @@ pub struct ProfileRuntimeState {
     pub expanded_nodes: HashSet<SharedString>,
     pub loaded_schemas: HashSet<String>,
     pub loading_schemas: HashSet<String>,
+    /// PostgreSQL: where unqualified table names lead, once the server said so.
+    pub search_path_names: Option<SearchPathNames>,
     pub last_error: Option<String>,
     pub connecting: bool,
 }
@@ -346,6 +349,7 @@ impl ProfileRuntimeState {
             expanded_nodes: HashSet::new(),
             loaded_schemas: HashSet::new(),
             loading_schemas: HashSet::new(),
+            search_path_names: None,
             last_error: None,
             connecting: false,
         }
@@ -418,6 +422,7 @@ impl ProfileRuntimeState {
         self.expanded_nodes.clear();
         self.loaded_schemas.clear();
         self.loading_schemas.clear();
+        self.search_path_names = None;
         self.connecting = false;
     }
 }

@@ -114,9 +114,13 @@ impl InvokeDbView {
             UiCommand::EditConnection(id) => self.open_edit_profile_form(&id, window, cx),
             UiCommand::DuplicateConnection(id) => self.duplicate_profile(&id, cx),
             UiCommand::ConfirmDelete(id) => self.delete_confirm = Some(id),
-            UiCommand::RefreshConnection(id) => self.refresh_connection(&id, cx),
+            UiCommand::RefreshConnection(id) => {
+                self.refresh_connection(&id, cx);
+                self.request_search_path_names(&id);
+            }
             UiCommand::RefreshSchema { profile_id, schema } => {
                 self.refresh_schema(&profile_id, &schema, cx);
+                self.request_search_path_names(&profile_id);
             }
 
             UiCommand::NewQuery { profile_id } => {
