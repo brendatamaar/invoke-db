@@ -9,9 +9,11 @@ use std::rc::Rc;
 use db_sql::{CompletionItem, CompletionKind, SchemaCatalog, Token, TokenKind, complete_tokens};
 use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{CompletionKey, SqlEditorState, ThemeTokens};
+use ui_kit::{CompletionKey, SqlEditorState, TextStyleExt, ThemeTokens, menu_card};
+
+use gpui::prelude::FluentBuilder as _;
 
 /// Maximum number of suggestions rendered in the autocomplete popup.
 pub const MAX_POPUP_ITEMS: usize = 50;
@@ -211,9 +213,11 @@ pub fn completion_kind_color(kind: CompletionKind, tokens: &ThemeTokens) -> Hsla
     }
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
+/// Autocomplete popover size: the card width, the list height before it
+/// scrolls, and the kind badge column.
+const POPUP_WIDTH: f32 = 360.0;
+const POPUP_LIST_MAX_HEIGHT: f32 = 260.0;
+const KIND_BADGE_WIDTH: f32 = 30.0;
 
 /// Mouse-first GPUI renderer for the contextual autocomplete popup.
 ///
@@ -233,39 +237,30 @@ pub fn render_autocomplete_popup(
         .id("autocomplete-popup-list")
         .flex()
         .flex_col()
-        .max_h(px(260.0))
+        .max_h(px(POPUP_LIST_MAX_HEIGHT))
         .overflow_y_scroll()
         .track_scroll(scroll)
-        .py(px(4.0));
+        .p(px(tokens.spacing_xs));
 
     for (index, item) in state.items.iter().enumerate() {
         let is_selected = index == state.selected;
         let badge_label = completion_kind_badge(item.kind);
         let badge_color = completion_kind_color(item.kind, tokens);
-        let row_bg = if is_selected {
-            tokens.bg_selected
-        } else {
-            tokens.bg_surface_elevated
-        };
-        let hover_bg = if is_selected {
-            tokens.bg_selected
-        } else {
-            tokens.bg_hover
-        };
+        let hover_bg = tokens.bg_hover;
         let on_accept_row = Rc::clone(&on_accept);
 
         let mut row = div()
             .id(("autocomplete-item", index))
             .flex()
+            .flex_none()
             .flex_row()
             .items_center()
             .justify_between()
             .gap(px(tokens.spacing_sm))
-            .h(px(tokens.row_height + 2.0))
+            .h(px(tokens.row_height))
             .px(px(tokens.spacing_sm))
-            .mx(px(4.0))
-            .rounded(px(tokens.radius_sm))
-            .bg(row_bg)
+            .rounded(px(tokens.radius_md))
+            .when(is_selected, |d| d.bg(hover_bg))
             .cursor_pointer()
             .hover(move |s| s.bg(hover_bg))
             .on_click(move |_ev, window, cx| {
@@ -281,30 +276,27 @@ pub fn render_autocomplete_popup(
                     .child(
                         div()
                             .flex()
+                            .flex_none()
                             .items_center()
                             .justify_center()
-                            .w(px(30.0))
-                            .py(px(1.0))
+                            .w(px(KIND_BADGE_WIDTH))
+                            .h(px(::tokens::ROW_DIFF - tokens.spacing_xs))
                             .rounded(px(tokens.radius_sm))
-                            .bg(with_alpha(badge_color, 0.16))
+                            .bg(tokens.bg_app)
                             .border_1()
-                            .border_color(with_alpha(badge_color, 0.32))
-                            .font_family(tokens.font_mono.clone())
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .border_color(tokens.line)
+                            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(badge_color)
                             .child(badge_label),
                     )
                     .child(
                         div()
-                            .font_family(tokens.font_mono.clone())
-                            .text_size(px(tokens.text_sm))
-                            .font_weight(if is_selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(tokens.text_primary)
+                            .min_w_0()
+                            .truncate()
+                            .text_style(&::tokens::TEXT_CODE, tokens)
+                            .when(is_selected, |d| d.font_weight(FontWeight::MEDIUM))
+                            .text_color(tokens.ink)
                             .child(SharedString::from(item.label.clone())),
                     ),
             );
@@ -312,9 +304,9 @@ pub fn render_autocomplete_popup(
         if let Some(ref detail) = item.detail {
             row = row.child(
                 div()
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(tokens.text_xs))
-                    .text_color(tokens.text_muted)
+                    .flex_none()
+                    .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                    .text_color(tokens.ink_faint)
                     .child(SharedString::from(detail.clone())),
             );
         }
@@ -322,16 +314,12 @@ pub fn render_autocomplete_popup(
         list = list.child(row);
     }
 
-    div()
+    menu_card(tokens)
         .id("autocomplete-popup")
         .occlude()
-        .flex()
-        .flex_col()
-        .w(px(360.0))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(tokens.border_default)
+        .p_0()
+        .w(px(POPUP_WIDTH))
+        .overflow_hidden()
         .child(list)
         .child(
             div()
@@ -339,13 +327,13 @@ pub fn render_autocomplete_popup(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(tokens.spacing_sm))
+                .h(px(tokens.control_height_compact))
                 .px(px(tokens.spacing_sm))
-                .py(px(4.0))
                 .border_t_1()
-                .border_color(tokens.border_subtle)
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
+                .border_color(tokens.line)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_faint)
                 .child(format!("{} suggestion(s)", state.items.len()))
                 .child("↑↓ select · Enter/Tab accept · Esc close"),
         )

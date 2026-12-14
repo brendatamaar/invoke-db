@@ -4,10 +4,13 @@ use std::fmt::Write as _;
 
 use db_core::storage::{ColumnMeta, format_blob_summary};
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, status_pill};
+use ui_kit::{
+    ButtonVariant, IconName, PillTone, TextStyleExt, ThemeTokens, button_compact, icon_button,
+    pill, status_pill, tooltip,
+};
 
 /// Maximum number of BLOB bytes rendered into the hex+ASCII dump to keep UI layout instant.
 pub const MAX_HEX_DUMP_BYTES: usize = 4096;
@@ -206,7 +209,9 @@ fn is_blob_type(type_name: &str) -> bool {
 }
 
 fn decode_pg_hex_bytea(raw: &str) -> Option<Vec<u8>> {
-    let hex = raw.strip_prefix("\\x").or_else(|| raw.strip_prefix("\\X"))?;
+    let hex = raw
+        .strip_prefix("\\x")
+        .or_else(|| raw.strip_prefix("\\X"))?;
     let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
     if !remainder.is_empty() {
         return None;
@@ -229,16 +234,14 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
-fn format_badge_color(format: &ValueFormat, tokens: &ThemeTokens) -> Hsla {
+/// The pill tone of a value format: NULL neutral, JSON accent, text green,
+/// binary amber.
+fn format_badge_tone(format: &ValueFormat) -> PillTone {
     match format {
-        ValueFormat::Null => tokens.text_muted,
-        ValueFormat::Json { .. } => tokens.info,
-        ValueFormat::LongText { .. } => tokens.success,
-        ValueFormat::Blob { .. } => tokens.warning,
+        ValueFormat::Null => PillTone::Neutral,
+        ValueFormat::Json { .. } => PillTone::Accent,
+        ValueFormat::LongText { .. } => PillTone::Success,
+        ValueFormat::Blob { .. } => PillTone::Warning,
     }
 }
 
@@ -249,7 +252,7 @@ pub fn render_value_viewer_panel(
     on_copy: impl Fn(String, &mut Window, &mut App) + 'static,
     on_close: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let badge_color = format_badge_color(&viewer.format, tokens);
+    let badge_tone = format_badge_tone(&viewer.format);
     let copy_payload = viewer.copyable_text();
     let coords = format!("Row {} · Col {}", viewer.row + 1, viewer.col + 1);
     let type_label = if viewer.type_name.is_empty() {
@@ -263,14 +266,13 @@ pub fn render_value_viewer_panel(
             .flex()
             .flex_col()
             .items_start()
-            .gap(px(tokens.spacing_xs))
+            .gap(px(tokens.spacing_sm))
             .p(px(tokens.spacing_md))
-            .child(status_pill("NULL", tokens.text_muted, tokens))
+            .child(pill("NULL", PillTone::Neutral, tokens))
             .child(
                 div()
-                    .font_family(tokens.font_sans.clone())
-                    .text_size(px(tokens.text_sm))
-                    .text_color(tokens.text_muted)
+                    .text_style(&::tokens::TEXT_SMALL, tokens)
+                    .text_color(tokens.ink_faint)
                     .child("This cell contains a SQL NULL value."),
             ),
         ValueFormat::Json { pretty, .. } => render_monospace_body(pretty, tokens),
@@ -295,10 +297,9 @@ pub fn render_value_viewer_panel(
                     .child(status_pill(size_label.clone(), tokens.warning, tokens))
                     .child(
                         div()
-                            .font_family(tokens.font_sans.clone())
-                            .text_size(px(tokens.text_xs))
-                            .text_color(tokens.text_muted)
-                            .child("16-byte Hex + ASCII view"),
+                            .text_style(&::tokens::TEXT_SMALL, tokens)
+                            .text_color(tokens.ink_faint)
+                            .child("16-byte hex + ASCII view"),
                     ),
             )
             .child(render_monospace_body(hex_dump, tokens)),
@@ -310,21 +311,22 @@ pub fn render_value_viewer_panel(
         .flex_col()
         .w_full()
         .h_full()
-        .bg(tokens.bg_surface)
+        .bg(tokens.bg_panel)
         .border_l_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .justify_between()
                 .gap(px(tokens.spacing_sm))
-                .h(px(tokens.header_height))
-                .px(px(tokens.spacing_md))
-                .bg(tokens.bg_surface_elevated)
+                .h(px(tokens.toolbar_height))
+                .pl(px(tokens.spacing_md))
+                .pr(px(tokens.spacing_sm))
                 .border_b_1()
-                .border_color(tokens.border_subtle)
+                .border_color(tokens.line)
                 .child(
                     div()
                         .flex()
@@ -332,44 +334,32 @@ pub fn render_value_viewer_panel(
                         .items_center()
                         .gap(px(tokens.spacing_sm))
                         .min_w_0()
+                        .child(pill(viewer.format_badge(), badge_tone, tokens))
                         .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(tokens.radius_sm))
-                                .bg(with_alpha(badge_color, 0.15))
-                                .border_1()
-                                .border_color(with_alpha(badge_color, 0.35))
-                                .font_family(tokens.font_mono.clone())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(badge_color)
-                                .child(viewer.format_badge()),
-                        )
-                        .child(
-                            div()
-                                .font_family(tokens.font_sans.clone())
-                                .text_size(px(tokens.text_sm))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text_primary)
+                                .min_w_0()
+                                .truncate()
+                                .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                                .text_color(tokens.ink)
                                 .child(SharedString::from(viewer.column_name.clone())),
                         )
                         .child(
                             div()
-                                .font_family(tokens.font_mono.clone())
-                                .text_size(px(tokens.text_xs))
-                                .text_color(tokens.text_muted)
+                                .flex_none()
+                                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                                .text_color(tokens.ink_faint)
                                 .child(SharedString::from(type_label)),
                         ),
                 )
                 .child(
                     div()
                         .flex()
+                        .flex_none()
                         .flex_row()
                         .items_center()
                         .gap(px(tokens.spacing_xs))
                         .child(
-                            button_base(
+                            button_compact(
                                 "btn-value-viewer-copy",
                                 "Copy",
                                 ButtonVariant::Secondary,
@@ -380,12 +370,13 @@ pub fn render_value_viewer_panel(
                             }),
                         )
                         .child(
-                            button_base(
+                            icon_button(
                                 "btn-value-viewer-close",
-                                "Close",
+                                IconName::Close,
                                 ButtonVariant::Ghost,
                                 tokens,
                             )
+                            .tooltip(tooltip("Close"))
                             .on_click(move |_ev, window, cx| on_close(window, cx)),
                         ),
                 ),
@@ -393,30 +384,31 @@ pub fn render_value_viewer_panel(
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .gap(px(tokens.spacing_sm))
+                .h(px(tokens.row_height))
                 .px(px(tokens.spacing_md))
-                .py(px(tokens.spacing_xs + 2.0))
-                .bg(tokens.bg_surface)
                 .border_b_1()
-                .border_color(tokens.border_subtle)
+                .border_color(tokens.line)
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_secondary)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(tokens.ink_muted)
                         .child(SharedString::from(viewer.metadata_summary())),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
+                        .flex_none()
+                        .text_color(tokens.ink_faint)
                         .child(SharedString::from(coords)),
                 ),
         )
-        .child(div().flex_1().min_h_0().bg(tokens.bg_input).child(body))
+        .child(div().flex_1().min_h_0().child(body))
         .into_any_element()
 }
 
@@ -427,20 +419,16 @@ fn render_monospace_body(content: &str, tokens: &ThemeTokens) -> gpui::Div {
         .flex_col()
         .size_full()
         .p(px(tokens.spacing_md))
-        .overflow_y_scroll();
+        .overflow_y_scroll()
+        .text_style(&::tokens::TEXT_CODE, tokens)
+        .text_color(tokens.ink);
 
     for line in content.split('\n') {
-        lines_box = lines_box.child(
-            div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_primary)
-                .child(SharedString::from(if line.is_empty() {
-                    " ".to_string()
-                } else {
-                    line.to_string()
-                })),
-        );
+        lines_box = lines_box.child(div().child(SharedString::from(if line.is_empty() {
+            " ".to_string()
+        } else {
+            line.to_string()
+        })));
     }
 
     div().size_full().child(lines_box)
@@ -463,13 +451,8 @@ mod tests {
     #[test]
     fn inspects_json_and_jsonb_pretty_printed() {
         let raw = r#"{"user":"alice","roles":["admin","dba"],"active":true}"#.to_string();
-        let viewer = ValueViewerState::inspect(
-            3,
-            2,
-            &meta("payload", "jsonb"),
-            Some(raw.clone()),
-            None,
-        );
+        let viewer =
+            ValueViewerState::inspect(3, 2, &meta("payload", "jsonb"), Some(raw.clone()), None);
 
         assert_eq!(viewer.format_badge(), "JSON");
         match &viewer.format {
@@ -483,26 +466,16 @@ mod tests {
         }
 
         // Also auto-detects valid JSON array stored in a plain text column.
-        let text_json = ValueViewerState::inspect(
-            0,
-            0,
-            &meta("tags", "text"),
-            Some("[1,2,3]".into()),
-            None,
-        );
+        let text_json =
+            ValueViewerState::inspect(0, 0, &meta("tags", "text"), Some("[1,2,3]".into()), None);
         assert!(matches!(text_json.format, ValueFormat::Json { .. }));
     }
 
     #[test]
     fn invalid_json_falls_back_cleanly_to_long_text() {
         let invalid = "{not: valid json".to_string();
-        let viewer = ValueViewerState::inspect(
-            0,
-            1,
-            &meta("payload", "json"),
-            Some(invalid.clone()),
-            None,
-        );
+        let viewer =
+            ValueViewerState::inspect(0, 1, &meta("payload", "json"), Some(invalid.clone()), None);
 
         assert_eq!(viewer.format_badge(), "TEXT");
         assert_eq!(
@@ -518,13 +491,8 @@ mod tests {
     #[test]
     fn inspects_multiline_long_text_with_stats() {
         let text = "Line one\nLine two\nLine three ✓".to_string();
-        let viewer = ValueViewerState::inspect(
-            1,
-            4,
-            &meta("notes", "text"),
-            Some(text.clone()),
-            None,
-        );
+        let viewer =
+            ValueViewerState::inspect(1, 4, &meta("notes", "text"), Some(text.clone()), None);
 
         assert_eq!(
             viewer.format,
@@ -539,7 +507,8 @@ mod tests {
 
     #[test]
     fn inspects_null_value() {
-        let viewer = ValueViewerState::inspect(0, 0, &meta("deleted_at", "timestamptz"), None, None);
+        let viewer =
+            ValueViewerState::inspect(0, 0, &meta("deleted_at", "timestamptz"), None, None);
         assert_eq!(viewer.format, ValueFormat::Null);
         assert_eq!(viewer.format_badge(), "NULL");
         assert_eq!(viewer.copyable_text(), "NULL");
@@ -548,13 +517,8 @@ mod tests {
     #[test]
     fn inspects_blob_with_16_byte_hex_and_ascii_dump() {
         let raw_bytes: Vec<u8> = b"Hello, InvokeDB!\x00\x01\x7f\xff".to_vec();
-        let viewer = ValueViewerState::inspect(
-            2,
-            5,
-            &meta("avatar", "bytea"),
-            None,
-            Some(&raw_bytes),
-        );
+        let viewer =
+            ValueViewerState::inspect(2, 5, &meta("avatar", "bytea"), None, Some(&raw_bytes));
 
         assert_eq!(viewer.format_badge(), "BLOB");
         match &viewer.format {
@@ -567,7 +531,10 @@ mod tests {
                 assert_eq!(size_label, "[BLOB 20 B]");
                 let lines: Vec<&str> = hex_dump.lines().collect();
                 assert_eq!(lines.len(), 2);
-                assert!(lines[0].starts_with("00000000  48 65 6c 6c 6f 2c 20 49  6e 76 6f 6b 65 44 42 21"));
+                assert!(
+                    lines[0]
+                        .starts_with("00000000  48 65 6c 6c 6f 2c 20 49  6e 76 6f 6b 65 44 42 21")
+                );
                 assert!(lines[0].ends_with("|Hello, InvokeDB!|"));
                 assert!(lines[1].starts_with("00000010  00 01 7f ff"));
                 assert!(lines[1].ends_with("|....|"));

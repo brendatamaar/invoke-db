@@ -4,10 +4,13 @@ use db_core::driver::DbEngine;
 use db_core::schema::{ObjectKind, TablePrivileges};
 use db_sql::quote_ident;
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
+    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
-use ui_kit::{ButtonVariant, Icon, IconName, button_with_icon, icon_button, tooltip};
+use ui_kit::{
+    ButtonVariant, ICON_SIZE_SM, Icon, IconName, TextStyleExt, button_with_icon, icon_button,
+    input_shell, tooltip,
+};
 
 use crate::editor_tab::RunScope;
 use crate::param_ui::dialect_for_engine;
@@ -18,7 +21,14 @@ use super::commands::UiCommand;
 use super::menu::item;
 use super::sidebar::scoped_node_id;
 use super::workspace::{TabKind, row_count_label};
-use super::{ActiveField, FluentWhen as _, InvokeDbView};
+use super::{ActiveField, CARET_WIDTH, FluentWhen as _, InvokeDbView};
+
+/// The Data / Columns / DDL section bar.
+const SECTION_BAR_HEIGHT: f32 = 32.0;
+/// The WHERE filter of a table tab.
+const FILTER_WIDTH: f32 = 380.0;
+/// Line-number gutter of the DDL view.
+const DDL_GUTTER_WIDTH: f32 = 44.0;
 
 /// Rows fetched by the Data view and by "Select top".
 pub(super) const TABLE_PAGE_LIMIT: usize = 200;
@@ -299,14 +309,18 @@ impl InvokeDbView {
             .flex()
             .flex_none()
             .flex_row()
-            .h(px(34.0))
+            .items_center()
+            .gap(px(t.spacing_lg))
+            .h(px(SECTION_BAR_HEIGHT))
             .w_full()
-            .px(px(14.0))
+            .px(px(t.spacing_md))
+            .bg(t.bg_panel)
             .border_b_1()
-            .border_color(t.border_subtle)
-            .text_size(px(t.text_sm));
+            .border_color(t.line)
+            .text_style(&::tokens::TEXT_SMALL, t);
         for (index, &(section, label)) in sections.iter().enumerate() {
             let active = section == table.section;
+            let hover_fg = t.ink;
             header = header.child(
                 div()
                     .id(("table-section", index))
@@ -314,15 +328,16 @@ impl InvokeDbView {
                     .flex_none()
                     .items_center()
                     .h_full()
-                    .mr(px(16.0))
                     .border_b_2()
                     .border_color(if active {
                         t.accent
                     } else {
                         gpui::transparent_black()
                     })
-                    .text_color(if active { t.text_primary } else { t.text_muted })
+                    .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                    .text_color(if active { t.ink } else { t.ink_muted })
                     .cursor_pointer()
+                    .when(!active, |d| d.hover(move |s| s.text_color(hover_fg)))
                     .child(label)
                     .on_click(cx.listener(move |this, _ev, _window, cx| {
                         let load_rows = section == TableSection::Data
@@ -340,7 +355,9 @@ impl InvokeDbView {
                 .flex()
                 .items_center()
                 .min_w_0()
-                .text_color(t.text_muted)
+                .truncate()
+                .text_style(&::tokens::TEXT_CODE_SMALL, t)
+                .text_color(t.ink_faint)
                 .child(format!("{profile_name} · {}.{}", table.schema, table.name)),
         );
 
@@ -377,29 +394,20 @@ impl InvokeDbView {
         let tab = &self.editor_tabs[self.active_editor_tab];
         let profile_id = tab.core.profile_id.clone().unwrap_or_default();
         let focused = self.active_field == ActiveField::TableFilter;
-        let caret = || div().flex_none().w(px(1.5)).h(px(12.0)).bg(t.border_focus);
+        let caret = || {
+            div()
+                .flex_none()
+                .w(px(CARET_WIDTH))
+                .h(px(ICON_SIZE_SM))
+                .bg(t.focus)
+        };
 
-        let mut input = div()
+        let mut input = input_shell(focused, t)
             .id("table-filter")
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(6.0))
-            .w(px(380.0))
-            .h(px(t.control_height))
-            .px(px(8.0))
-            .rounded(px(t.radius_sm))
-            .bg(t.bg_app)
-            .border_1()
-            .border_color(if focused {
-                t.border_focus
-            } else {
-                t.border_default
-            })
+            .w(px(FILTER_WIDTH))
             .overflow_hidden()
             .cursor_text()
-            .font_family(t.font_mono.clone())
-            .text_size(px(t.text_sm))
+            .text_style(&::tokens::TEXT_CODE, t)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _ev, window, cx| {
@@ -409,11 +417,11 @@ impl InvokeDbView {
                     cx.notify();
                 }),
             )
-            .child(Icon::new(IconName::Filter, t.text_muted).size(12.0));
+            .child(Icon::muted(IconName::Filter, t).small());
         input = if table.filter.is_empty() {
             input.when(focused, |row| row.child(caret())).child(
                 div()
-                    .text_color(t.text_muted)
+                    .text_color(t.ink_faint)
                     .child("WHERE …  (Enter to apply)"),
             )
         } else {
@@ -422,7 +430,9 @@ impl InvokeDbView {
                     div()
                         .min_w_0()
                         .truncate()
-                        .when(focused && self.field_all_selected, |d| d.bg(t.bg_selected))
+                        .when(focused && self.field_all_selected, |d| {
+                            d.bg(t.accent_soft).rounded(px(t.radius_sm))
+                        })
                         .child(table.filter.clone()),
                 )
                 .when(focused, |row| row.child(caret()))
@@ -449,13 +459,14 @@ impl InvokeDbView {
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .h(px(38.0))
+            .gap(px(t.spacing_xs))
+            .h(px(t.toolbar_height))
             .w_full()
-            .px(px(10.0))
+            .px(px(t.spacing_md))
+            .bg(t.bg_panel)
             .border_b_1()
-            .border_color(t.border_subtle)
-            .child(input)
+            .border_color(t.line)
+            .child(div().mr(px(t.spacing_xs)).child(input))
             .child(
                 icon_button("table-refresh", IconName::Refresh, ButtonVariant::Ghost, t)
                     .tooltip(tooltip("Reload"))
@@ -479,9 +490,9 @@ impl InvokeDbView {
                 div()
                     .ml_auto()
                     .flex_none()
-                    .mr(px(6.0))
-                    .text_size(px(t.text_sm))
-                    .text_color(t.text_muted)
+                    .mr(px(t.spacing_sm))
+                    .text_style(&::tokens::TEXT_SMALL, t)
+                    .text_color(t.ink_faint)
                     .child(rows),
             )
             .child(
@@ -498,45 +509,47 @@ impl InvokeDbView {
                 })),
             )
             .child(
-                icon_button("table-more", IconName::More, ButtonVariant::Ghost, t).on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
-                        let mut entries = Vec::new();
-                        if kind == ObjectKind::Table {
+                icon_button("table-more", IconName::More, ButtonVariant::Ghost, t)
+                    .tooltip(tooltip("More"))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
+                            let mut entries = Vec::new();
+                            if kind == ObjectKind::Table {
+                                entries.push(item(
+                                    "Import data…",
+                                    IconName::Import,
+                                    UiCommand::ImportTable {
+                                        profile_id: profile_id.clone(),
+                                        schema: schema.clone(),
+                                        table: name.clone(),
+                                    },
+                                ));
+                            }
                             entries.push(item(
-                                "Import data…",
-                                IconName::Import,
-                                UiCommand::ImportTable {
-                                    profile_id: profile_id.clone(),
-                                    schema: schema.clone(),
-                                    table: name.clone(),
+                                "ER diagram",
+                                IconName::Diagram,
+                                UiCommand::ErDiagram {
+                                    profile_id: Some(profile_id.clone()),
+                                    schema: Some(schema.clone()),
                                 },
                             ));
-                        }
-                        entries.push(item(
-                            "ER diagram",
-                            IconName::Diagram,
-                            UiCommand::ErDiagram {
-                                profile_id: Some(profile_id.clone()),
-                                schema: Some(schema.clone()),
-                            },
-                        ));
-                        entries.push(item(
-                            "Copy name",
-                            IconName::Copy,
-                            UiCommand::Copy(format!("{schema}.{name}")),
-                        ));
-                        this.open_menu(ev.position, entries, cx);
-                    }),
-                ),
+                            entries.push(item(
+                                "Copy name",
+                                IconName::Copy,
+                                UiCommand::Copy(format!("{schema}.{name}")),
+                            ));
+                            this.open_menu(ev.position, entries, cx);
+                        }),
+                    ),
             );
 
         let body = match tab.core.active_result() {
             Some(result) => self.render_result_body(tab_id, result, cx),
             None => div()
-                .p(px(12.0))
-                .text_size(px(t.text_sm))
-                .text_color(t.text_muted)
+                .p(px(t.spacing_md))
+                .text_style(&::tokens::TEXT_SMALL, t)
+                .text_color(t.ink_faint)
                 .child("No rows loaded. Press Reload.")
                 .into_any_element(),
         };
@@ -568,14 +581,20 @@ impl InvokeDbView {
             .and_then(|rt| rt.schema_cache.get_table(&table.schema, &table.name));
         let Some(info) = info else {
             return div()
-                .p(px(12.0))
-                .text_size(px(t.text_sm))
-                .text_color(t.text_muted)
+                .p(px(t.spacing_md))
+                .text_style(&::tokens::TEXT_SMALL, t)
+                .text_color(t.ink_faint)
                 .child("Column details are not loaded for this object.")
                 .into_any_element();
         };
 
-        let cell = |width: f32| div().flex_none().w(px(width)).px(px(12.0)).truncate();
+        let cell = |width: f32| {
+            div()
+                .flex_none()
+                .w(px(width))
+                .px(px(t.spacing_md))
+                .truncate()
+        };
         let row = || {
             div()
                 .flex()
@@ -584,7 +603,7 @@ impl InvokeDbView {
                 .items_center()
                 .h(px(t.row_height))
                 .border_b_1()
-                .border_color(t.border_subtle)
+                .border_color(t.line)
         };
 
         let mut list = div()
@@ -593,18 +612,20 @@ impl InvokeDbView {
             .flex_col()
             .size_full()
             .overflow_y_scroll()
-            .text_size(px(t.text_sm))
+            .bg(t.bg_panel)
+            .text_style(&::tokens::TEXT_BODY, t)
             .child(self.render_privileges(info.privileges))
             .child(
                 row()
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_muted)
+                    .bg(t.bg_app)
+                    .text_style(&::tokens::TEXT_LABEL, t)
+                    .text_color(t.ink_muted)
                     .child(cell(48.0).child("#"))
-                    .child(cell(220.0).child("Column"))
-                    .child(cell(200.0).child("Type"))
-                    .child(cell(80.0).child("Nullable"))
-                    .child(cell(240.0).child("Default"))
-                    .child(div().flex_1().min_w_0().px(px(12.0)).child("Key")),
+                    .child(cell(220.0).child("COLUMN"))
+                    .child(cell(200.0).child("TYPE"))
+                    .child(cell(80.0).child("NULLABLE"))
+                    .child(cell(240.0).child("DEFAULT"))
+                    .child(div().flex_1().min_w_0().px(px(t.spacing_md)).child("KEY")),
             );
         for (index, column) in info.columns.iter().enumerate() {
             let mut keys = Vec::new();
@@ -618,33 +639,29 @@ impl InvokeDbView {
             }
             list = list.child(
                 row()
-                    .text_color(t.text_secondary)
+                    .text_color(t.ink_muted)
                     .child(
                         cell(48.0)
-                            .text_color(t.text_disabled)
+                            .text_color(t.ink_faint)
                             .child(format!("{}", index + 1)),
                     )
-                    .child(
-                        cell(220.0)
-                            .text_color(t.text_primary)
-                            .child(column.name.clone()),
-                    )
+                    .child(cell(220.0).text_color(t.ink).child(column.name.clone()))
                     .child(
                         cell(200.0)
-                            .font_family(t.font_mono.clone())
+                            .text_style(&::tokens::TEXT_CODE_SMALL, t)
                             .child(column.data_type.clone()),
                     )
                     .child(cell(80.0).child(if column.nullable { "yes" } else { "no" }))
                     .child(
                         cell(240.0)
-                            .text_color(t.text_muted)
+                            .text_color(t.ink_faint)
                             .child(column.default_expr.clone().unwrap_or_else(|| "—".into())),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .px(px(12.0))
+                            .px(px(t.spacing_md))
                             .truncate()
                             .child(keys.join(", ")),
                     ),
@@ -660,11 +677,11 @@ impl InvokeDbView {
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .text_size(px(t.text_xs))
-            .child(div().text_color(t.text_muted).child("Your grants"));
+            .gap(px(t.spacing_md))
+            .px(px(t.spacing_md))
+            .py(px(t.spacing_sm))
+            .text_style(&::tokens::TEXT_SMALL, t)
+            .child(div().text_color(t.ink_faint).child("Your grants"));
         for (label, allowed) in [
             ("SELECT", privileges.can_select),
             ("INSERT", privileges.can_insert),
@@ -673,12 +690,9 @@ impl InvokeDbView {
         ] {
             row = row.child(
                 div()
-                    .text_color(if allowed {
-                        t.text_secondary
-                    } else {
-                        t.text_disabled
-                    })
+                    .text_color(if allowed { t.ink_muted } else { t.ink_faint })
                     .when(!allowed, |d| d.line_through())
+                    .text_style(&::tokens::TEXT_CODE_SMALL, t)
                     .child(label),
             );
         }
@@ -694,8 +708,8 @@ impl InvokeDbView {
         let t = &self.tokens;
         let message = |text: String, color: gpui::Hsla| {
             div()
-                .p(px(12.0))
-                .text_size(px(t.text_sm))
+                .p(px(t.spacing_md))
+                .text_style(&::tokens::TEXT_SMALL, t)
                 .text_color(color)
                 .child(text)
                 .into_any_element()
@@ -707,12 +721,13 @@ impl InvokeDbView {
             .flex_row()
             .justify_end()
             .items_center()
-            .gap(px(6.0))
-            .h(px(38.0))
+            .gap(px(t.spacing_xs))
+            .h(px(t.toolbar_height))
             .w_full()
-            .px(px(10.0))
+            .px(px(t.spacing_md))
+            .bg(t.bg_panel)
             .border_b_1()
-            .border_color(t.border_subtle)
+            .border_color(t.line)
             .child(
                 icon_button("ddl-refresh", IconName::Refresh, ButtonVariant::Ghost, t)
                     .tooltip(tooltip("Reload DDL"))
@@ -737,7 +752,7 @@ impl InvokeDbView {
             }));
 
         let body = if table.ddl_loading {
-            message("Loading DDL…".into(), t.text_muted)
+            message("Loading DDL…".into(), t.ink_faint)
         } else if let Some(error) = &table.ddl_error {
             message(format!("Failed to load DDL: {error}"), t.danger)
         } else if let Some(ddl) = &table.ddl {
@@ -747,26 +762,26 @@ impl InvokeDbView {
                 .flex_col()
                 .size_full()
                 .overflow_y_scroll()
-                .py(px(10.0))
-                .font_family(t.font_mono.clone())
-                .text_size(px(t.text_md));
+                .py(px(t.spacing_sm))
+                .bg(t.bg_panel)
+                .text_style(&::tokens::TEXT_CODE, t);
             for (index, line) in ddl.lines().enumerate() {
                 lines = lines.child(
                     div()
                         .flex()
                         .flex_none()
                         .flex_row()
-                        .gap(px(12.0))
+                        .gap(px(t.spacing_md))
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(44.0))
+                                .w(px(DDL_GUTTER_WIDTH))
                                 .flex()
                                 .justify_end()
-                                .text_color(t.text_disabled)
+                                .text_color(t.ink_faint)
                                 .child(format!("{}", index + 1)),
                         )
-                        .child(div().flex_1().min_w_0().text_color(t.text_secondary).child(
+                        .child(div().flex_1().min_w_0().text_color(t.ink_muted).child(
                             if line.is_empty() {
                                 " ".to_string()
                             } else {
@@ -777,7 +792,7 @@ impl InvokeDbView {
             }
             lines.into_any_element()
         } else {
-            message("No DDL returned.".into(), t.text_muted)
+            message("No DDL returned.".into(), t.ink_faint)
         };
 
         div()

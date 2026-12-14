@@ -5,13 +5,17 @@ use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
     Point, SharedString, StatefulInteractiveElement, Styled, anchored, deferred, div, point, px,
 };
-use ui_kit::{Icon, IconName};
+use ui_kit::{Icon, IconName, TextStyleExt, divider_h, menu_card};
 
 use crate::schema_tree::{NodeTarget, parse_node_id};
 
 use super::InvokeDbView;
 use super::commands::UiCommand;
 use super::table_tab::TableSection;
+
+/// Popup menu width bounds: wide enough for a label plus its shortcut.
+const MENU_MIN_WIDTH: f32 = 208.0;
+const MENU_MAX_HEIGHT: f32 = 420.0;
 
 pub(super) enum MenuEntry {
     Header(SharedString),
@@ -41,6 +45,16 @@ pub(super) fn item(
         shortcut: None,
         danger: false,
         command,
+    }
+}
+
+/// The label and icon of the theme toggle, for the theme that is not
+/// active: in light, "Switch to dark theme" with a moon.
+pub(super) fn theme_toggle_label(is_light: bool) -> (&'static str, IconName) {
+    if is_light {
+        ("Switch to dark theme", IconName::Moon)
+    } else {
+        ("Switch to light theme", IconName::Sun)
     }
 }
 
@@ -368,6 +382,7 @@ impl InvokeDbView {
                 UiCommand::Backup { profile_id: None },
             ),
             MenuEntry::Separator,
+            self.theme_menu_item(),
             item_key(
                 "Search and shortcuts",
                 IconName::Search,
@@ -377,45 +392,37 @@ impl InvokeDbView {
         ]
     }
 
+    /// "Switch to light theme" / "Switch to dark theme", with the icon of
+    /// the theme it switches to.
+    pub(super) fn theme_menu_item(&self) -> MenuEntry {
+        let (label, icon) = theme_toggle_label(self.tokens.is_light());
+        item(label, icon, UiCommand::ToggleTheme)
+    }
+
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let menu = self.menu.as_ref()?;
         let t = &self.tokens;
-        let mut panel = div()
+        let mut panel = menu_card(t)
             .id("popup-menu")
             .occlude()
-            .flex()
-            .flex_col()
-            .min_w(px(210.0))
-            .max_h(px(420.0))
+            .min_w(px(MENU_MIN_WIDTH))
+            .max_h(px(MENU_MAX_HEIGHT))
             .overflow_y_scroll()
-            .p(px(4.0))
-            .rounded(px(8.0))
-            .bg(t.bg_surface_elevated)
-            .border_1()
-            .border_color(t.border_default)
-            .shadow_lg()
-            .font_family(t.font_sans.clone())
-            .text_size(px(t.text_sm));
+            .text_style(&::tokens::TEXT_BODY, t);
 
         for (index, entry) in menu.entries.iter().enumerate() {
             panel = match entry {
                 MenuEntry::Header(label) => panel.child(
                     div()
-                        .px(px(8.0))
-                        .pt(px(6.0))
-                        .pb(px(2.0))
-                        .text_size(px(t.text_xs))
-                        .text_color(t.text_muted)
-                        .child(label.clone()),
+                        .flex()
+                        .items_center()
+                        .h(px(t.control_height_compact))
+                        .px(px(t.spacing_sm))
+                        .text_style(&::tokens::TEXT_LABEL, t)
+                        .text_color(t.ink_muted)
+                        .child(label.to_uppercase()),
                 ),
-                MenuEntry::Separator => panel.child(
-                    div()
-                        .flex_none()
-                        .h(px(1.0))
-                        .mx(px(2.0))
-                        .my(px(4.0))
-                        .bg(t.border_default),
-                ),
+                MenuEntry::Separator => panel.child(div().my(px(t.spacing_xs)).child(divider_h(t))),
                 MenuEntry::Item {
                     label,
                     icon,
@@ -424,9 +431,12 @@ impl InvokeDbView {
                     command,
                 } => {
                     let command = command.clone();
-                    let color = if *danger { t.danger } else { t.text_secondary };
-                    let hover_bg = t.bg_selected;
-                    let hover_fg = if *danger { t.danger } else { t.text_primary };
+                    let (ink, icon_ink) = if *danger {
+                        (t.danger, t.danger)
+                    } else {
+                        (t.ink, t.ink_muted)
+                    };
+                    let hover_bg = t.bg_hover;
                     panel.child(
                         div()
                             .id(("menu-item", index))
@@ -434,20 +444,20 @@ impl InvokeDbView {
                             .flex_none()
                             .flex_row()
                             .items_center()
-                            .gap(px(8.0))
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(t.radius_sm))
-                            .text_color(color)
+                            .gap(px(t.spacing_sm))
+                            .h(px(t.row_height))
+                            .px(px(t.spacing_sm))
+                            .rounded(px(t.radius_md))
+                            .text_color(ink)
                             .cursor_pointer()
-                            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
-                            .child(Icon::new(*icon, color).small())
+                            .hover(move |s| s.bg(hover_bg))
+                            .child(Icon::new(*icon, icon_ink).small())
                             .child(div().flex_1().min_w_0().truncate().child(label.clone()))
                             .children(shortcut.map(|s| {
                                 div()
-                                    .pl(px(16.0))
-                                    .text_size(px(t.text_xs))
-                                    .text_color(t.text_muted)
+                                    .pl(px(t.spacing_lg))
+                                    .text_style(&::tokens::TEXT_CODE_SMALL, t)
+                                    .text_color(t.ink_faint)
                                     .child(s)
                             }))
                             .on_click(cx.listener(move |this, _ev, window, cx| {
@@ -490,5 +500,22 @@ impl InvokeDbView {
                 )
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_toggle_names_the_theme_it_switches_to() {
+        assert_eq!(
+            theme_toggle_label(false),
+            ("Switch to light theme", IconName::Sun)
+        );
+        assert_eq!(
+            theme_toggle_label(true),
+            ("Switch to dark theme", IconName::Moon)
+        );
     }
 }

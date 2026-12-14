@@ -5,11 +5,11 @@ use db_core::driver::DbEngine;
 use db_core::schema::ObjectKind;
 use gpui::{
     AnyElement, AppContext, ClipboardItem, Context, FontWeight, InteractiveElement, IntoElement,
-    MouseButton, ParentElement, StatefulInteractiveElement, Styled, div, hsla, px,
+    MouseButton, ParentElement, StatefulInteractiveElement, Styled, div, px,
 };
 use ui_kit::{
-    ButtonVariant, Icon, IconName, MemoryStatus, SqlEditorElement, SqlEditorState,
-    VirtualGridElement, button_with_icon, icon_button, kbd_hint, tooltip,
+    ButtonVariant, Icon, IconName, MemoryStatus, SqlEditorElement, SqlEditorState, TextStyleExt,
+    VirtualGridElement, button_with_icon, icon_button, kbd_hint, modal_scrim, tooltip,
 };
 
 use crate::diff_ui::DiffViewState;
@@ -30,6 +30,15 @@ use super::commands::UiCommand;
 use super::table_tab::TableTab;
 use super::tools::ErSession;
 use super::{ActiveField, FluentWhen as _, InvokeDbView, TabExtras};
+
+/// Workspace tabs: widest title before truncation, the close box, its
+/// icon, and the accent bar on the active tab.
+const TAB_MAX_WIDTH: f32 = 220.0;
+const TAB_CLOSE_SIZE: f32 = 16.0;
+const TAB_CLOSE_ICON: f32 = 10.0;
+const TAB_INDICATOR_HEIGHT: f32 = 2.0;
+/// Width of the value viewer beside the result grid.
+const VALUE_VIEWER_WIDTH: f32 = 320.0;
 
 /// What a tab shows. Query tabs are the tabs without an entry.
 pub(super) enum TabKind {
@@ -57,6 +66,8 @@ pub(super) fn row_count_label(rows: usize) -> String {
 
 const RESULTS_HEIGHT: f32 = 300.0;
 const PLAN_HEIGHT: f32 = 420.0;
+/// The Results / Messages / Plan header and the empty results bar.
+const RESULTS_HEADER_HEIGHT: f32 = 32.0;
 
 impl InvokeDbView {
     pub(super) fn tab_index(&self, tab_id: u64) -> Option<usize> {
@@ -237,7 +248,7 @@ impl InvokeDbView {
             .flex_col()
             .min_w(px(0.0))
             .h_full()
-            .bg(t.bg_app)
+            .bg(t.bg_panel)
             .child(self.render_tab_strip(cx))
             .child(
                 div()
@@ -259,14 +270,13 @@ impl InvokeDbView {
             .flex()
             .flex_none()
             .flex_row()
-            .items_end()
-            .gap(px(2.0))
-            .h(px(34.0))
-            .px(px(8.0))
+            .items_center()
+            .h(px(t.toolbar_height))
+            .pr(px(t.spacing_sm))
             .overflow_x_scroll()
-            .bg(t.bg_sidebar)
+            .bg(t.bg_app)
             .border_b_1()
-            .border_color(t.border_subtle);
+            .border_color(t.line);
 
         for (index, tab) in self.editor_tabs.iter().enumerate() {
             let id = tab.core.id.0;
@@ -292,20 +302,20 @@ impl InvokeDbView {
             };
             let group = gpui::SharedString::from(format!("tab-{id}"));
             let hover_bg = t.bg_hover;
-            let close_hover = t.bg_selected;
 
             let close = div()
                 .id(("tab-close", id))
                 .flex()
+                .flex_none()
                 .items_center()
                 .justify_center()
-                .size(px(16.0))
-                .rounded(px(4.0))
+                .size(px(TAB_CLOSE_SIZE))
+                .rounded(px(t.radius_sm))
                 .when(!active, |d| {
                     d.opacity(0.0)
                         .group_hover(group.clone(), |s| s.opacity(1.0))
                 })
-                .hover(move |s| s.bg(close_hover))
+                .hover(move |s| s.bg(hover_bg))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, _ev, _window, cx| {
@@ -315,33 +325,43 @@ impl InvokeDbView {
                         }
                     }),
                 )
-                .child(Icon::new(IconName::Close, t.text_muted).size(10.0));
+                .child(Icon::muted(IconName::Close, t).size(TAB_CLOSE_ICON));
 
             strip = strip.child(
                 div()
                     .id(("workspace-tab", id))
                     .group(group.clone())
+                    .relative()
                     .flex()
                     .flex_none()
                     .flex_row()
                     .items_center()
-                    .gap(px(6.0))
-                    .h(px(28.0))
-                    .pl(px(10.0))
-                    .pr(px(6.0))
-                    .rounded_t(px(6.0))
-                    .text_size(px(t.text_sm))
+                    .gap(px(t.spacing_sm))
+                    .h_full()
+                    .max_w(px(TAB_MAX_WIDTH))
+                    .pl(px(t.spacing_md))
+                    .pr(px(t.spacing_sm))
+                    .border_r_1()
+                    .border_color(t.line)
+                    .text_style(&::tokens::TEXT_BODY, t)
                     .cursor_pointer()
                     .when(active, |d| {
-                        d.bg(t.bg_app)
-                            .border_t_1()
-                            .border_l_1()
-                            .border_r_1()
-                            .border_color(t.border_subtle)
-                            .text_color(t.text_primary)
+                        d.bg(t.bg_panel)
+                            .text_color(t.ink)
+                            .font_weight(FontWeight::MEDIUM)
+                            // The active-tab indicator.
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(TAB_INDICATOR_HEIGHT))
+                                    .bg(t.accent),
+                            )
                     })
                     .when(!active, |d| {
-                        d.text_color(t.text_muted).hover(move |s| s.bg(hover_bg))
+                        d.text_color(t.ink_muted).hover(move |s| s.bg(hover_bg))
                     })
                     .on_mouse_down(
                         MouseButton::Left,
@@ -360,15 +380,15 @@ impl InvokeDbView {
                             }
                         }),
                     )
-                    .child(Icon::new(icon, t.text_muted).size(13.0))
-                    .child(title)
+                    .child(Icon::new(icon, if active { t.accent } else { t.ink_muted }).small())
+                    .child(div().min_w_0().truncate().child(title))
                     .child(close),
             );
         }
 
         strip
             .child(
-                div().flex_none().pb(px(3.0)).child(
+                div().flex_none().px(px(t.spacing_xs)).child(
                     icon_button("btn-new-sql-tab", IconName::Plus, ButtonVariant::Ghost, t)
                         .tooltip(tooltip("New query  Alt N"))
                         .on_click(cx.listener(|this, _ev, window, cx| {
@@ -394,7 +414,7 @@ impl InvokeDbView {
             )
         };
 
-        let mut actions = div().flex().flex_row().gap(px(8.0));
+        let mut actions = div().flex().flex_row().gap(px(t.spacing_sm));
         actions = if first_launch {
             actions
                 .child(
@@ -439,7 +459,11 @@ impl InvokeDbView {
             )
         };
 
-        let mut shortcuts = div().flex().flex_col().gap(px(6.0)).w(px(240.0));
+        let mut shortcuts = div()
+            .flex()
+            .flex_col()
+            .gap(px(t.spacing_sm))
+            .w(px(t.sidebar_width));
         for (label, keys) in [
             ("Search everything", "Ctrl K"),
             ("New query", "Alt N"),
@@ -452,8 +476,8 @@ impl InvokeDbView {
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .text_size(px(t.text_sm))
-                    .text_color(t.text_secondary)
+                    .text_style(&::tokens::TEXT_SMALL, t)
+                    .text_color(t.ink_muted)
                     .child(label)
                     .child(kbd_hint(keys, t)),
             );
@@ -465,24 +489,36 @@ impl InvokeDbView {
             .size_full()
             .items_center()
             .justify_center()
-            .gap(px(8.0))
-            .child(Icon::new(IconName::Database, t.text_muted).size(28.0))
+            .gap(px(t.spacing_sm))
+            .bg(t.bg_panel)
             .child(
                 div()
-                    .pt(px(6.0))
-                    .text_size(px(t.text_lg))
-                    .font_weight(FontWeight::MEDIUM)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(t.spacing_2xl + t.spacing_lg))
+                    .rounded(px(t.radius_lg))
+                    .bg(t.bg_raised)
+                    .border_1()
+                    .border_color(t.line)
+                    .child(Icon::muted(IconName::Database, t).size(t.spacing_xl)),
+            )
+            .child(
+                div()
+                    .pt(px(t.spacing_sm))
+                    .text_style(&::tokens::TEXT_TITLE, t)
+                    .text_color(t.ink)
                     .child(title),
             )
             .child(
                 div()
-                    .pb(px(8.0))
-                    .text_size(px(t.text_sm))
-                    .text_color(t.text_muted)
+                    .pb(px(t.spacing_sm))
+                    .text_style(&::tokens::TEXT_BODY, t)
+                    .text_color(t.ink_muted)
                     .child(text),
             )
             .child(actions)
-            .child(div().pt(px(12.0)).child(shortcuts))
+            .child(div().pt(px(t.spacing_lg)).child(shortcuts))
             .into_any_element()
     }
 
@@ -563,7 +599,8 @@ impl InvokeDbView {
         )
         .on_completion_key(move |key, _window, cx| {
             view_for_completion.update(cx, |this, cx| this.handle_completion_key(key, cx))
-        });
+        })
+        .with_tokens(self.tokens.clone());
 
         let mut editor_pane = div()
             .relative()
@@ -571,7 +608,7 @@ impl InvokeDbView {
             .flex_1()
             .min_h(px(80.0))
             .w_full()
-            .bg(t.bg_app)
+            .bg(t.bg_panel)
             .child(editor_el);
 
         if tab.core.autocomplete.is_open() {
@@ -625,14 +662,14 @@ impl InvokeDbView {
                 .flex_none()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .h(px(32.0))
+                .gap(px(t.spacing_sm))
+                .h(px(RESULTS_HEADER_HEIGHT))
                 .w_full()
-                .px(px(10.0))
+                .px(px(t.spacing_md))
                 .border_t_1()
-                .border_color(t.border_subtle)
-                .text_size(px(t.text_sm))
-                .text_color(t.text_muted)
+                .border_color(t.line)
+                .text_style(&::tokens::TEXT_SMALL, t)
+                .text_color(t.ink_faint)
                 .child("Run a query to see results")
                 .child(kbd_hint("Ctrl ↵", t))
                 .into_any_element();
@@ -646,12 +683,14 @@ impl InvokeDbView {
             .flex()
             .flex_none()
             .flex_row()
-            .h(px(32.0))
+            .items_center()
+            .gap(px(t.spacing_lg))
+            .h(px(RESULTS_HEADER_HEIGHT))
             .w_full()
-            .px(px(10.0))
+            .px(px(t.spacing_md))
             .border_b_1()
-            .border_color(t.border_subtle)
-            .text_size(px(t.text_sm));
+            .border_color(t.line)
+            .text_style(&::tokens::TEXT_SMALL, t);
         let mut sections = vec![
             (ResultsView::Results, "Results"),
             (ResultsView::Messages, "Messages"),
@@ -661,7 +700,7 @@ impl InvokeDbView {
         }
         for (index, (section, label)) in sections.into_iter().enumerate() {
             let active = section == view;
-            let hover_fg = t.text_secondary;
+            let hover_fg = t.ink;
             header = header.child(
                 div()
                     .id(("results-section", index))
@@ -669,14 +708,14 @@ impl InvokeDbView {
                     .flex_none()
                     .items_center()
                     .h_full()
-                    .mr(px(16.0))
                     .border_b_2()
                     .border_color(if active {
                         t.accent
                     } else {
                         gpui::transparent_black()
                     })
-                    .text_color(if active { t.text_primary } else { t.text_muted })
+                    .when(active, |d| d.font_weight(FontWeight::MEDIUM))
+                    .text_color(if active { t.ink } else { t.ink_muted })
                     .cursor_pointer()
                     .when(!active, |d| d.hover(move |s| s.text_color(hover_fg)))
                     .child(label)
@@ -696,7 +735,7 @@ impl InvokeDbView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(2.0))
+                .gap(px(t.spacing_xs))
                 .min_w_0()
                 .overflow_x_scroll();
             for (index, result) in tab.core.result_tabs.iter().enumerate() {
@@ -706,13 +745,12 @@ impl InvokeDbView {
                     div()
                         .id(("res-tab-btn", result.id))
                         .flex_none()
-                        .px(px(8.0))
-                        .py(px(2.0))
+                        .px(px(t.spacing_sm))
+                        .py(px(t.spacing_xs / 2.0))
                         .rounded(px(t.radius_sm))
-                        .text_size(px(t.text_xs))
-                        .text_color(if active { t.text_primary } else { t.text_muted })
+                        .text_color(if active { t.accent } else { t.ink_muted })
                         .cursor_pointer()
-                        .when(active, |d| d.bg(t.bg_selected))
+                        .when(active, |d| d.bg(t.accent_soft))
                         .when(!active, |d| d.hover(move |s| s.bg(hover_bg)))
                         .child(format!("{} ({})", result.title, result.summary_badge()))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
@@ -740,9 +778,9 @@ impl InvokeDbView {
             ResultsView::Messages => self.render_messages(&tab.core.result_tabs),
             ResultsView::Results => match tab.core.active_result() {
                 None => div()
-                    .p(px(12.0))
-                    .text_size(px(t.text_sm))
-                    .text_color(t.text_muted)
+                    .p(px(t.spacing_md))
+                    .text_style(&::tokens::TEXT_SMALL, t)
+                    .text_color(t.ink_faint)
                     .child("Nothing has been run in this tab yet.")
                     .into_any_element(),
                 Some(result) => self.render_result_body(tab_id, result, cx),
@@ -758,10 +796,11 @@ impl InvokeDbView {
             .flex()
             .flex_col()
             .h(px(height))
-            .min_h(px(32.0))
+            .min_h(px(RESULTS_HEADER_HEIGHT))
             .w_full()
+            .bg(t.bg_panel)
             .border_t_1()
-            .border_color(t.border_subtle)
+            .border_color(t.line)
             .child(header)
             .child(
                 div()
@@ -791,8 +830,8 @@ impl InvokeDbView {
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .text_color(t.text_muted);
+            .gap(px(t.spacing_sm))
+            .text_color(t.ink_faint);
         let Some(result) = tab.core.active_result() else {
             return meta.into_any_element();
         };
@@ -832,7 +871,7 @@ impl InvokeDbView {
                     ButtonVariant::Secondary,
                     t,
                 )
-                .h(px(22.0))
+                .h(px(t.control_height_compact))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.handle_grid_toolbar_action(
                         tab_id,
@@ -847,7 +886,6 @@ impl InvokeDbView {
             if selected && extras.grid_panel.edit.is_none() {
                 meta = meta.child(
                     icon_button("btn-inspect-cell", IconName::Eye, ButtonVariant::Ghost, t)
-                        .size(px(22.0))
                         .tooltip(tooltip("Inspect cell"))
                         .on_click(cx.listener(move |this, _ev, _window, cx| {
                             this.handle_grid_toolbar_action(
@@ -866,7 +904,7 @@ impl InvokeDbView {
                     ButtonVariant::Secondary,
                     t,
                 )
-                .h(px(22.0))
+                .h(px(t.control_height_compact))
                 .on_click(cx.listener(move |this, _ev, _window, cx| {
                     this.open_export_for_query_result(tab_id, cx);
                 })),
@@ -885,8 +923,8 @@ impl InvokeDbView {
         let t = &self.tokens;
         let message = |text: String, color: gpui::Hsla| {
             div()
-                .p(px(12.0))
-                .text_size(px(t.text_sm))
+                .p(px(t.spacing_md))
+                .text_style(&::tokens::TEXT_SMALL, t)
                 .text_color(color)
                 .child(text)
         };
@@ -902,15 +940,14 @@ impl InvokeDbView {
                 .flex()
                 .flex_col()
                 .items_start()
-                .gap(px(8.0))
+                .gap(px(t.spacing_sm))
                 .size_full()
                 .overflow_y_scroll()
-                .p(px(12.0))
+                .p(px(t.spacing_md))
                 .child(
                     div()
                         .w_full()
-                        .font_family(t.font_mono.clone())
-                        .text_size(px(t.text_sm))
+                        .text_style(&::tokens::TEXT_CODE, t)
                         .text_color(t.danger)
                         .child(format!("ERROR: {error}")),
                 )
@@ -933,15 +970,15 @@ impl InvokeDbView {
 
         if result.table.col_count() == 0 {
             return match result.status {
-                ResultTabStatus::Cancelled => message("Query cancelled.".into(), t.text_muted),
+                ResultTabStatus::Cancelled => message("Query cancelled.".into(), t.ink_faint),
                 ResultTabStatus::Finished => message(
                     result.affected_rows.map_or_else(
                         || "✓ Statement executed.".to_string(),
                         |n| format!("✓ {n} row(s) affected."),
                     ),
-                    t.success,
+                    t.add_ink,
                 ),
-                _ => message("Executing statement…".into(), t.text_muted),
+                _ => message("Executing statement…".into(), t.ink_faint),
             }
             .into_any_element();
         }
@@ -1009,7 +1046,8 @@ impl InvokeDbView {
             move |action, _window, cx| {
                 view_grid.update(cx, |this, cx| this.handle_grid_action(tab_id, action, cx));
             },
-        );
+        )
+        .with_tokens(self.tokens.clone());
         let mut grid_row = div()
             .flex()
             .flex_row()
@@ -1040,7 +1078,7 @@ impl InvokeDbView {
                     });
                 },
             );
-            grid_row = grid_row.child(div().w(px(320.0)).h_full().child(panel));
+            grid_row = grid_row.child(div().w(px(VALUE_VIEWER_WIDTH)).h_full().child(panel));
         }
 
         div()
@@ -1059,12 +1097,11 @@ impl InvokeDbView {
             .id("result-messages")
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(t.spacing_sm))
             .size_full()
             .overflow_y_scroll()
-            .p(px(12.0))
-            .font_family(t.font_mono.clone())
-            .text_size(px(t.text_sm));
+            .p(px(t.spacing_md))
+            .text_style(&::tokens::TEXT_CODE_SMALL, t);
         for result in results {
             let (line, color) = match (&result.status, &result.error) {
                 (_, Some(error)) => (format!("ERROR: {error}"), t.danger),
@@ -1073,10 +1110,7 @@ impl InvokeDbView {
                         .elapsed_ms
                         .map(|ms| format!(" in {ms:.1} ms"))
                         .unwrap_or_default();
-                    (
-                        format!("{}{elapsed}", result.summary_badge()),
-                        t.text_secondary,
-                    )
+                    (format!("{}{elapsed}", result.summary_badge()), t.ink_muted)
                 }
             };
             let sql: String = result
@@ -1093,7 +1127,7 @@ impl InvokeDbView {
                     .flex_col()
                     .flex_none()
                     .child(div().text_color(color).child(line))
-                    .child(div().text_color(t.text_muted).truncate().child(sql)),
+                    .child(div().text_color(t.ink_faint).truncate().child(sql)),
             );
         }
         list.into_any_element()
@@ -1107,19 +1141,8 @@ impl InvokeDbView {
             return out;
         };
         let tab_id = tab.core.id.0;
-        let backdrop = |modal: AnyElement| {
-            div()
-                .absolute()
-                .inset_0()
-                // Clicks and scrolling must not reach the editor or grid behind.
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(hsla(0.0, 0.0, 0.0, 0.55))
-                .child(modal)
-                .into_any_element()
-        };
+        // The scrim keeps clicks and scrolling from reaching the editor or grid.
+        let backdrop = |modal: AnyElement| modal_scrim(t).child(modal).into_any_element();
 
         if let Some(extras) = self.tab_extras.get(&tab_id)
             && extras.grid_panel.review_sql_open

@@ -10,8 +10,9 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use ui_kit::{
-    ButtonVariant, Icon, IconName, NodeStatus, TreeAction, TreeNode, TreeNodeKind,
-    VirtualTreeElement, button_with_icon, icon_button, tooltip,
+    ButtonVariant, ICON_SIZE_SM, Icon, IconName, NodeStatus, TextStyleExt, TreeAction, TreeNode,
+    TreeNodeKind, VirtualTreeElement, button_with_icon, icon_button, input_shell, section_header,
+    tooltip,
 };
 
 use crate::profiles::{ConnectionProfile, ProfileRuntimeState};
@@ -19,7 +20,7 @@ use crate::runtime::RuntimeCommand;
 use crate::schema_tree::{NodeTarget, build_schema_tree, parse_node_id};
 
 use super::table_tab::TableSection;
-use super::{ActiveField, FluentWhen as _, InvokeDbView};
+use super::{ActiveField, CARET_WIDTH, FluentWhen as _, InvokeDbView};
 
 /// Separates the connection id from the schema-tree node id.
 const SCOPE: char = '\u{1e}';
@@ -234,7 +235,13 @@ impl InvokeDbView {
         let focused = self.active_field == ActiveField::SchemaFilter;
         let empty = self.schema_filter.is_empty();
         let selected = focused && self.field_all_selected && !empty;
-        let caret = || div().flex_none().w(px(1.5)).h(px(12.0)).bg(t.border_focus);
+        let caret = || {
+            div()
+                .flex_none()
+                .w(px(CARET_WIDTH))
+                .h(px(ICON_SIZE_SM))
+                .bg(t.focus)
+        };
 
         let mut text = div()
             .id("schema-filter-input")
@@ -242,6 +249,7 @@ impl InvokeDbView {
             .flex_row()
             .items_center()
             .flex_1()
+            .h_full()
             .min_w_0()
             .overflow_hidden()
             .cursor_text()
@@ -259,7 +267,7 @@ impl InvokeDbView {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(t.text_muted)
+                    .text_color(t.ink_faint)
                     .child("Filter objects…"),
             )
         } else {
@@ -267,35 +275,22 @@ impl InvokeDbView {
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_color(t.text_primary)
-                    .when(selected, |d| d.bg(t.bg_selected))
+                    .text_color(t.ink)
+                    .when(selected, |d| d.bg(t.accent_soft).rounded(px(t.radius_sm)))
                     .child(self.schema_filter.clone()),
             )
             .when(focused && !selected, |row| row.child(caret()))
         };
 
         div()
-            .px(px(8.0))
-            .pt(px(8.0))
-            .pb(px(6.0))
+            .flex_none()
+            .px(px(t.spacing_sm))
+            .pt(px(t.spacing_sm))
+            .pb(px(t.spacing_xs))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(6.0))
-                    .h(px(26.0))
-                    .px(px(8.0))
-                    .rounded(px(t.radius_sm))
-                    .bg(t.bg_app)
-                    .border_1()
-                    .border_color(if focused {
-                        t.border_focus
-                    } else {
-                        t.border_subtle
-                    })
-                    .text_size(px(t.text_sm))
-                    .child(Icon::new(IconName::Search, t.text_muted).size(13.0))
+                input_shell(focused, t)
+                    .pr(px(t.spacing_xs / 2.0))
+                    .child(Icon::muted(IconName::Search, t).small())
                     .child(text)
                     .when(!empty, |row| {
                         row.child(
@@ -305,7 +300,8 @@ impl InvokeDbView {
                                 ButtonVariant::Ghost,
                                 t,
                             )
-                            .size(px(18.0))
+                            .size(px(t.control_height_compact - t.spacing_xs))
+                            .tooltip(tooltip("Clear filter"))
                             .on_click(cx.listener(
                                 |this, _ev, _window, cx| {
                                     this.schema_filter.clear();
@@ -323,20 +319,8 @@ impl InvokeDbView {
         let t = &self.tokens;
         let view: Entity<Self> = cx.entity().clone();
 
-        let header = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .pl(px(14.0))
-            .pr(px(8.0))
-            .pb(px(2.0))
-            .child(
-                div()
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_muted)
-                    .child("Connections"),
-            )
+        let header = section_header("Connections", None, t)
+            .pr(px(t.spacing_xs))
             .child(
                 icon_button(
                     "btn-new-connection",
@@ -344,7 +328,6 @@ impl InvokeDbView {
                     ButtonVariant::Ghost,
                     t,
                 )
-                .size(px(20.0))
                 .tooltip(tooltip("New connection"))
                 .on_click(cx.listener(|this, _ev, window, cx| {
                     this.open_new_profile_form(window, cx);
@@ -355,13 +338,14 @@ impl InvokeDbView {
             div()
                 .flex()
                 .flex_col()
-                .gap(px(8.0))
-                .px(px(14.0))
-                .pt(px(8.0))
+                .items_start()
+                .gap(px(t.spacing_sm))
+                .px(px(t.spacing_md))
+                .pt(px(t.spacing_sm))
                 .child(
                     div()
-                        .text_size(px(t.text_sm))
-                        .text_color(t.text_muted)
+                        .text_style(&::tokens::TEXT_SMALL, t)
+                        .text_color(t.ink_faint)
                         .child("No connections yet."),
                 )
                 .child(
@@ -379,10 +363,10 @@ impl InvokeDbView {
                 .into_any_element()
         } else if self.tree_state.read(cx).is_empty() && !self.schema_filter.is_empty() {
             div()
-                .px(px(14.0))
-                .pt(px(12.0))
-                .text_size(px(t.text_sm))
-                .text_color(t.text_muted)
+                .px(px(t.spacing_md))
+                .pt(px(t.spacing_sm))
+                .text_style(&::tokens::TEXT_SMALL, t)
+                .text_color(t.ink_faint)
                 .child(format!("No objects match “{}”", self.schema_filter))
                 .into_any_element()
         } else {
@@ -393,6 +377,7 @@ impl InvokeDbView {
                     view.update(cx, |this, cx| this.handle_tree_action(action, window, cx));
                 },
             )
+            .with_tokens(self.tokens.clone())
             .into_any_element()
         };
 
@@ -402,9 +387,10 @@ impl InvokeDbView {
             .flex_none()
             .w(px(t.sidebar_width))
             .h_full()
-            .bg(t.bg_sidebar)
+            .bg(t.bg_panel)
             .border_r_1()
-            .border_color(t.border_subtle)
+            .border_color(t.line)
+            .text_style(&::tokens::TEXT_BODY, t)
             .child(self.render_filter_box(cx))
             .child(header)
             .child(div().flex_1().min_h(px(0.0)).w_full().child(body))

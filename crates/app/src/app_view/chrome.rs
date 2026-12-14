@@ -5,15 +5,18 @@ use std::time::Duration;
 
 use db_core::connection::ProfileState;
 use gpui::{
-    AnyElement, Context, FontWeight, InteractiveElement, IntoElement, MouseButton, MouseDownEvent,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, div, hsla, px,
+    AnyElement, Context, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement, SharedString, StatefulInteractiveElement, Styled, div, px,
 };
-use ui_kit::{ButtonVariant, Icon, IconName, button_base, icon_button, kbd_hint, tooltip};
+use ui_kit::{
+    ButtonVariant, ICON_SIZE_SM, Icon, IconName, PillTone, TextStyleExt, ThemeTokens, button_base,
+    divider_v, icon_button, kbd_hint, modal_scrim, overlay_card, pill, tooltip,
+};
 
 use crate::export_ui::engine_label;
 
 use super::commands::UiCommand;
-use super::menu::item;
+use super::menu::{item, theme_toggle_label};
 use super::workspace::TabKind;
 use super::{ActiveField, FluentWhen as _, InvokeDbView, PasswordPromptState, TabExtras};
 
@@ -25,6 +28,13 @@ pub(super) struct Toast {
 
 const TOAST_TIME: Duration = Duration::from_millis(2600);
 const ERROR_TOAST_TIME: Duration = Duration::from_millis(8000);
+
+/// Toasts wrap rather than run across the window.
+const TOAST_MAX_WIDTH: f32 = 460.0;
+/// The command palette trigger in the top bar.
+const SEARCH_TRIGGER_WIDTH: f32 = 340.0;
+/// Connection-state dot in the status bar.
+const STATUS_DOT_SIZE: f32 = 6.0;
 
 /// Failures stay on screen longer and are marked.
 fn is_error_notice(message: &str) -> bool {
@@ -82,31 +92,25 @@ impl InvokeDbView {
         let (icon, color) = if toast.error {
             (IconName::Close, t.danger)
         } else {
-            (IconName::Check, t.success)
+            (IconName::Check, t.add_ink)
         };
         Some(
-            div()
+            overlay_card(t)
                 .id("toast")
                 .occlude()
                 .absolute()
-                .right(px(14.0))
-                .bottom(px(36.0))
-                .flex()
+                .right(px(t.spacing_lg))
+                .bottom(px(t.row_height + t.spacing_sm))
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
-                .max_w(px(460.0))
-                .px(px(14.0))
-                .py(px(9.0))
-                .rounded(px(8.0))
-                .bg(t.bg_surface_elevated)
-                .border_1()
-                .border_color(t.border_default)
-                .shadow_lg()
-                .text_size(px(t.text_sm))
-                .text_color(t.text_secondary)
+                .gap(px(t.spacing_sm))
+                .max_w(px(TOAST_MAX_WIDTH))
+                .px(px(t.spacing_md))
+                .py(px(t.spacing_sm))
+                .text_style(&::tokens::TEXT_BODY, t)
+                .text_color(t.ink)
                 .cursor_pointer()
-                .child(Icon::new(icon, color).size(13.0))
+                .child(Icon::new(icon, color).small())
                 .child(div().min_w_0().child(toast.message.clone()))
                 .on_click(cx.listener(|this, _ev, _window, cx| {
                     this.toast = None;
@@ -146,46 +150,48 @@ impl InvokeDbView {
     pub(super) fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = &self.tokens;
         let crumbs = self.breadcrumb();
+        let last = crumbs.len().saturating_sub(1);
         let mut breadcrumb = div()
             .flex()
             .flex_row()
-            .gap(px(5.0))
+            .items_center()
+            .gap(px(t.spacing_xs))
             .min_w_0()
             .overflow_hidden()
-            .text_size(px(t.text_sm))
-            .text_color(t.text_muted);
+            .text_style(&::tokens::TEXT_SMALL, t)
+            .text_color(t.ink_muted);
         for (index, part) in crumbs.into_iter().enumerate() {
             if index > 0 {
-                breadcrumb = breadcrumb.child("/");
+                breadcrumb = breadcrumb.child(div().text_color(t.ink_faint).child("/"));
             }
             breadcrumb = breadcrumb.child(
                 div()
                     .truncate()
-                    .when(index > 0, |d| d.text_color(t.text_secondary))
+                    .when(index == last, |d| d.text_color(t.ink))
                     .child(part),
             );
         }
 
-        let strong = t.border_strong;
-        let hover_fg = t.text_secondary;
+        let hover_bg = t.bg_hover;
         let search = div()
             .id("btn-command-palette")
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(6.0))
-            .w(px(340.0))
+            .gap(px(t.spacing_sm))
+            .w(px(SEARCH_TRIGGER_WIDTH))
             .h(px(t.control_height))
-            .px(px(8.0))
-            .rounded(px(t.radius_sm))
-            .bg(t.bg_app)
+            .pl(px(t.spacing_sm))
+            .pr(px(t.spacing_xs))
+            .rounded(px(t.radius_md))
+            .bg(t.bg_raised)
             .border_1()
-            .border_color(t.border_default)
-            .text_size(px(t.text_sm))
-            .text_color(t.text_muted)
+            .border_color(t.line_control)
+            .text_style(&::tokens::TEXT_SMALL, t)
+            .text_color(t.ink_faint)
             .cursor_pointer()
-            .hover(move |s| s.border_color(strong).text_color(hover_fg))
-            .child(Icon::new(IconName::Search, t.text_muted).size(13.0))
+            .hover(move |s| s.bg(hover_bg))
+            .child(Icon::muted(IconName::Search, t).small())
             .child(
                 div()
                     .flex_1()
@@ -198,19 +204,21 @@ impl InvokeDbView {
                 this.run_command(UiCommand::OpenPalette, window, cx);
             }));
 
+        let (theme_label, theme_icon) = theme_toggle_label(t.is_light());
+
         div()
             .flex()
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(px(10.0))
-            .h(px(38.0))
+            .gap(px(t.spacing_md))
+            .h(px(t.toolbar_height))
             .w_full()
-            .pl(px(12.0))
-            .pr(px(8.0))
-            .bg(t.bg_sidebar)
+            .pl(px(t.spacing_md))
+            .pr(px(t.spacing_sm))
+            .bg(t.bg_panel)
             .border_b_1()
-            .border_color(t.border_subtle)
+            .border_color(t.line)
             // Equal side columns keep the search box centred.
             .child(
                 div()
@@ -218,7 +226,7 @@ impl InvokeDbView {
                     .flex_1()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
+                    .gap(px(t.spacing_md))
                     .min_w_0()
                     .overflow_hidden()
                     .child(
@@ -227,17 +235,18 @@ impl InvokeDbView {
                             .flex_none()
                             .flex_row()
                             .items_center()
-                            .gap(px(7.0))
-                            .text_size(px(t.text_md))
+                            .gap(px(t.spacing_sm))
+                            .text_style(&::tokens::TEXT_BODY, t)
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(Icon::new(IconName::Database, t.accent).size(15.0))
+                            .text_color(t.ink)
+                            .child(Icon::new(IconName::Database, t.accent))
                             .child("Invoke DB"),
                     )
                     .child(
-                        icon_button(
+                        toolbar_toggle(
                             "btn-toggle-sidebar",
                             IconName::Sidebar,
-                            ButtonVariant::Ghost,
+                            self.sidebar_open,
                             t,
                         )
                         .tooltip(tooltip("Toggle sidebar  Ctrl B"))
@@ -245,6 +254,7 @@ impl InvokeDbView {
                             this.run_command(UiCommand::ToggleSidebar, window, cx);
                         })),
                     )
+                    .child(divider_v(t))
                     .child(breadcrumb),
             )
             .child(search)
@@ -253,23 +263,31 @@ impl InvokeDbView {
                     .flex()
                     .flex_1()
                     .flex_row()
+                    .items_center()
                     .justify_end()
-                    .gap(px(4.0))
+                    .gap(px(t.spacing_xs))
                     .child(
-                        icon_button(
+                        toolbar_toggle(
                             "btn-toggle-history",
                             IconName::History,
-                            ButtonVariant::Ghost,
+                            self.history_open,
                             t,
                         )
-                        .when(self.history_open, |d| d.bg(t.bg_selected))
                         .tooltip(tooltip("Query history"))
                         .on_click(cx.listener(|this, _ev, window, cx| {
                             this.run_command(UiCommand::ToggleHistory, window, cx);
                         })),
                     )
                     .child(
+                        icon_button("btn-toggle-theme", theme_icon, ButtonVariant::Ghost, t)
+                            .tooltip(tooltip(theme_label))
+                            .on_click(cx.listener(|this, _ev, window, cx| {
+                                this.run_command(UiCommand::ToggleTheme, window, cx);
+                            })),
+                    )
+                    .child(
                         icon_button("btn-app-menu", IconName::More, ButtonVariant::Ghost, t)
+                            .tooltip(tooltip("More"))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, ev: &MouseDownEvent, _window, cx| {
@@ -290,10 +308,10 @@ impl InvokeDbView {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .h(px(18.0))
-                .px(px(6.0))
-                .rounded(px(4.0))
+                .gap(px(t.spacing_xs + t.spacing_xs / 2.0))
+                .h(px(t.control_height_compact - t.spacing_xs))
+                .px(px(t.spacing_sm))
+                .rounded(px(t.radius_sm))
         };
         let clickable =
             |id: &'static str| segment(id).cursor_pointer().hover(move |s| s.bg(hover_bg));
@@ -303,15 +321,15 @@ impl InvokeDbView {
             .flex_none()
             .flex_row()
             .items_center()
-            .gap(px(4.0))
-            .h(px(24.0))
+            .gap(px(t.spacing_xs))
+            .h(px(t.row_height))
             .w_full()
-            .px(px(6.0))
-            .bg(t.bg_sidebar)
+            .px(px(t.spacing_xs))
+            .bg(t.bg_panel)
             .border_t_1()
-            .border_color(t.border_subtle)
-            .text_size(px(t.text_xs))
-            .text_color(t.text_muted);
+            .border_color(t.line)
+            .text_style(&::tokens::TEXT_SMALL, t)
+            .text_color(t.ink_muted);
 
         let tab = self.editor_tabs.get(self.active_editor_tab);
         let profile = tab
@@ -319,22 +337,29 @@ impl InvokeDbView {
             .and_then(|pid| self.profiles.iter().find(|p| p.profile.id == pid));
 
         match profile {
-            None => bar = bar.child(segment("status-no-connection").child("No connection")),
+            None => {
+                bar = bar.child(
+                    segment("status-no-connection")
+                        .child(status_dot(t.ink_faint))
+                        .child("No connection"),
+                )
+            }
             Some(rt) => {
                 let dot = if rt.connecting || rt.core.profile_state == ProfileState::Closing {
                     t.warning
                 } else if rt.is_connected() {
-                    t.success
+                    t.add_ink
                 } else if rt.last_error.is_some() {
                     t.danger
                 } else {
-                    t.text_disabled
+                    t.ink_faint
                 };
                 let id = rt.profile.id.clone();
                 bar = bar
                     .child(
                         clickable("status-connection")
-                            .child(div().size(px(6.0)).rounded_full().bg(dot))
+                            .text_color(t.ink)
+                            .child(status_dot(dot))
                             .child(rt.profile.name.clone())
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -344,7 +369,11 @@ impl InvokeDbView {
                                 }),
                             ),
                     )
-                    .child(segment("status-engine").child(engine_label(rt.profile.config.engine)));
+                    .child(pill(
+                        engine_label(rt.profile.config.engine),
+                        PillTone::Neutral,
+                        t,
+                    ));
             }
         }
 
@@ -354,16 +383,15 @@ impl InvokeDbView {
             && let Some(extras) = self.tab_extras.get(&tab.core.id.0)
         {
             let tab_id = tab.core.id.0;
+            bar = bar.child(div().px(px(t.spacing_xs)).child(divider_v(t)));
             if TabExtras::is_in_explicit_tx(extras) {
                 bar = bar
-                    .child(
-                        segment("status-tx")
-                            .text_color(t.warning)
-                            .child("Transaction open"),
-                    )
+                    .child(pill("Transaction open", PillTone::Warning, t))
                     .child(
                         clickable("status-commit")
-                            .text_color(t.success)
+                            .text_color(t.add_ink)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(Icon::new(IconName::Check, t.add_ink).size(ICON_SIZE_SM))
                             .child("Commit")
                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                 this.run_command(UiCommand::CommitTx(tab_id), window, cx);
@@ -372,6 +400,8 @@ impl InvokeDbView {
                     .child(
                         clickable("status-rollback")
                             .text_color(t.danger)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(Icon::new(IconName::Undo, t.danger).size(ICON_SIZE_SM))
                             .child("Rollback")
                             .on_click(cx.listener(move |this, _ev, window, cx| {
                                 this.run_command(UiCommand::RollbackTx(tab_id), window, cx);
@@ -381,6 +411,7 @@ impl InvokeDbView {
                 bar = bar.child(
                     clickable("status-autocommit")
                         .child("Auto-commit")
+                        .child(Icon::muted(IconName::ChevronDown, t).size(ICON_SIZE_SM))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
@@ -403,7 +434,8 @@ impl InvokeDbView {
             .flex()
             .flex_row()
             .items_center()
-            .gap(px(4.0));
+            .gap(px(t.spacing_xs))
+            .text_style(&::tokens::TEXT_CODE_SMALL, t);
         if let Some(tab) = tab
             && !self.tab_kinds.contains_key(&tab.core.id.0)
         {
@@ -422,44 +454,37 @@ impl InvokeDbView {
         bar.child(right).into_any_element()
     }
 
+    /// A floating dialog: `dialog` width, `space-6` padding, a `title`
+    /// heading and a `body` paragraph in `ink-muted`.
     fn dialog_card(&self, title: String, body: SharedString) -> gpui::Div {
         let t = &self.tokens;
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .w(px(380.0))
-            .p(px(18.0))
-            .rounded(px(10.0))
-            .bg(t.bg_surface_elevated)
-            .border_1()
-            .border_color(t.border_default)
-            .shadow_lg()
+        overlay_card(t)
+            .gap(px(t.spacing_md))
+            .w(px(t.dialog_width))
+            .p(px(t.spacing_xl))
             .child(
                 div()
-                    .text_size(px(14.0))
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_style(&::tokens::TEXT_TITLE, t)
+                    .text_color(t.ink)
                     .child(title),
             )
             .child(
                 div()
-                    .text_size(px(t.text_sm))
-                    .text_color(t.text_secondary)
+                    .text_style(&::tokens::TEXT_BODY, t)
+                    .text_color(t.ink_muted)
                     .child(body),
             )
     }
 
-    fn dialog_backdrop(card: gpui::Div) -> AnyElement {
+    /// The right-aligned button row at the bottom of a [`Self::dialog_card`].
+    fn dialog_actions(&self) -> gpui::Div {
+        let t = &self.tokens;
         div()
-            .absolute()
-            .inset_0()
-            .occlude()
             .flex()
-            .items_center()
-            .justify_center()
-            .bg(hsla(0.0, 0.0, 0.0, 0.55))
-            .child(card)
-            .into_any_element()
+            .flex_row()
+            .justify_end()
+            .gap(px(t.spacing_sm))
+            .pt(px(t.spacing_sm))
     }
 
     pub(super) fn render_delete_confirm(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -474,12 +499,7 @@ impl InvokeDbView {
                     .into(),
             )
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .pt(px(6.0))
+                self.dialog_actions()
                     .child(
                         button_base("delete-cancel", "Cancel", ButtonVariant::Secondary, t)
                             .on_click(cx.listener(|this, _ev, _window, cx| {
@@ -497,7 +517,7 @@ impl InvokeDbView {
                         ),
                     ),
             );
-        Some(Self::dialog_backdrop(card))
+        Some(modal_scrim(t).child(card).into_any_element())
     }
 
     pub(super) fn render_password_prompt(
@@ -521,12 +541,7 @@ impl InvokeDbView {
                 cx,
             ))
             .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .pt(px(6.0))
+                self.dialog_actions()
                     .child(
                         button_base("prompt-cancel", "Cancel", ButtonVariant::Secondary, t)
                             .on_click(cx.listener(|this, _ev, _window, cx| {
@@ -542,8 +557,42 @@ impl InvokeDbView {
                             })),
                     ),
             );
-        Self::dialog_backdrop(card)
+        modal_scrim(t).child(card).into_any_element()
     }
+}
+
+/// A connection-state dot: the colour carries the state, the label beside
+/// it says it in words.
+fn status_dot(color: Hsla) -> gpui::Div {
+    div()
+        .flex_none()
+        .size(px(STATUS_DOT_SIZE))
+        .rounded_full()
+        .bg(color)
+}
+
+/// A 24px icon toggle for the top bar: ghost at rest, `accent` icon on
+/// `accent-soft` while its panel is open.
+fn toolbar_toggle(
+    id: &'static str,
+    icon: IconName,
+    active: bool,
+    t: &ThemeTokens,
+) -> gpui::Stateful<gpui::Div> {
+    if !active {
+        return icon_button(id, icon, ButtonVariant::Ghost, t);
+    }
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(t.control_height_compact))
+        .rounded(px(t.radius_md))
+        .bg(t.accent_soft)
+        .cursor_pointer()
+        .child(Icon::active(icon, t).small())
 }
 
 #[cfg(test)]

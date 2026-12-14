@@ -9,10 +9,13 @@ use db_core::session::{
 use db_core::storage::{ColumnMeta, ResultPage, ResultTable};
 use db_sql::{StatementSpan, executable_statements, statement_at_offset};
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, SqlEditorState, ThemeTokens, button_base};
+use ui_kit::{
+    ButtonVariant, PillTone, SqlEditorState, TextStyleExt, ThemeTokens, button_base, overlay_card,
+    pill,
+};
 
 use crate::param_ui::HistoryParamValues;
 
@@ -333,12 +336,12 @@ impl UnsafeDmlDialog {
     }
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
+/// The flagged statements scroll past this height.
+const UNSAFE_SQL_LIST_MAX_HEIGHT: f32 = 220.0;
 
-/// Mouse-first GPUI modal dialog for confirming unsafe `UPDATE`/`DELETE` statements
-/// without a top-level `WHERE` clause (`B2` guard).
+/// Mouse-first GPUI dialog card for confirming unsafe `UPDATE`/`DELETE` statements
+/// without a top-level `WHERE` clause (`B2` guard). The caller puts it on a
+/// `modal_scrim`.
 pub fn render_unsafe_dml_dialog(
     dialog: &UnsafeDmlDialog,
     tokens: &ThemeTokens,
@@ -361,7 +364,7 @@ pub fn render_unsafe_dml_dialog(
         .flex()
         .flex_col()
         .gap(px(tokens.spacing_xs))
-        .max_h(px(220.0))
+        .max_h(px(UNSAFE_SQL_LIST_MAX_HEIGHT))
         .overflow_y_scroll();
 
     for stmt in flagged {
@@ -369,115 +372,79 @@ pub fn render_unsafe_dml_dialog(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(tokens.spacing_xs))
                 .p(px(tokens.spacing_sm))
-                .rounded(px(tokens.radius_sm))
-                .bg(tokens.bg_input)
+                .rounded(px(tokens.radius_md))
+                .bg(tokens.bg_app)
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(tokens.line)
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.warning)
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(tokens.ink_muted)
                         .child(format!("Statement #{}", stmt.index + 1)),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_sm))
-                        .text_color(tokens.text_primary)
+                        .text_style(&::tokens::TEXT_CODE, tokens)
+                        .text_color(tokens.ink)
                         .child(SharedString::from(stmt.sql.clone())),
                 ),
         );
     }
 
-    div()
-        .id("unsafe-dml-modal-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
-        .p(px(tokens.spacing_lg))
+    overlay_card(tokens)
+        .id("unsafe-dml-modal-card")
+        .gap(px(tokens.spacing_md))
+        .w(px(tokens.dialog_width))
+        .p(px(tokens.spacing_xl))
         .child(
             div()
-                .id("unsafe-dml-modal-card")
                 .flex()
-                .flex_col()
-                .gap(px(tokens.spacing_md))
-                .w(px(520.0))
-                .p(px(tokens.spacing_lg))
-                .rounded(px(tokens.radius_md))
-                .bg(tokens.bg_surface_elevated)
-                .border_1()
-                .border_color(with_alpha(tokens.danger, 0.55))
+                .flex_row()
+                .items_center()
+                .gap(px(tokens.spacing_sm))
+                .child(pill("No WHERE", PillTone::Danger, tokens))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(tokens.spacing_sm))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(tokens.radius_sm))
-                                .bg(with_alpha(tokens.danger, 0.16))
-                                .border_1()
-                                .border_color(with_alpha(tokens.danger, 0.40))
-                                .font_family(tokens.font_mono.clone())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.danger)
-                                .child("NO WHERE"),
-                        )
-                        .child(
-                            div()
-                                .font_family(tokens.font_sans.clone())
-                                .text_size(px(tokens.text_md))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text_primary)
-                                .child("Confirm Unsafe Write Statement"),
-                        ),
+                        .text_style(&::tokens::TEXT_TITLE, tokens)
+                        .text_color(tokens.ink)
+                        .child("Confirm unsafe write statement"),
+                ),
+        )
+        .child(
+            div()
+                .text_style(&::tokens::TEXT_BODY, tokens)
+                .text_color(tokens.ink_muted)
+                .child(subtitle),
+        )
+        .child(sql_list)
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_end()
+                .gap(px(tokens.spacing_sm))
+                .pt(px(tokens.spacing_sm))
+                .child(
+                    button_base(
+                        "btn-unsafe-dml-cancel",
+                        "Cancel",
+                        ButtonVariant::Secondary,
+                        tokens,
+                    )
+                    .on_click(move |_ev, window, cx| on_cancel(window, cx)),
                 )
                 .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_sm))
-                        .text_color(tokens.text_secondary)
-                        .child(subtitle),
-                )
-                .child(sql_list)
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(tokens.spacing_sm))
-                        .child(
-                            button_base(
-                                "btn-unsafe-dml-cancel",
-                                "Cancel",
-                                ButtonVariant::Secondary,
-                                tokens,
-                            )
-                            .on_click(move |_ev, window, cx| on_cancel(window, cx)),
-                        )
-                        .child(
-                            button_base(
-                                "btn-unsafe-dml-confirm",
-                                "Run Anyway",
-                                ButtonVariant::Danger,
-                                tokens,
-                            )
-                            .on_click(move |_ev, window, cx| on_confirm(window, cx)),
-                        ),
+                    button_base(
+                        "btn-unsafe-dml-confirm",
+                        "Run anyway",
+                        ButtonVariant::Danger,
+                        tokens,
+                    )
+                    .on_click(move |_ev, window, cx| on_confirm(window, cx)),
                 ),
         )
         .into_any_element()
@@ -507,7 +474,10 @@ mod tests {
         }
 
         // Selection with empty selection returns Empty.
-        assert_eq!(plan_execution(&editor, RunScope::Selection), ExecutionPlan::Empty);
+        assert_eq!(
+            plan_execution(&editor, RunScope::Selection),
+            ExecutionPlan::Empty
+        );
 
         // Selection spanning first two statements produces 2 separate statements.
         let sel_start = 0;

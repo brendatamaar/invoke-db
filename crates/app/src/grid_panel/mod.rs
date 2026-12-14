@@ -10,24 +10,25 @@ use std::rc::Rc;
 
 use db_core::edit_queue::GridEditState;
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use ui_kit::{
-    ButtonVariant, Icon, IconName, MemoryStatus, ThemeTokens, VirtualGridState, button_base,
-    button_with_icon, status_pill,
+    ButtonVariant, IconName, MemoryStatus, PillTone, TextStyleExt, ThemeTokens, VirtualGridState,
+    button_base, button_compact, button_compact_disabled, button_compact_with_icon,
+    button_quiet_danger, divider_v, overlay_card, pill, status_pill,
 };
 
 pub use edit_bridge::{
     EditableTableTarget, GridEditController, GridEditOverlay, ValueInterner,
     format_qualified_table, format_sql_literal, is_permission_denied_error, quote_sql_string,
 };
+pub use fk_nav::{
+    FK_NAVIGATION_LIMIT, FkNavigationQuery, build_fk_navigation_query, extract_fk_column_hints,
+};
 pub use result_source::{
     SEARCH_PATH_NAMES_SQL, SearchPathNames, changes_catalog, changes_name_resolution,
     disguises_a_column, source_table, unqualified_schema,
-};
-pub use fk_nav::{
-    FK_NAVIGATION_LIMIT, FkNavigationQuery, build_fk_navigation_query, extract_fk_column_hints,
 };
 pub use value_viewer::{
     MAX_HEX_DUMP_BYTES, ValueFormat, ValueViewerState, format_hex_dump, render_value_viewer_panel,
@@ -181,10 +182,6 @@ pub enum GridPanelToolbarAction {
     CancelQuery,
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn format_memory_bytes(bytes: usize) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const KIB: f64 = 1024.0;
@@ -197,34 +194,13 @@ fn format_memory_bytes(bytes: usize) -> String {
     }
 }
 
-fn disabled_toolbar_button(
-    id: impl Into<gpui::ElementId>,
-    icon: IconName,
-    label: impl Into<SharedString>,
-    tokens: &ThemeTokens,
-) -> AnyElement {
-    div()
-        .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .justify_center()
-        .gap(px(5.0))
-        .h(px(24.0))
-        .px(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tokens.text_disabled)
-        .cursor_default()
-        .child(Icon::new(icon, tokens.text_disabled).size(12.0))
-        .child(label.into())
-        .into_any_element()
-}
+/// Review SQL dialog width: room for a typical `UPDATE ... WHERE` line.
+const REVIEW_DIALOG_WIDTH: f32 = 620.0;
+/// The reviewed SQL scrolls past this height.
+const REVIEW_SQL_MAX_HEIGHT: f32 = 300.0;
 
-/// Mouse-first grid toolbar with grant-aware edit buttons (`+ Insert Row`, `Delete Row`),
-/// `Review SQL (N)`, `Rollback Local`, `Inspect Cell`, `Cancel Query` (when running),
+/// Mouse-first grid toolbar with grant-aware edit buttons (`Insert row`, `Delete row`),
+/// `Review SQL (N)`, `Rollback`, `Inspect cell`, `Cancel query` (when running),
 /// and memory warning/cap status pills.
 pub fn render_grid_toolbar(
     panel: &GridPanelState,
@@ -260,45 +236,37 @@ pub fn render_grid_toolbar(
     let inspect_enabled = selected_cell.is_some();
 
     let insert_btn = if insert_enabled {
-        button_with_icon(
+        button_compact_with_icon(
             "grid-btn-insert-row",
             IconName::Plus,
-            "Insert Row",
+            "Insert row",
             ButtonVariant::Ghost,
             tokens,
         )
-        .h(px(24.0))
-        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::InsertRow))
         .into_any_element()
     } else {
-        disabled_toolbar_button(
+        button_compact_disabled(
             "grid-btn-insert-row-disabled",
             IconName::Plus,
-            "Insert Row",
+            "Insert row",
             tokens,
         )
+        .into_any_element()
     };
 
     let delete_btn = if delete_enabled {
-        button_with_icon(
-            "grid-btn-delete-row",
-            IconName::Trash,
-            "Delete Row",
-            ButtonVariant::Danger,
-            tokens,
-        )
-        .h(px(24.0))
-        .text_size(px(tokens.text_xs))
-        .on_click(make_cb(GridPanelToolbarAction::DeleteSelectedRow))
-        .into_any_element()
+        button_quiet_danger("grid-btn-delete-row", IconName::Trash, "Delete row", tokens)
+            .on_click(make_cb(GridPanelToolbarAction::DeleteSelectedRow))
+            .into_any_element()
     } else {
-        disabled_toolbar_button(
+        button_compact_disabled(
             "grid-btn-delete-row-disabled",
             IconName::Trash,
-            "Delete Row",
+            "Delete row",
             tokens,
         )
+        .into_any_element()
     };
 
     let review_label = if pending_count > 0 {
@@ -307,68 +275,66 @@ pub fn render_grid_toolbar(
         "Review SQL".to_string()
     };
     let review_btn = if review_enabled {
-        button_with_icon(
+        button_compact_with_icon(
             "grid-btn-review-sql",
             IconName::Check,
             review_label,
             ButtonVariant::Primary,
             tokens,
         )
-        .h(px(24.0))
-        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::OpenReviewSql))
         .into_any_element()
     } else {
-        disabled_toolbar_button(
+        button_compact_disabled(
             "grid-btn-review-sql-disabled",
             IconName::Check,
             review_label,
             tokens,
         )
+        .into_any_element()
     };
 
     let rollback_btn = if rollback_enabled {
-        button_with_icon(
+        button_compact_with_icon(
             "grid-btn-rollback-local",
             IconName::Undo,
             "Rollback",
             ButtonVariant::Ghost,
             tokens,
         )
-        .h(px(24.0))
-        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::RollbackLocal))
         .into_any_element()
     } else {
-        disabled_toolbar_button(
+        button_compact_disabled(
             "grid-btn-rollback-local-disabled",
             IconName::Undo,
             "Rollback",
             tokens,
         )
+        .into_any_element()
     };
 
     let inspect_btn = if inspect_enabled {
-        button_with_icon(
+        button_compact_with_icon(
             "grid-btn-inspect-cell",
             IconName::Eye,
-            "Inspect Cell",
+            "Inspect cell",
             ButtonVariant::Ghost,
             tokens,
         )
-        .h(px(24.0))
-        .text_size(px(tokens.text_xs))
         .on_click(make_cb(GridPanelToolbarAction::OpenValueViewer))
         .into_any_element()
     } else {
-        disabled_toolbar_button(
+        button_compact_disabled(
             "grid-btn-inspect-cell-disabled",
             IconName::Eye,
-            "Inspect Cell",
+            "Inspect cell",
             tokens,
         )
+        .into_any_element()
     };
 
+    let group_gap = || div().px(px(tokens.spacing_xs)).child(divider_v(tokens));
     let mut left_group = div()
         .flex()
         .flex_row()
@@ -376,27 +342,22 @@ pub fn render_grid_toolbar(
         .gap(px(tokens.spacing_xs))
         .child(insert_btn)
         .child(delete_btn)
-        .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(tokens.border_subtle))
+        .child(group_gap())
         .child(review_btn)
         .child(rollback_btn)
-        .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(tokens.border_subtle))
+        .child(group_gap())
         .child(inspect_btn);
 
     if is_running {
-        left_group = left_group
-            .child(div().w(px(1.0)).h(px(14.0)).mx(px(3.0)).bg(tokens.border_subtle))
-            .child(
-                button_with_icon(
-                    "grid-btn-cancel-query",
-                    IconName::Stop,
-                    "Cancel Query",
-                    ButtonVariant::Danger,
-                    tokens,
-                )
-                .h(px(24.0))
-                .text_size(px(tokens.text_xs))
-                .on_click(make_cb(GridPanelToolbarAction::CancelQuery)),
-            );
+        left_group = left_group.child(group_gap()).child(
+            button_quiet_danger(
+                "grid-btn-cancel-query",
+                IconName::Stop,
+                "Cancel query",
+                tokens,
+            )
+            .on_click(make_cb(GridPanelToolbarAction::CancelQuery)),
+        );
     }
 
     let mut right_group = div()
@@ -409,14 +370,17 @@ pub fn render_grid_toolbar(
         MemoryStatus::Normal => {}
         MemoryStatus::Warning { bytes } => {
             right_group = right_group.child(status_pill(
-                format!("Memory {} (High)", format_memory_bytes(bytes)),
+                format!("Memory {} (high)", format_memory_bytes(bytes)),
                 tokens.warning,
                 tokens,
             ));
         }
         MemoryStatus::CapReached { bytes } => {
             right_group = right_group.child(status_pill(
-                format!("Memory Cap {} (Streaming Paused)", format_memory_bytes(bytes)),
+                format!(
+                    "Memory cap {} (streaming paused)",
+                    format_memory_bytes(bytes)
+                ),
                 tokens.danger,
                 tokens,
             ));
@@ -425,20 +389,20 @@ pub fn render_grid_toolbar(
 
     if let Some(phase) = edit_phase {
         if !can_insert && !can_update && !can_delete {
-            right_group = right_group.child(status_pill("Read-Only", tokens.text_muted, tokens));
+            right_group = right_group.child(status_pill("Read-only", tokens.ink_faint, tokens));
         } else {
             match phase {
                 GridEditState::Clean => {}
                 GridEditState::Dirty => {
                     right_group = right_group.child(status_pill(
-                        format!("{pending_count} Uncommitted"),
+                        format!("{pending_count} uncommitted"),
                         tokens.warning,
                         tokens,
                     ));
                 }
                 GridEditState::Reviewing => {
                     right_group =
-                        right_group.child(status_pill("Reviewing SQL", tokens.info, tokens));
+                        right_group.child(status_pill("Reviewing SQL", tokens.accent, tokens));
                 }
                 GridEditState::Committing => {
                     right_group =
@@ -446,7 +410,7 @@ pub fn render_grid_toolbar(
                 }
                 GridEditState::Failed => {
                     right_group =
-                        right_group.child(status_pill("Commit Failed", tokens.danger, tokens));
+                        right_group.child(status_pill("Commit failed", tokens.danger, tokens));
                 }
             }
         }
@@ -455,22 +419,24 @@ pub fn render_grid_toolbar(
     div()
         .id("grid-panel-toolbar")
         .flex()
+        .flex_none()
         .flex_row()
         .items_center()
         .justify_between()
         .w_full()
-        .h(px(tokens.header_height))
+        .h(px(tokens.toolbar_height))
         .px(px(tokens.spacing_md))
-        .bg(tokens.bg_surface)
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(left_group)
         .child(right_group)
         .into_any_element()
 }
 
-/// Mouse-first Review SQL modal displaying the exact frozen deterministic transaction
-/// (`last_reviewed_sql_text`) with explicit **Commit Transaction** and **Back to Draft** buttons.
+/// Mouse-first Review SQL dialog card displaying the exact frozen deterministic
+/// transaction (`last_reviewed_sql_text`) with explicit **Commit transaction** and
+/// **Back to draft** buttons. The caller puts it on a `modal_scrim`.
 ///
 /// Renders empty when `panel.review_sql_open == false` or no reviewed SQL snapshot exists.
 pub fn render_review_sql_modal(
@@ -502,23 +468,18 @@ pub fn render_review_sql_modal(
         .id("review-sql-code-scroll")
         .flex()
         .flex_col()
-        .gap(px(2.0))
-        .max_h(px(300.0))
+        .max_h(px(REVIEW_SQL_MAX_HEIGHT))
         .p(px(tokens.spacing_md))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_app)
         .border_1()
-        .border_color(tokens.border_subtle)
-        .overflow_y_scroll();
+        .border_color(tokens.line)
+        .overflow_y_scroll()
+        .text_style(&::tokens::TEXT_CODE, tokens)
+        .text_color(tokens.ink);
 
     for line in sql_text.lines() {
-        sql_lines = sql_lines.child(
-            div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_primary)
-                .child(SharedString::from(line.to_string())),
-        );
+        sql_lines = sql_lines.child(div().child(SharedString::from(line.to_string())));
     }
 
     let footer = if is_committing {
@@ -528,21 +489,17 @@ pub fn render_review_sql_modal(
             .items_center()
             .justify_end()
             .gap(px(tokens.spacing_sm))
-            .child(status_pill(
-                "Executing transaction…",
-                tokens.accent,
-                tokens,
-            ))
-            .child(disabled_toolbar_button(
+            .child(status_pill("Executing transaction…", tokens.accent, tokens))
+            .child(button_compact_disabled(
                 "btn-review-sql-back-busy",
                 IconName::Undo,
-                "Back to Draft",
+                "Back to draft",
                 tokens,
             ))
-            .child(disabled_toolbar_button(
+            .child(button_compact_disabled(
                 "btn-review-sql-commit-busy",
                 IconName::Check,
-                "Commit Transaction",
+                "Commit transaction",
                 tokens,
             ))
     } else {
@@ -555,7 +512,7 @@ pub fn render_review_sql_modal(
             .child(
                 button_base(
                     "btn-review-sql-back",
-                    "Back to Draft",
+                    "Back to draft",
                     ButtonVariant::Secondary,
                     tokens,
                 )
@@ -564,7 +521,7 @@ pub fn render_review_sql_modal(
             .child(
                 button_base(
                     "btn-review-sql-commit",
-                    "Commit Transaction",
+                    "Commit transaction",
                     ButtonVariant::Primary,
                     tokens,
                 )
@@ -572,83 +529,40 @@ pub fn render_review_sql_modal(
             )
     };
 
-    div()
-        .id("review-sql-modal-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
-        .p(px(tokens.spacing_lg))
+    overlay_card(tokens)
+        .id("review-sql-modal-card")
+        .gap(px(tokens.spacing_md))
+        .w(px(REVIEW_DIALOG_WIDTH))
+        .p(px(tokens.spacing_xl))
         .child(
             div()
-                .id("review-sql-modal-card")
                 .flex()
-                .flex_col()
-                .gap(px(tokens.spacing_md))
-                .w(px(620.0))
-                .p(px(tokens.spacing_lg))
-                .rounded(px(tokens.radius_md))
-                .bg(tokens.bg_surface_elevated)
-                .border_1()
-                .border_color(tokens.border_strong)
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(tokens.spacing_sm))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(tokens.spacing_sm))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(tokens.spacing_sm))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(tokens.radius_sm))
-                                        .bg(with_alpha(tokens.info, 0.16))
-                                        .border_1()
-                                        .border_color(with_alpha(tokens.info, 0.40))
-                                        .font_family(tokens.font_mono.clone())
-                                        .text_size(px(10.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.info)
-                                        .child("REVIEW SQL"),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(tokens.font_sans.clone())
-                                        .text_size(px(tokens.text_md))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(tokens.text_primary)
-                                        .child("Review SQL Before Commit"),
-                                ),
-                        )
-                        .child(status_pill(
-                            format!("{table_label} · {pending_count} row(s)"),
-                            tokens.accent,
-                            tokens,
-                        )),
+                        .text_style(&::tokens::TEXT_TITLE, tokens)
+                        .text_color(tokens.ink)
+                        .child("Review SQL before commit"),
                 )
-                .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_sm))
-                        .text_color(tokens.text_secondary)
-                        .child(
-                            "Draft edits are frozen while reviewing. Confirming will execute this exact SQL inside one transaction.",
-                        ),
-                )
-                .child(sql_lines)
-                .child(footer),
+                .child(pill(
+                    format!("{table_label} · {pending_count} row(s)"),
+                    PillTone::Accent,
+                    tokens,
+                )),
         )
+        .child(
+            div()
+                .text_style(&::tokens::TEXT_BODY, tokens)
+                .text_color(tokens.ink_muted)
+                .child(
+                    "Draft edits are frozen while reviewing. Confirming will execute this exact SQL inside one transaction.",
+                ),
+        )
+        .child(sql_lines)
+        .child(footer)
         .into_any_element()
 }
 
@@ -670,6 +584,7 @@ pub fn render_rls_error_banner(
     div()
         .id("grid-rls-error-banner")
         .flex()
+        .flex_none()
         .flex_row()
         .items_center()
         .justify_between()
@@ -677,14 +592,14 @@ pub fn render_rls_error_banner(
         .w_full()
         .px(px(tokens.spacing_md))
         .py(px(tokens.spacing_sm))
-        .bg(with_alpha(tokens.danger, 0.10))
+        .bg(tokens.remove_bg)
         .border_b_1()
-        .border_color(with_alpha(tokens.danger, 0.35))
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
+                .gap(px(tokens.spacing_xs))
                 .min_w_0()
                 .child(
                     div()
@@ -692,41 +607,43 @@ pub fn render_rls_error_banner(
                         .flex_row()
                         .items_center()
                         .gap(px(tokens.spacing_sm))
-                        .child(status_pill("Permission Denied (RLS / Trigger)", tokens.danger, tokens))
+                        .child(status_pill(
+                            "Permission denied (RLS / trigger)",
+                            tokens.danger,
+                            tokens,
+                        ))
                         .child(
                             div()
-                                .font_family(tokens.font_sans.clone())
-                                .text_size(px(tokens.text_sm))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text_primary)
+                                .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                                .text_color(tokens.ink)
                                 .child("Draft edits preserved"),
                         ),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_secondary)
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child(SharedString::from(message.clone())),
                 ),
         )
         .child(
             div()
                 .flex()
+                .flex_none()
                 .flex_row()
                 .items_center()
                 .gap(px(tokens.spacing_xs))
                 .child(
-                    button_base(
+                    button_quiet_danger(
                         "btn-rls-banner-rollback",
-                        "Rollback Local",
-                        ButtonVariant::Danger,
+                        IconName::Undo,
+                        "Rollback local",
                         tokens,
                     )
                     .on_click(move |_ev, window, cx| on_rollback(window, cx)),
                 )
                 .child(
-                    button_base(
+                    button_compact(
                         "btn-rls-banner-dismiss",
                         "Dismiss",
                         ButtonVariant::Ghost,
@@ -800,8 +717,14 @@ mod tests {
             estimated_rows: Some(1),
         });
 
-        let target = EditableTableTarget::discover(db_core::driver::DbEngine::Postgres, "public", "docs", &table, &cache)
-            .unwrap();
+        let target = EditableTableTarget::discover(
+            db_core::driver::DbEngine::Postgres,
+            "public",
+            "docs",
+            &table,
+            &cache,
+        )
+        .unwrap();
         let ctrl = GridEditController::from_table_and_schema(target, &table, &cache);
 
         let mut panel = GridPanelState::new();

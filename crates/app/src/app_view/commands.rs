@@ -3,6 +3,7 @@
 
 use db_core::schema::ObjectKind;
 use gpui::{ClipboardItem, Context, Window};
+use ui_kit::ThemeExt as _;
 
 use crate::editor_tab::RunScope;
 use crate::profiles::generate_profile_id;
@@ -87,6 +88,8 @@ pub(super) enum UiCommand {
 
     ToggleSidebar,
     ToggleHistory,
+    /// Switch between the dark and light themes, live.
+    ToggleTheme,
     OpenPalette,
 }
 
@@ -239,9 +242,29 @@ impl InvokeDbView {
 
             UiCommand::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             UiCommand::ToggleHistory => self.history_open = !self.history_open,
+            UiCommand::ToggleTheme => self.toggle_theme(cx),
             UiCommand::OpenPalette => self.open_palette(window, cx),
         }
         cx.notify();
+    }
+
+    /// Switches dark / light live: the theme global, this view's tokens, and
+    /// every shaped-text cache of the editors, result grids and schema tree,
+    /// so no colour of the old theme stays on screen.
+    fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        ui_kit::toggle_theme(cx);
+        self.tokens = cx.theme_tokens();
+        for tab in &self.editor_tabs {
+            tab.editor
+                .update(cx, |editor, _| editor.invalidate_theme_cache());
+        }
+        for extras in self.tab_extras.values() {
+            extras
+                .grid_state
+                .update(cx, |grid, _| grid.invalidate_theme_cache());
+        }
+        self.tree_state
+            .update(cx, |tree, _| tree.invalidate_theme_cache());
     }
 
     fn duplicate_profile(&mut self, profile_id: &str, cx: &mut Context<Self>) {

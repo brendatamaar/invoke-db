@@ -23,14 +23,25 @@ use db_core::session::{
     SessionCore, SessionInput, SessionMode, SessionState, step as session_step,
 };
 use gpui::{
-    AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight, Hsla,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, Window, div, px,
+    AppContext, ClipboardItem, Context, Entity, FocusHandle, FontWeight, InteractiveElement,
+    IntoElement, KeyDownEvent, MouseButton, ParentElement, Render, ScrollHandle, SharedString,
+    Styled, Window, div, px,
 };
 use ui_kit::{
-    ButtonVariant, CompletionKey, GridAction, Icon, IconName, SqlEditorAction, SqlEditorState,
-    ThemeTokens, VirtualGridState, VirtualTreeState, icon_button, theme,
+    ButtonVariant, CompletionKey, GridAction, ICON_SIZE_SM, SqlEditorAction, SqlEditorState,
+    TextStyleExt, ThemeExt, ThemeTokens, VirtualGridState, VirtualTreeState, button_compact,
+    input_shell, modal_scrim,
 };
+
+/// Text caret of the hand-drawn inputs.
+const CARET_WIDTH: f32 = 1.5;
+/// The profile dialog grows with its fields up to these heights, then scrolls.
+const PROFILE_FORM_MAX_HEIGHT: f32 = 680.0;
+const PROFILE_FORM_BODY_MAX_HEIGHT: f32 = 520.0;
+/// Wide enough for a five-digit port.
+const PORT_FIELD_WIDTH: f32 = 96.0;
+/// The query history drawer on the right.
+const HISTORY_DRAWER_WIDTH: f32 = 320.0;
 
 use crate::credentials::{CredentialStore, default_credential_store};
 use crate::editor_tab::{
@@ -39,7 +50,7 @@ use crate::editor_tab::{
 };
 use crate::export_ui::{
     ExportDialogAction, ExportDialogState, default_database_for_engine, default_port_for_engine,
-    default_username_for_engine, engine_label, render_engine_switcher, render_export_modal,
+    default_username_for_engine, render_export_modal,
 };
 use crate::grid_panel::{
     EditableTableTarget, GridEditController, GridPanelState, GridPanelToolbarAction,
@@ -51,9 +62,7 @@ use crate::history::{
     confirm_close_with_commit, confirm_close_with_rollback, render_close_tab_prompt_modal,
     render_history_panel, request_close_tab,
 };
-use crate::param_ui::{
-    HistoryParamValues, ParamContext, ParamFieldId, ParamFormAction,
-};
+use crate::param_ui::{HistoryParamValues, ParamContext, ParamFieldId, ParamFormAction};
 use crate::profiles::{
     ConnectionProfile, PasswordPolicy, ProfileRuntimeState, ProfileStore, generate_profile_id,
 };
@@ -62,12 +71,13 @@ use crate::schema_tree::{FolderKind, database_node_id, folder_node_id, schema_no
 use crate::ssh_ui::{
     AgentStatus, HostKeyModalAction, HostKeyModalState, HostKeyUiRequest, SshField, SshFormAction,
     SshProfileFormState, SshSecretPromptAction, SshSecretPromptState, q3_receive_host_key,
-    render_host_key_modal, render_ssh_profile_form, render_ssh_secret_prompt,
+    render_host_key_modal, render_ssh_secret_prompt,
 };
 use db_transport::ssh::HostKeyVerdict;
 
 mod chrome;
 mod commands;
+mod connection_modal;
 mod data_tools;
 mod menu;
 mod palette;
@@ -77,6 +87,9 @@ mod tools;
 mod workspace;
 use chrome::Toast;
 use commands::UiCommand;
+use connection_modal::{
+    ConnectMode, ProfileFormStep, ProfileFormTab, format_connection_url, parse_connection_url,
+};
 use data_tools::{DataTools, JobKind};
 use menu::MenuState;
 use palette::PaletteState;
@@ -100,6 +113,7 @@ enum ActiveField {
     FormUsername,
     FormPassword,
     FormFilePath,
+    FormUrl,
     /// Input of the parameter form of the active editor tab.
     ParamField(ParamFieldId),
     /// SSH tunnel section of the profile form (Phase 5).
@@ -195,6 +209,9 @@ struct FilePathDialogState {
 #[derive(Debug, Clone)]
 struct ProfileFormState {
     editing_id: Option<String>,
+    step: ProfileFormStep,
+    active_tab: ProfileFormTab,
+    connect_mode: ConnectMode,
     engine: DbEngine,
     name: String,
     host: String,
@@ -202,6 +219,8 @@ struct ProfileFormState {
     database: String,
     username: String,
     password: String,
+    connection_url: String,
+    url_parse_error: Option<String>,
     file_path: String,
     read_only: bool,
     ssl_mode: SslMode,
@@ -213,8 +232,11 @@ struct ProfileFormState {
 
 impl ProfileFormState {
     fn new_empty() -> Self {
-        Self {
+        let mut form = Self {
             editing_id: None,
+            step: ProfileFormStep::SelectEngine,
+            active_tab: ProfileFormTab::General,
+            connect_mode: ConnectMode::Host,
             engine: DbEngine::Postgres,
             name: String::new(),
             host: "localhost".into(),
@@ -222,13 +244,17 @@ impl ProfileFormState {
             database: "postgres".into(),
             username: "postgres".into(),
             password: String::new(),
+            connection_url: String::new(),
+            url_parse_error: None,
             file_path: String::new(),
             read_only: false,
             ssl_mode: SslMode::Prefer,
             password_policy: PasswordPolicy::Save,
             validation_error: None,
             ssh: SshProfileFormState::new(),
-        }
+        };
+        form.sync_url_from_fields();
+        form
     }
 
     fn switch_engine(&mut self, engine: DbEngine) {
@@ -237,13 +263,62 @@ impl ProfileFormState {
         }
         self.engine = engine;
         self.validation_error = None;
+        self.url_parse_error = None;
         if let Some(port) = default_port_for_engine(engine) {
             self.port = port.to_string();
         }
         self.username = default_username_for_engine(engine).to_string();
         self.database = default_database_for_engine(engine).to_string();
-        if engine == DbEngine::Sqlite && self.file_path.is_empty() {
-            self.file_path = ":memory:".into();
+        if engine == DbEngine::Sqlite {
+            self.active_tab = ProfileFormTab::General;
+            self.connect_mode = ConnectMode::Host;
+            if self.file_path.is_empty() {
+                self.file_path = ":memory:".into();
+            }
+        } else {
+            self.sync_url_from_fields();
+        }
+    }
+
+    fn sync_url_from_fields(&mut self) {
+        self.connection_url = format_connection_url(
+            self.engine,
+            &self.host,
+            &self.port,
+            &self.database,
+            &self.username,
+            self.ssl_mode,
+        );
+        self.url_parse_error = None;
+    }
+
+    fn apply_url_edit(&mut self) {
+        match parse_connection_url(&self.connection_url, self.engine) {
+            Ok(parsed) => {
+                self.url_parse_error = None;
+                self.validation_error = None;
+                if let Some(engine) = parsed.engine
+                    && engine != self.engine
+                {
+                    self.engine = engine;
+                }
+                self.host = parsed.host;
+                if let Some(port) = parsed.port {
+                    self.port = port.to_string();
+                }
+                self.database = parsed.database;
+                self.username = parsed.username;
+                if let Some(pw) = parsed.password {
+                    self.password = pw;
+                    self.password_policy = PasswordPolicy::Save;
+                }
+                if let Some(ssl) = parsed.ssl_mode {
+                    self.ssl_mode = ssl;
+                }
+            }
+            Err(err) => {
+                self.url_parse_error = Some(err);
+            }
         }
     }
 
@@ -257,8 +332,11 @@ impl ProfileFormState {
             .as_ref()
             .map(|ep| (ep.host.clone(), ep.port.to_string()))
             .unwrap_or_else(|| ("localhost".into(), default_port));
-        Self {
+        let mut form = Self {
             editing_id: Some(profile.id.clone()),
+            step: ProfileFormStep::Configure,
+            active_tab: ProfileFormTab::General,
+            connect_mode: ConnectMode::Host,
             engine: profile.config.engine,
             name: profile.name.clone(),
             host,
@@ -266,13 +344,17 @@ impl ProfileFormState {
             database: profile.config.database.clone(),
             username: profile.config.username.clone(),
             password: String::new(),
+            connection_url: String::new(),
+            url_parse_error: None,
             file_path: profile.config.file_path.clone().unwrap_or_default(),
             read_only: profile.config.read_only,
             ssl_mode: profile.config.ssl_mode,
             password_policy: profile.password_policy,
             validation_error: None,
             ssh: SshProfileFormState::from_settings(profile.ssh.as_ref()),
-        }
+        };
+        form.sync_url_from_fields();
+        form
     }
 }
 
@@ -281,26 +363,6 @@ struct PasswordPromptState {
     profile_id: String,
     profile_name: String,
     password: String,
-}
-
-fn next_ssl_mode(mode: SslMode) -> SslMode {
-    match mode {
-        SslMode::Disable => SslMode::Prefer,
-        SslMode::Prefer => SslMode::Require,
-        SslMode::Require => SslMode::VerifyCa,
-        SslMode::VerifyCa => SslMode::VerifyFull,
-        SslMode::VerifyFull => SslMode::Disable,
-    }
-}
-
-fn ssl_mode_label(mode: SslMode) -> &'static str {
-    match mode {
-        SslMode::Disable => "Disable",
-        SslMode::Prefer => "Prefer",
-        SslMode::Require => "Require",
-        SslMode::VerifyCa => "Verify CA",
-        SslMode::VerifyFull => "Verify Full",
-    }
 }
 
 /// Text a key press types into a field drawn by the app itself.
@@ -447,7 +509,8 @@ impl InvokeDbView {
             first_frame_scheduled: false,
             app_started: false,
             runtime,
-            tokens: theme(),
+            // The active theme global (registered in `main` by `ui_kit::theme::init`).
+            tokens: cx.theme_tokens(),
             focus_handle,
             profiles: Vec::new(),
             active_profile_id: None,
@@ -1177,7 +1240,7 @@ impl InvokeDbView {
         let mut form = ProfileFormState::new_empty();
         form.ssh = form.ssh.with_agent(AgentStatus::probe_default());
         self.profile_form = Some(form);
-        self.active_field = ActiveField::FormName;
+        self.active_field = ActiveField::None;
         window.focus(&self.focus_handle);
         cx.notify();
     }
@@ -1203,6 +1266,16 @@ impl InvokeDbView {
         let Some(form) = self.profile_form.clone() else {
             return;
         };
+        if form.engine != DbEngine::Sqlite
+            && form.connect_mode == ConnectMode::Url
+            && let Some(ref url_err) = form.url_parse_error
+        {
+            if let Some(f) = &mut self.profile_form {
+                f.validation_error = Some(url_err.clone());
+            }
+            cx.notify();
+            return;
+        }
         let name = form.name.trim().to_string();
         if name.is_empty() {
             if let Some(f) = &mut self.profile_form {
@@ -1355,7 +1428,10 @@ impl InvokeDbView {
             let reason = if extras.is_in_explicit_tx() {
                 Some("an open transaction")
             } else if tab.core.result_tabs.iter().any(|r| {
-                matches!(r.status, ResultTabStatus::Pending | ResultTabStatus::Running)
+                matches!(
+                    r.status,
+                    ResultTabStatus::Pending | ResultTabStatus::Running
+                )
             }) {
                 Some("a running query")
             } else if extras
@@ -2112,8 +2188,7 @@ impl InvokeDbView {
                                 extras.grid_panel.sync_overlay_to_grid(g);
                                 cx.notify();
                             });
-                            self.notice =
-                                "Edit staged — click Review SQL before committing".into();
+                            self.notice = "Edit staged — click Review SQL before committing".into();
                         }
                         Err(err) => {
                             self.notice = err;
@@ -2231,8 +2306,7 @@ impl InvokeDbView {
                                 extras.grid_panel.sync_overlay_to_grid(g);
                                 cx.notify();
                             });
-                            self.notice =
-                                "Draft row inserted — edit cells and Review SQL".into();
+                            self.notice = "Draft row inserted — edit cells and Review SQL".into();
                         }
                         Err(err) => self.notice = err,
                     }
@@ -2969,6 +3043,7 @@ impl InvokeDbView {
             ActiveField::FormUsername => self.profile_form.as_mut().map(|f| &mut f.username),
             ActiveField::FormPassword => self.profile_form.as_mut().map(|f| &mut f.password),
             ActiveField::FormFilePath => self.profile_form.as_mut().map(|f| &mut f.file_path),
+            ActiveField::FormUrl => self.profile_form.as_mut().map(|f| &mut f.connection_url),
             ActiveField::Ssh(field) => self
                 .profile_form
                 .as_mut()
@@ -2987,7 +3062,8 @@ impl InvokeDbView {
 
     /// A modal dialog covers the window; global shortcuts are off.
     fn modal_open(&self) -> bool {
-        self.profile_form.is_some() || self.data_tools.dialog_open()
+        self.profile_form.is_some()
+            || self.data_tools.dialog_open()
             || self.export_dialog.is_some()
             || self.password_prompt.is_some()
             || self.delete_confirm.is_some()
@@ -3185,6 +3261,7 @@ impl InvokeDbView {
                         | ActiveField::FormUsername
                         | ActiveField::FormPassword
                         | ActiveField::FormFilePath
+                        | ActiveField::FormUrl
                         | ActiveField::Ssh(_)
                 ) {
                     self.submit_profile_form(cx);
@@ -3193,8 +3270,14 @@ impl InvokeDbView {
             }
             "tab" => {
                 self.field_all_selected = false;
+                let url_mode = self
+                    .profile_form
+                    .as_ref()
+                    .is_some_and(|f| f.connect_mode == ConnectMode::Url);
                 self.active_field = match self.active_field {
+                    ActiveField::FormName if url_mode => ActiveField::FormUrl,
                     ActiveField::FormName => ActiveField::FormHost,
+                    ActiveField::FormUrl => ActiveField::FormUsername,
                     ActiveField::FormHost => ActiveField::FormPort,
                     ActiveField::FormPort => ActiveField::FormDatabase,
                     ActiveField::FormDatabase => ActiveField::FormUsername,
@@ -3215,7 +3298,9 @@ impl InvokeDbView {
             "c" if (mods.control || mods.platform) && self.field_all_selected => {
                 if !matches!(
                     self.active_field,
-                    ActiveField::FormPassword | ActiveField::PromptPassword | ActiveField::SshSecret
+                    ActiveField::FormPassword
+                        | ActiveField::PromptPassword
+                        | ActiveField::SshSecret
                 ) && let Some(buf) = self.active_field_mut()
                 {
                     let text = buf.clone();
@@ -3234,6 +3319,10 @@ impl InvokeDbView {
                 }
                 if self.active_field == ActiveField::SchemaFilter {
                     self.rebuild_schema_tree(cx);
+                } else if self.active_field == ActiveField::FormUrl
+                    && let Some(f) = &mut self.profile_form
+                {
+                    f.apply_url_edit();
                 }
                 cx.notify();
                 return;
@@ -3255,6 +3344,10 @@ impl InvokeDbView {
                     }
                     if self.active_field == ActiveField::SchemaFilter {
                         self.rebuild_schema_tree(cx);
+                    } else if self.active_field == ActiveField::FormUrl
+                        && let Some(f) = &mut self.profile_form
+                    {
+                        f.apply_url_edit();
                     }
                     cx.notify();
                 }
@@ -3283,7 +3376,11 @@ impl InvokeDbView {
             let clear_all = std::mem::take(&mut self.field_all_selected);
             let mut changed = false;
             if let Some(buf) = self.active_field_mut() {
-                if clear_all && key_char.chars().any(|ch| !ch.is_control() && (!is_port || ch.is_ascii_digit())) {
+                if clear_all
+                    && key_char
+                        .chars()
+                        .any(|ch| !ch.is_control() && (!is_port || ch.is_ascii_digit()))
+                {
                     buf.clear();
                 }
                 for ch in key_char.chars() {
@@ -3300,43 +3397,36 @@ impl InvokeDbView {
             if changed {
                 if self.active_field == ActiveField::SchemaFilter {
                     self.rebuild_schema_tree(cx);
+                } else if self.active_field == ActiveField::FormUrl
+                    && let Some(f) = &mut self.profile_form
+                {
+                    f.apply_url_edit();
                 }
                 cx.notify();
             }
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// A compact (24px) button for option rows and inline bars.
     fn render_button(
         &self,
         id: impl Into<SharedString>,
         label: impl Into<SharedString>,
-        bg: Hsla,
-        bg_hover: Hsla,
-        text_color: Hsla,
+        variant: ButtonVariant,
         on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let t = &self.tokens;
-        div()
-            .id(id.into())
-            .px(px(8.0))
-            .py(px(4.0))
-            .rounded(px(t.radius_sm))
-            .bg(bg)
-            .hover(move |s| s.bg(bg_hover))
-            .text_size(px(t.text_xs))
-            .text_color(text_color)
-            .cursor_pointer()
-            .child(label.into())
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _ev, window, cx| {
-                    on_click(this, window, cx);
-                }),
-            )
+        let id: SharedString = id.into();
+        button_compact(id, label, variant, &self.tokens).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _ev, window, cx| {
+                on_click(this, window, cx);
+            }),
+        )
     }
 
+    /// A labelled single-line input: `small` label over an [`input_shell`].
+    /// An empty `label` draws the shell alone.
     #[allow(clippy::too_many_arguments)]
     fn render_input_field(
         &self,
@@ -3350,30 +3440,18 @@ impl InvokeDbView {
     ) -> impl IntoElement {
         let t = &self.tokens;
         let focused = self.active_field == field;
-        let display = if value.is_empty() {
-            placeholder.to_string()
-        } else if masked {
+        let display = if masked {
             "•".repeat(value.chars().count())
         } else {
             value.to_string()
-        };
-        let text_color = if value.is_empty() {
-            t.text_muted
-        } else {
-            t.text_primary
-        };
-        let border_color = if focused {
-            t.border_focus
-        } else {
-            t.border_default
         };
 
         let selected = focused && self.field_all_selected && !value.is_empty();
         let caret = div()
             .flex_none()
-            .w(px(1.5))
-            .h(px(14.0))
-            .bg(t.border_focus);
+            .w(px(CARET_WIDTH))
+            .h(px(ICON_SIZE_SM))
+            .bg(t.focus);
 
         let content = if value.is_empty() {
             div()
@@ -3388,7 +3466,7 @@ impl InvokeDbView {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_color(t.text_muted)
+                        .text_color(t.ink_faint)
                         .child(placeholder),
                 )
         } else {
@@ -3403,8 +3481,8 @@ impl InvokeDbView {
                     div()
                         .min_w_0()
                         .truncate()
-                        .text_color(text_color)
-                        .when(selected, |d| d.bg(t.bg_selected).rounded(px(2.0)).px(px(2.0)))
+                        .text_color(t.ink)
+                        .when(selected, |d| d.bg(t.accent_soft).rounded(px(t.radius_sm)))
                         .child(display),
                 )
                 .when(focused && !selected, |row| row.child(caret))
@@ -3413,30 +3491,22 @@ impl InvokeDbView {
         div()
             .flex()
             .flex_col()
-            .gap(px(3.0))
+            .gap(px(t.spacing_xs))
+            .when(!label.is_empty(), |col| {
+                col.child(
+                    div()
+                        .text_style(&::tokens::TEXT_SMALL, t)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(t.ink_muted)
+                        .child(label),
+                )
+            })
             .child(
-                div()
-                    .text_size(px(t.text_xs))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(t.text_secondary)
-                    .child(label),
-            )
-            .child(
-                div()
+                input_shell(focused, t)
                     .id(id)
-                    .flex()
-                    .flex_row()
-                    .items_center()
                     .w_full()
                     .min_w_0()
                     .overflow_hidden()
-                    .h(px(30.0))
-                    .px(px(9.0))
-                    .rounded(px(t.radius_sm))
-                    .bg(t.bg_input)
-                    .border_1()
-                    .border_color(border_color)
-                    .text_size(px(t.text_sm))
                     .cursor_text()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -3451,366 +3521,6 @@ impl InvokeDbView {
             )
     }
 
-    fn render_profile_form(
-        &self,
-        form: &ProfileFormState,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let t = &self.tokens;
-        let engine_name = engine_label(form.engine);
-        let title = if form.editing_id.is_some() {
-            format!("Edit {engine_name} Profile")
-        } else {
-            format!("New {engine_name} Profile")
-        };
-
-        let view_for_engine = cx.entity().clone();
-        let engine_switcher = render_engine_switcher(form.engine, t, move |engine, _window, cx| {
-            view_for_engine.update(cx, |this, cx| {
-                if let Some(f) = &mut this.profile_form {
-                    f.switch_engine(engine);
-                }
-                cx.notify();
-            });
-        });
-
-        let mut body = div()
-            .id("profile-form-scroll")
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .max_h(px(520.0))
-            .overflow_y_scroll()
-            .px(px(t.spacing_lg))
-            .py(px(t.spacing_md))
-            .child(engine_switcher)
-            .child(self.render_input_field(
-                "field-name",
-                "Connection Name",
-                &form.name,
-                "Local Database",
-                false,
-                ActiveField::FormName,
-                cx,
-            ));
-
-        if form.engine == DbEngine::Sqlite {
-            body = body
-                .child(self.render_input_field(
-                    "field-sqlite-path",
-                    "SQLite File Path (or :memory:)",
-                    &form.file_path,
-                    "C:\\data\\app.sqlite",
-                    false,
-                    ActiveField::FormFilePath,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.0))
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(t.radius_sm))
-                        .bg(t.bg_surface)
-                        .border_1()
-                        .border_color(t.border_subtle)
-                        .child(
-                            div()
-                                .text_size(px(t.text_xs))
-                                .text_color(t.text_secondary)
-                                .child("Open Mode"),
-                        )
-                        .child(self.render_button(
-                            "btn-toggle-sqlite-ro",
-                            if form.read_only {
-                                "Read-Only"
-                            } else {
-                                "Read-Write (auto RO if unwritable)"
-                            },
-                            t.bg_surface_elevated,
-                            t.bg_hover,
-                            t.text_primary,
-                            |this, _window, cx| {
-                                if let Some(f) = &mut this.profile_form {
-                                    f.read_only = !f.read_only;
-                                    cx.notify();
-                                }
-                            },
-                            cx,
-                        )),
-                );
-        } else {
-            let port_ph = if form.engine == DbEngine::MySql {
-                "3306"
-            } else {
-                "5432"
-            };
-            let user_ph = if form.engine == DbEngine::MySql {
-                "root"
-            } else {
-                "postgres"
-            };
-            body = body
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .child(div().flex_1().min_w_0().child(self.render_input_field(
-                            "field-host",
-                            "Host",
-                            &form.host,
-                            "localhost",
-                            false,
-                            ActiveField::FormHost,
-                            cx,
-                        )))
-                        .child(div().w(px(96.0)).child(self.render_input_field(
-                            "field-port",
-                            "Port",
-                            &form.port,
-                            port_ph,
-                            false,
-                            ActiveField::FormPort,
-                            cx,
-                        ))),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(8.0))
-                        .child(div().flex_1().min_w_0().child(self.render_input_field(
-                            "field-db",
-                            "Database",
-                            &form.database,
-                            "postgres",
-                            false,
-                            ActiveField::FormDatabase,
-                            cx,
-                        )))
-                        .child(div().flex_1().min_w_0().child(self.render_input_field(
-                            "field-user",
-                            "Username",
-                            &form.username,
-                            user_ph,
-                            false,
-                            ActiveField::FormUsername,
-                            cx,
-                        ))),
-                );
-
-            if form.password_policy == PasswordPolicy::Save {
-                body = body.child(self.render_input_field(
-                    "field-password",
-                    "Password (stored in Credential Manager)",
-                    &form.password,
-                    if form.editing_id.is_some() {
-                        "(unchanged if blank)"
-                    } else {
-                        "Optional"
-                    },
-                    true,
-                    ActiveField::FormPassword,
-                    cx,
-                ));
-            }
-
-            body = body.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(t.radius_sm))
-                            .bg(t.bg_surface)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .child(
-                                div()
-                                    .text_size(px(t.text_xs))
-                                    .text_color(t.text_secondary)
-                                    .child("SSL Mode"),
-                            )
-                            .child(self.render_button(
-                                "btn-cycle-ssl",
-                                ssl_mode_label(form.ssl_mode),
-                                t.bg_surface_elevated,
-                                t.bg_hover,
-                                t.text_primary,
-                                |this, _window, cx| {
-                                    if let Some(f) = &mut this.profile_form {
-                                        f.ssl_mode = next_ssl_mode(f.ssl_mode);
-                                        cx.notify();
-                                    }
-                                },
-                                cx,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(t.radius_sm))
-                            .bg(t.bg_surface)
-                            .border_1()
-                            .border_color(t.border_subtle)
-                            .child(
-                                div()
-                                    .text_size(px(t.text_xs))
-                                    .text_color(t.text_secondary)
-                                    .child("Password"),
-                            )
-                            .child(self.render_button(
-                                "btn-toggle-policy",
-                                form.password_policy.label(),
-                                t.bg_surface_elevated,
-                                t.bg_hover,
-                                t.text_primary,
-                                |this, _window, cx| {
-                                    if let Some(f) = &mut this.profile_form {
-                                        f.password_policy = f.password_policy.toggle();
-                                        cx.notify();
-                                    }
-                                },
-                                cx,
-                            )),
-                    ),
-            );
-        }
-
-        if form.engine != DbEngine::Sqlite {
-            let focused = match self.active_field {
-                ActiveField::Ssh(field) => Some(field),
-                _ => None,
-            };
-            let view_ssh = cx.entity().clone();
-            body = body.child(render_ssh_profile_form(
-                &form.ssh,
-                focused,
-                t,
-                move |action, window, cx| {
-                    view_ssh.update(cx, |this, cx| {
-                        this.handle_ssh_form_action(action, window, cx);
-                    });
-                },
-            ));
-        }
-
-        if let Some(ref err) = form.validation_error {
-            body = body.child(
-                div()
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .rounded(px(t.radius_sm))
-                    .bg(gpui::hsla(t.danger.h, t.danger.s, t.danger.l, 0.12))
-                    .border_1()
-                    .border_color(gpui::hsla(t.danger.h, t.danger.s, t.danger.l, 0.35))
-                    .text_size(px(t.text_xs))
-                    .text_color(t.danger)
-                    .child(err.clone()),
-            );
-        }
-
-        div()
-            .id("profile-form-modal")
-            .flex()
-            .flex_col()
-            .w(px(520.0))
-            .max_h(px(680.0))
-            .rounded(px(t.radius_md))
-            .bg(t.bg_surface_elevated)
-            .border_1()
-            .border_color(t.border_strong)
-            .child(
-                // Modal header
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_between()
-                    .px(px(t.spacing_lg))
-                    .py(px(t.spacing_md))
-                    .border_b_1()
-                    .border_color(t.border_subtle)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(Icon::new(IconName::Database, t.accent).size(15.0))
-                            .child(
-                                div()
-                                    .text_size(px(t.text_md))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(t.text_primary)
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        icon_button("btn-form-close", IconName::Close, ButtonVariant::Ghost, t)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.profile_form = None;
-                                this.active_field = ActiveField::None;
-                                this.field_all_selected = false;
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(body)
-            .child(
-                // Sticky modal footer
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .px(px(t.spacing_lg))
-                    .py(px(t.spacing_md))
-                    .border_t_1()
-                    .border_color(t.border_subtle)
-                    .child(
-                        ui_kit::button_base("btn-form-cancel", "Cancel", ButtonVariant::Ghost, t)
-                            .on_click(cx.listener(|this, _ev, _window, cx| {
-                                this.profile_form = None;
-                                this.active_field = ActiveField::None;
-                                this.field_all_selected = false;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ui_kit::button_base(
-                            "btn-form-save",
-                            "Save Connection",
-                            ButtonVariant::Primary,
-                            t,
-                        )
-                        .on_click(cx.listener(|this, _ev, _window, cx| {
-                            this.submit_profile_form(cx);
-                        })),
-                    ),
-            )
-    }
-
     fn render_file_path_bar(
         &self,
         dialog: &FilePathDialogState,
@@ -3822,23 +3532,24 @@ impl InvokeDbView {
             FilePathDialogMode::Save => "Save",
         };
         let prompt_label = match dialog.mode {
-            FilePathDialogMode::Open => "Open .sql path:",
-            FilePathDialogMode::Save => "Save .sql path:",
+            FilePathDialogMode::Open => "Open .sql file",
+            FilePathDialogMode::Save => "Save .sql file as",
         };
         div()
             .flex()
             .flex_row()
             .items_center()
             .gap(px(t.spacing_sm))
+            .h(px(t.toolbar_height))
             .px(px(t.spacing_md))
-            .py(px(t.spacing_xs + 2.0))
-            .bg(t.bg_surface_elevated)
+            .bg(t.bg_panel)
             .border_b_1()
-            .border_color(t.border_default)
+            .border_color(t.line)
             .child(
                 div()
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_secondary)
+                    .flex_none()
+                    .text_style(&::tokens::TEXT_SMALL, t)
+                    .text_color(t.ink_muted)
                     .child(prompt_label),
             )
             .child(div().flex_1().child(self.render_input_field(
@@ -3851,20 +3562,9 @@ impl InvokeDbView {
                 cx,
             )))
             .child(self.render_button(
-                "btn-sql-file-confirm",
-                action_label,
-                t.accent,
-                t.accent_hover,
-                t.text_primary,
-                |this, _window, cx| this.submit_file_dialog(cx),
-                cx,
-            ))
-            .child(self.render_button(
                 "btn-sql-file-cancel",
                 "Cancel",
-                t.bg_surface,
-                t.bg_hover,
-                t.text_secondary,
+                ButtonVariant::Secondary,
                 |this, _window, cx| {
                     this.file_dialog = None;
                     this.active_field = ActiveField::None;
@@ -3872,8 +3572,14 @@ impl InvokeDbView {
                 },
                 cx,
             ))
+            .child(self.render_button(
+                "btn-sql-file-confirm",
+                action_label,
+                ButtonVariant::Primary,
+                |this, _window, cx| this.submit_file_dialog(cx),
+                cx,
+            ))
     }
-
 }
 
 trait FluentWhen: Sized {
@@ -3925,6 +3631,12 @@ impl InvokeDbView {
 
 impl Render for InvokeDbView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Follow the theme global even when something other than the toggle
+        // changed it; the custom elements drop their caches on the change.
+        let theme = cx.ui_theme().theme();
+        if self.tokens.theme_mode != theme {
+            self.tokens = cx.theme_tokens();
+        }
         self.collect_notice(cx);
         self.settle_focus(window, cx);
         // Schedule post-first-paint hook ONCE so cold start (< 300 ms) performs zero blocking I/O.
@@ -3940,12 +3652,7 @@ impl Render for InvokeDbView {
 
         let t = &self.tokens;
 
-        let mut body_row = div()
-            .flex()
-            .flex_row()
-            .flex_1()
-            .min_h(px(0.0))
-            .w_full();
+        let mut body_row = div().flex().flex_row().flex_1().min_h(px(0.0)).w_full();
         if self.sidebar_open {
             body_row = body_row.child(self.render_sidebar(cx));
         }
@@ -4024,7 +3731,12 @@ impl Render for InvokeDbView {
                 },
             );
 
-            body_row = body_row.child(div().w(px(320.0)).h_full().child(history_drawer));
+            body_row = body_row.child(
+                div()
+                    .w(px(HISTORY_DRAWER_WIDTH))
+                    .h_full()
+                    .child(history_drawer),
+            );
         }
 
         let mut root = div()
@@ -4038,24 +3750,16 @@ impl Render for InvokeDbView {
             .flex_col()
             .size_full()
             .bg(t.bg_app)
-            .text_color(t.text_primary)
-            .font_family(t.font_sans.clone())
-            .text_size(px(t.text_md))
+            .text_color(t.ink)
+            .text_style(&::tokens::TEXT_BODY, t)
             .child(self.render_top_bar(cx))
             .child(body_row)
             .child(self.render_status_bar(cx));
 
         if let Some(ref form) = self.profile_form {
             root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
-                    .child(self.render_profile_form(form, cx)),
+                // Clicks and scrolling must not reach the editor or grid behind.
+                modal_scrim(t).child(self.render_profile_form(form, cx)),
             );
         }
 
@@ -4073,16 +3777,8 @@ impl Render for InvokeDbView {
                 },
             );
             root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    // Clicks and scrolling must not reach the editor or grid behind.
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
-                    .child(modal),
+                // Clicks and scrolling must not reach the editor or grid behind.
+                modal_scrim(t).child(modal),
             );
         }
 
@@ -4116,16 +3812,8 @@ impl Render for InvokeDbView {
                 },
             );
             root = root.child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    // Clicks and scrolling must not reach the editor or grid behind.
-                    .occlude()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
-                    .child(modal),
+                // Clicks and scrolling must not reach the editor or grid behind.
+                modal_scrim(t).child(modal),
             );
         }
 

@@ -4,19 +4,24 @@
 use db_core::schema::ObjectKind;
 use gpui::{
     AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{Icon, IconName, kbd_hint};
+use ui_kit::{Icon, IconName, TextStyleExt, ThemeTokens, kbd_hint, overlay_card};
 
 use super::commands::UiCommand;
+use super::menu::theme_toggle_label;
 use super::table_tab::TableSection;
-use super::{InvokeDbView, typed_text};
+use super::{CARET_WIDTH, InvokeDbView, typed_text};
 
 /// Rows shown per group for a non-empty search.
 const GROUP_LIMIT: usize = 40;
 /// Objects listed before anything is typed.
 const IDLE_OBJECTS: usize = 6;
 const RECENT_LIMIT: usize = 5;
+/// Palette card size and its distance from the top of the window.
+const PALETTE_WIDTH: f32 = 560.0;
+const PALETTE_LIST_MAX_HEIGHT: f32 = 340.0;
+const PALETTE_TOP: f32 = 72.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PaletteGroup {
@@ -266,6 +271,10 @@ impl InvokeDbView {
                 Some("Ctrl B"),
                 UiCommand::ToggleSidebar,
             ),
+            {
+                let (label, icon) = theme_toggle_label(self.tokens.is_light());
+                action(label, icon, None, UiCommand::ToggleTheme)
+            },
         ]);
 
         for rt in &self.profiles {
@@ -453,10 +462,10 @@ impl InvokeDbView {
             .id("palette-list")
             .flex()
             .flex_col()
-            .max_h(px(340.0))
+            .max_h(px(PALETTE_LIST_MAX_HEIGHT))
             .overflow_y_scroll()
             .track_scroll(&self.palette_scroll)
-            .p(px(6.0));
+            .p(px(t.spacing_xs));
         let mut previous = None;
         for (row, &index) in palette.visible.iter().enumerate() {
             let entry = &palette.items[index];
@@ -464,13 +473,14 @@ impl InvokeDbView {
                 previous = Some(entry.group);
                 list = list.child(
                     div()
+                        .flex()
                         .flex_none()
-                        .px(px(8.0))
-                        .pt(px(8.0))
-                        .pb(px(4.0))
-                        .text_size(px(t.text_xs))
-                        .text_color(t.text_muted)
-                        .child(entry.group.label()),
+                        .items_center()
+                        .h(px(t.row_height))
+                        .px(px(t.spacing_sm))
+                        .text_style(&::tokens::TEXT_LABEL, t)
+                        .text_color(t.ink_muted)
+                        .child(entry.group.label().to_uppercase()),
                 );
             }
             let selected = row == palette.selected;
@@ -480,8 +490,8 @@ impl InvokeDbView {
                 Some(
                     div()
                         .flex_none()
-                        .text_size(px(t.text_sm))
-                        .text_color(t.text_muted)
+                        .text_style(&::tokens::TEXT_SMALL, t)
+                        .text_color(t.ink_faint)
                         .child(entry.detail.clone())
                         .into_any_element(),
                 )
@@ -493,18 +503,16 @@ impl InvokeDbView {
                     .flex_none()
                     .flex_row()
                     .items_center()
-                    .gap(px(10.0))
-                    .h(px(34.0))
-                    .px(px(10.0))
-                    .rounded(px(t.radius_sm))
+                    .gap(px(t.spacing_sm))
+                    .h(px(t.row_height + t.spacing_xs))
+                    .px(px(t.spacing_sm))
+                    .rounded(px(t.radius_md))
                     .cursor_pointer()
-                    .text_color(if selected {
-                        t.text_primary
-                    } else {
-                        t.text_secondary
-                    })
-                    .when(selected, |d| d.bg(t.bg_selected))
-                    .child(Icon::new(entry.icon, t.text_muted).size(14.0))
+                    .text_color(t.ink)
+                    .when(selected, |d| d.bg(t.bg_hover))
+                    .child(
+                        Icon::new(entry.icon, if selected { t.ink } else { t.ink_muted }).small(),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -529,56 +537,44 @@ impl InvokeDbView {
         if palette.visible.is_empty() {
             list = list.child(
                 div()
-                    .p(px(24.0))
-                    .text_color(t.text_muted)
+                    .p(px(t.spacing_xl))
+                    .text_color(t.ink_faint)
                     .child(format!("No results for “{}”", palette.query)),
             );
         }
 
+        let caret = || div().w(px(CARET_WIDTH)).h(px(t.spacing_lg)).bg(t.focus);
         let query = if palette.query.is_empty() {
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .child(div().w(px(1.5)).h(px(16.0)).bg(t.border_focus))
-                .child(
-                    div()
-                        .text_color(t.text_muted)
-                        .child("Search tables, actions, connections…"),
-                )
+            div().flex().flex_row().items_center().child(caret()).child(
+                div()
+                    .text_color(t.ink_faint)
+                    .child("Search tables, actions, connections…"),
+            )
         } else {
             div()
                 .flex()
                 .flex_row()
                 .items_center()
+                .text_color(t.ink)
                 .child(palette.query.clone())
-                .child(div().w(px(1.5)).h(px(16.0)).bg(t.border_focus))
+                .child(caret())
         };
 
-        let panel = div()
+        let panel = overlay_card(t)
             .occlude()
-            .flex()
-            .flex_col()
-            .w(px(560.0))
-            .rounded(px(10.0))
-            .overflow_hidden()
-            .bg(t.bg_surface_elevated)
-            .border_1()
-            .border_color(t.border_default)
-            .shadow_lg()
-            .font_family(t.font_sans.clone())
-            .text_size(px(t.text_md))
+            .w(px(PALETTE_WIDTH))
+            .text_style(&::tokens::TEXT_BODY, t)
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .items_center()
-                    .gap(px(8.0))
-                    .h(px(46.0))
-                    .px(px(14.0))
+                    .gap(px(t.spacing_sm))
+                    .h(px(t.toolbar_height + t.spacing_xs))
+                    .px(px(t.spacing_lg))
                     .border_b_1()
-                    .border_color(t.border_default)
-                    .child(Icon::new(IconName::Search, t.text_muted).size(15.0))
+                    .border_color(t.line)
+                    .child(Icon::muted(IconName::Search, t))
                     .child(query),
             )
             .child(list)
@@ -586,16 +582,18 @@ impl InvokeDbView {
                 div()
                     .flex()
                     .flex_row()
-                    .gap(px(14.0))
-                    .px(px(14.0))
-                    .py(px(8.0))
+                    .items_center()
+                    .gap(px(t.spacing_lg))
+                    .h(px(t.row_height + t.spacing_xs))
+                    .px(px(t.spacing_lg))
                     .border_t_1()
-                    .border_color(t.border_default)
-                    .text_size(px(t.text_xs))
-                    .text_color(t.text_muted)
-                    .child("↑↓ navigate")
-                    .child("↵ open")
-                    .child("Esc close"),
+                    .border_color(t.line)
+                    .bg(t.bg_app)
+                    .text_style(&::tokens::TEXT_SMALL, t)
+                    .text_color(t.ink_faint)
+                    .child(footer_hint("↑↓", "navigate", t))
+                    .child(footer_hint("↵", "open", t))
+                    .child(footer_hint("Esc", "close", t)),
             );
 
         Some(
@@ -607,7 +605,7 @@ impl InvokeDbView {
                         .absolute()
                         .inset_0()
                         .occlude()
-                        .bg(hsla(0.0, 0.0, 0.0, 0.45))
+                        .bg(t.scrim)
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _ev, _window, cx| {
@@ -620,7 +618,7 @@ impl InvokeDbView {
                 .child(
                     div()
                         .absolute()
-                        .top(px(70.0))
+                        .top(px(PALETTE_TOP))
                         .left_0()
                         .right_0()
                         .flex()
@@ -630,6 +628,17 @@ impl InvokeDbView {
                 .into_any_element(),
         )
     }
+}
+
+/// `kbd` + a word, for the palette footer.
+fn footer_hint(keys: &'static str, label: &'static str, t: &ThemeTokens) -> gpui::Div {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(t.spacing_xs))
+        .child(kbd_hint(keys, t))
+        .child(label)
 }
 
 use super::FluentWhen as _;

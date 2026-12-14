@@ -14,11 +14,11 @@ use db_sql::format_sql;
 use gpui::{
     AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton,
     MouseDownEvent, ParentElement, Pixels, Point, SharedString, StatefulInteractiveElement, Styled,
-    Window, div, hsla, px, white,
+    Window, div, px,
 };
 use ui_kit::{
-    ButtonVariant, Icon, IconName, SqlEditorState, ThemeTokens, button_base, button_with_icon,
-    empty_state, icon_button, status_pill, tooltip,
+    ButtonVariant, ICON_SIZE_SM, Icon, IconName, SqlEditorState, TextStyleExt, ThemeTokens,
+    button_compact_with_icon, button_with_icon, empty_state, icon_button, status_pill, tooltip,
 };
 
 use db_core::driver::NamedParam;
@@ -468,16 +468,19 @@ pub struct ConnectionOption {
     pub connected: bool,
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
+/// Width of the chevron half of the split Run button.
+const RUN_MENU_WIDTH: f32 = 20.0;
+/// Opacity of the hairline between the two halves of the split Run button.
+const SPLIT_DIVIDER_ALPHA: f32 = 0.3;
+/// Narrowest column of the legacy preview table.
+const PREVIEW_MIN_COL_WIDTH: f32 = 120.0;
 
 fn status_color(status: ResultTabStatus, tokens: &ThemeTokens) -> Hsla {
     match status {
-        ResultTabStatus::Pending => tokens.text_muted,
+        ResultTabStatus::Pending => tokens.ink_faint,
         ResultTabStatus::Running | ResultTabStatus::Streaming => tokens.warning,
-        ResultTabStatus::Finished => tokens.success,
-        ResultTabStatus::Cancelled => tokens.text_secondary,
+        ResultTabStatus::Finished => tokens.add_ink,
+        ResultTabStatus::Cancelled => tokens.ink_muted,
         ResultTabStatus::Error => tokens.danger,
     }
 }
@@ -511,7 +514,7 @@ pub fn render_editor_toolbar(
     let split = div()
         .flex()
         .flex_row()
-        .mr(px(6.0))
+        .mr(px(tokens.spacing_sm))
         .child(
             button_with_icon(
                 ("editor-run", tab_key),
@@ -530,53 +533,66 @@ pub fn render_editor_toolbar(
                 .flex()
                 .items_center()
                 .justify_center()
-                .w(px(20.0))
+                .w(px(RUN_MENU_WIDTH))
                 .h(px(tokens.control_height))
-                .rounded_r(px(tokens.radius_sm))
+                .rounded_r(px(tokens.radius_md))
                 .bg(tokens.accent)
                 .border_l_1()
-                .border_color(hsla(0.0, 0.0, 1.0, 0.22))
+                .border_color(tokens.on_accent.alpha(SPLIT_DIVIDER_ALPHA))
                 .cursor_pointer()
                 .hover(move |s| s.bg(accent_hover))
+                .tooltip(tooltip("More run options"))
                 .on_mouse_down(MouseButton::Left, open_menu(EditorToolbarAction::RunMenu))
-                .child(Icon::new(IconName::ChevronDown, white()).size(11.0)),
+                .child(Icon::new(IconName::ChevronDown, tokens.on_accent).size(ICON_SIZE_SM)),
         );
 
     let dot = match connected {
-        Some(true) => tokens.success,
-        Some(false) => tokens.text_disabled,
+        Some(true) => tokens.add_ink,
+        Some(false) => tokens.ink_faint,
         None => tokens.warning,
     };
-    let hover_fg = tokens.text_primary;
-    let strong_border = tokens.border_strong;
+    let hover_bg = tokens.bg_hover;
+    let hover_border = tokens.line_control;
     let picker = div()
         .id(("editor-conn-picker", tab_key))
         .ml_auto()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(tokens.spacing_sm))
+        .min_w_0()
         .h(px(tokens.control_height))
         .px(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_raised)
         .border_1()
         .border_color(if core.needs_connection_picker {
             tokens.warning
         } else {
-            tokens.border_default
+            tokens.line
         })
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_sm))
-        .text_color(tokens.text_secondary)
+        .text_style(&::tokens::TEXT_SMALL, tokens)
+        .text_color(tokens.ink)
         .cursor_pointer()
-        .hover(move |s| s.border_color(strong_border).text_color(hover_fg))
+        .hover(move |s| s.bg(hover_bg).border_color(hover_border))
         .on_mouse_down(
             MouseButton::Left,
             open_menu(EditorToolbarAction::ConnectionMenu),
         )
-        .child(div().size(px(6.0)).rounded_full().bg(dot))
-        .child(SharedString::from(context_label.to_string()))
-        .child(Icon::new(IconName::ChevronDown, tokens.text_muted).size(11.0));
+        .child(
+            div()
+                .flex_none()
+                .size(px(tokens.spacing_sm - tokens.spacing_xs / 2.0))
+                .rounded_full()
+                .bg(dot),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .child(SharedString::from(context_label.to_string())),
+        )
+        .child(Icon::muted(IconName::ChevronDown, tokens).size(ICON_SIZE_SM));
 
     div()
         .id(("editor-toolbar", tab_key))
@@ -586,10 +602,11 @@ pub fn render_editor_toolbar(
         .items_center()
         .gap(px(tokens.spacing_xs))
         .w_full()
-        .h(px(38.0))
-        .px(px(10.0))
+        .h(px(tokens.toolbar_height))
+        .px(px(tokens.spacing_md))
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(split)
         .child(
             icon_button(
@@ -608,6 +625,7 @@ pub fn render_editor_toolbar(
                 ButtonVariant::Ghost,
                 tokens,
             )
+            .tooltip(tooltip("More"))
             .on_mouse_down(MouseButton::Left, open_menu(EditorToolbarAction::MoreMenu)),
         )
         .child(picker)
@@ -631,29 +649,34 @@ pub fn render_connection_picker_banner(
     let mut actions = div()
         .flex()
         .flex_row()
+        .flex_wrap()
         .items_center()
         .gap(px(tokens.spacing_xs));
 
     if connections.is_empty() {
         actions = actions.child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
-                .child("Create a connection profile in the sidebar first."),
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
+                .child("Create a connection in the sidebar first."),
         );
     } else {
         for (idx, conn) in connections.iter().enumerate() {
             let pid = conn.id.clone();
             let cb = Rc::clone(&on_select);
-            let variant = if conn.connected {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Secondary
-            };
             actions = actions.child(
-                button_base(("conn-pick-opt", idx), conn.label.clone(), variant, tokens)
-                    .on_click(move |_ev, window, cx| cb(pid.clone(), window, cx)),
+                button_compact_with_icon(
+                    ("conn-pick-opt", idx),
+                    if conn.connected {
+                        IconName::Plug
+                    } else {
+                        IconName::Database
+                    },
+                    conn.label.clone(),
+                    ButtonVariant::Secondary,
+                    tokens,
+                )
+                .on_click(move |_ev, window, cx| cb(pid.clone(), window, cx)),
             );
         }
     }
@@ -661,6 +684,7 @@ pub fn render_connection_picker_banner(
     div()
         .id(("editor-conn-banner", core.id.0))
         .flex()
+        .flex_none()
         .flex_row()
         .items_center()
         .justify_between()
@@ -668,27 +692,25 @@ pub fn render_connection_picker_banner(
         .w_full()
         .px(px(tokens.spacing_md))
         .py(px(tokens.spacing_sm))
-        .bg(with_alpha(tokens.warning, 0.10))
+        .bg(tokens.warning_soft)
         .border_b_1()
-        .border_color(with_alpha(tokens.warning, 0.35))
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(tokens.spacing_xs / 2.0))
+                .min_w_0()
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_sm))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
+                        .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                        .text_color(tokens.ink)
                         .child(format!("Choose a connection for {}", core.title)),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_secondary)
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child("Your choice is remembered in Invoke DB app state and never written into the .sql file."),
                 ),
         )
@@ -712,7 +734,7 @@ pub fn render_result_tabs_panel(
             .size_full()
             .bg(tokens.bg_app)
             .border_t_1()
-            .border_color(tokens.border_subtle)
+            .border_color(tokens.line)
             .child(empty_state(
                 "No query results yet",
                 "Click Run, Run Selection, or Run All to execute SQL statements.",
@@ -729,23 +751,23 @@ pub fn render_result_tabs_panel(
         .items_center()
         .gap(px(tokens.spacing_xs))
         .w_full()
-        .h(px(32.0))
+        .h(px(tokens.toolbar_height - tokens.spacing_sm))
         .px(px(tokens.spacing_sm))
-        .bg(tokens.bg_surface)
+        .bg(tokens.bg_panel)
         .border_t_1()
         .border_b_1()
-        .border_color(tokens.border_subtle);
+        .border_color(tokens.line);
 
     for (idx, tab) in core.result_tabs.iter().enumerate() {
         let is_active = idx == core.active_result_tab;
         let dot_color = status_color(tab.status, tokens);
         let tab_bg = if is_active {
-            tokens.bg_selected
+            tokens.accent_soft
         } else {
-            tokens.bg_surface_elevated
+            tokens.bg_raised
         };
         let hover_bg = if is_active {
-            tokens.bg_selected
+            tokens.accent_soft
         } else {
             tokens.bg_hover
         };
@@ -757,38 +779,42 @@ pub fn render_result_tabs_panel(
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(6.0))
-                .h(px(24.0))
+                .gap(px(tokens.spacing_sm))
+                .h(px(tokens.control_height_compact))
                 .px(px(tokens.spacing_sm))
                 .rounded(px(tokens.radius_sm))
                 .bg(tab_bg)
                 .border_1()
                 .border_color(if is_active {
-                    tokens.border_focus
+                    tokens.accent
                 } else {
-                    tokens.border_subtle
+                    tokens.line
                 })
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(move |_ev, window, cx| cb(idx, window, cx))
-                .child(div().w(px(6.0)).h(px(6.0)).rounded(px(999.0)).bg(dot_color))
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
+                        .flex_none()
+                        .size(px(tokens.spacing_sm - tokens.spacing_xs / 2.0))
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
                         .font_weight(if is_active {
                             FontWeight::SEMIBOLD
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(tokens.text_primary)
+                        .text_color(tokens.ink)
                         .child(SharedString::from(tab.title.clone())),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.5))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink_faint)
                         .child(SharedString::from(tab.summary_badge())),
                 ),
         );
@@ -817,16 +843,15 @@ fn render_active_result_body(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyE
             .flex_col()
             .gap(px(tokens.spacing_sm))
             .p(px(tokens.spacing_md))
-            .child(status_pill("Query Error", tokens.danger, tokens))
+            .child(status_pill("Query error", tokens.danger, tokens))
             .child(
                 div()
                     .p(px(tokens.spacing_sm))
                     .rounded(px(tokens.radius_sm))
-                    .bg(with_alpha(tokens.danger, 0.10))
+                    .bg(tokens.remove_bg)
                     .border_1()
-                    .border_color(with_alpha(tokens.danger, 0.35))
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(tokens.text_sm))
+                    .border_color(tokens.line)
+                    .text_style(&::tokens::TEXT_CODE, tokens)
                     .text_color(tokens.danger)
                     .child(SharedString::from(err.clone())),
             )
@@ -836,10 +861,9 @@ fn render_active_result_body(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyE
                     .rounded(px(tokens.radius_sm))
                     .bg(tokens.bg_input)
                     .border_1()
-                    .border_color(tokens.border_subtle)
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(tokens.text_xs))
-                    .text_color(tokens.text_muted)
+                    .border_color(tokens.line)
+                    .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                    .text_color(tokens.ink_faint)
                     .child(SharedString::from(tab.sql.clone())),
             )
             .into_any_element();
@@ -851,12 +875,11 @@ fn render_active_result_body(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyE
             .flex_col()
             .gap(px(tokens.spacing_sm))
             .p(px(tokens.spacing_md))
-            .child(status_pill("Cancelled", tokens.text_secondary, tokens))
+            .child(status_pill("Cancelled", tokens.ink_muted, tokens))
             .child(
                 div()
-                    .font_family(tokens.font_sans.clone())
-                    .text_size(px(tokens.text_sm))
-                    .text_color(tokens.text_muted)
+                    .text_style(&::tokens::TEXT_SMALL, tokens)
+                    .text_color(tokens.ink_faint)
                     .child("Query execution was cancelled."),
             )
             .into_any_element();
@@ -879,9 +902,8 @@ fn render_active_result_body(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyE
             .child(status_pill(tab.status.label(), tokens.warning, tokens))
             .child(
                 div()
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(tokens.text_xs))
-                    .text_color(tokens.text_muted)
+                    .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                    .text_color(tokens.ink_faint)
                     .child(SharedString::from(tab.sql.clone())),
             )
             .into_any_element();
@@ -899,12 +921,11 @@ fn render_active_result_body(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyE
         .flex_col()
         .gap(px(tokens.spacing_sm))
         .p(px(tokens.spacing_md))
-        .child(status_pill("Completed", tokens.success, tokens))
+        .child(status_pill("Completed", tokens.add_ink, tokens))
         .child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_primary)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink)
                 .child(message),
         )
         .into_any_element()
@@ -919,10 +940,10 @@ fn render_preview_table(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyElemen
         .flex()
         .flex_row()
         .w_full()
-        .h(px(26.0))
-        .bg(tokens.bg_surface)
+        .h(px(tokens.row_height))
+        .bg(tokens.bg_app)
         .border_b_1()
-        .border_color(tokens.border_default);
+        .border_color(tokens.line);
 
     for col in tab.table.columns() {
         header_row = header_row.child(
@@ -930,25 +951,23 @@ fn render_preview_table(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyElemen
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(4.0))
-                .min_w(px(120.0))
+                .gap(px(tokens.spacing_xs))
+                .min_w(px(PREVIEW_MIN_COL_WIDTH))
                 .flex_1()
                 .px(px(tokens.spacing_sm))
                 .border_r_1()
-                .border_color(tokens.border_subtle)
+                .border_color(tokens.line)
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
+                        .text_color(tokens.ink)
                         .child(SharedString::from(col.name.clone())),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.0))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink_faint)
                         .child(SharedString::from(col.type_name.clone())),
                 ),
         );
@@ -966,7 +985,7 @@ fn render_preview_table(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyElemen
         let row_bg = if row_idx % 2 == 0 {
             tokens.bg_app
         } else {
-            tokens.bg_sidebar
+            tokens.bg_panel
         };
         let mut row_div = div()
             .flex()
@@ -975,30 +994,29 @@ fn render_preview_table(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyElemen
             .h(px(tokens.row_height))
             .bg(row_bg)
             .border_b_1()
-            .border_color(tokens.border_subtle);
+            .border_color(tokens.line);
 
         for col_idx in 0..col_count {
             let kind =
                 tab.table
                     .format_cell_into(row_idx, col_idx, MAX_PREVIEW_CELL_CHARS, &mut cell_buf);
             let fg = match kind {
-                CellKind::Null => tokens.text_disabled,
+                CellKind::Null => tokens.ink_faint,
                 CellKind::Number => tokens.info,
                 CellKind::Bool => tokens.warning,
                 CellKind::Blob => tokens.badge_schema,
-                CellKind::Text => tokens.text_primary,
+                CellKind::Text => tokens.ink,
             };
             row_div = row_div.child(
                 div()
                     .flex()
                     .items_center()
-                    .min_w(px(120.0))
+                    .min_w(px(PREVIEW_MIN_COL_WIDTH))
                     .flex_1()
                     .px(px(tokens.spacing_sm))
                     .border_r_1()
-                    .border_color(tokens.border_subtle)
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(tokens.text_xs))
+                    .border_color(tokens.line)
+                    .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
                     .text_color(fg)
                     .child(SharedString::from(cell_buf.clone())),
             );
@@ -1035,14 +1053,13 @@ fn render_preview_table(tab: &QueryResultTab, tokens: &ThemeTokens) -> AnyElemen
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .h(px(24.0))
+                .h(px(tokens.control_height_compact))
                 .px(px(tokens.spacing_sm))
-                .bg(tokens.bg_surface)
+                .bg(tokens.bg_panel)
                 .border_t_1()
-                .border_color(tokens.border_subtle)
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
+                .border_color(tokens.line)
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink_faint)
                 .child(footer_text)
                 .child(SharedString::from(tab.status.label())),
         )
@@ -1075,8 +1092,9 @@ mod tests {
     #[test]
     fn format_document_updates_editor_via_replace_all_and_is_idempotent() {
         let mut core = EditorTabCore::new(EditorTabId(1), "Query 1", Some("pg-1".into()));
-        let mut editor =
-            SqlEditorState::new_headless("select id,email from users where active=true order by id");
+        let mut editor = SqlEditorState::new_headless(
+            "select id,email from users where active=true order by id",
+        );
 
         core.format_document(&mut editor);
         let expected = "SELECT id, email\nFROM users\nWHERE active = TRUE\nORDER BY id";
@@ -1228,8 +1246,7 @@ mod tests {
 
         // Headless GPUI rendering of toolbar, connection banner, and all result tab states.
         let tokens = theme();
-        let _toolbar =
-            render_editor_toolbar(&core, "Local PG", Some(true), &tokens, |_, _, _| {});
+        let _toolbar = render_editor_toolbar(&core, "Local PG", Some(true), &tokens, |_, _, _| {});
         let _banner = render_connection_picker_banner(
             &core,
             &[ConnectionOption {
