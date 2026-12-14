@@ -678,6 +678,19 @@ impl Element for VirtualTreeElement {
                             tokens.ink_faint,
                             window,
                         );
+                    } else if kind == TreeNodeKind::Connection {
+                        // A disconnected connection has no children yet; a dimmed
+                        // chevron keeps it on the same level as its schemas'
+                        // chevrons and hints that it opens once connected.
+                        paint_icon(
+                            IconName::ChevronRight,
+                            square(
+                                chevron_x + (CHEVRON_WIDTH - CHEVRON_GLYPH) * 0.5,
+                                CHEVRON_GLYPH,
+                            ),
+                            tokens.ink_faint.opacity(0.45),
+                            window,
+                        );
                     }
 
                     // 2. Status dot for connections, monochrome icon for objects
