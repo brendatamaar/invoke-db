@@ -6,9 +6,13 @@ use db_core::driver::DbEngine;
 use db_core::monitor::{SessionInfo, SessionState, format_duration_ms};
 use gpui::{
     AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, status_pill};
+use ui_kit::{
+    BannerKind, ButtonVariant, IconName, PillTone, TextStyleExt, ThemeTokens, banner,
+    button_compact, button_compact_disabled, button_compact_with_icon, button_quiet_danger,
+    divider_v, icon_button, input_shell, pill, segmented_well, status_pill, tooltip,
+};
 
 use super::{
     AutoRefresh, MonitorAction, MonitorRow, MonitorViewState, SortKey, query_preview, refreshed_ago,
@@ -29,10 +33,6 @@ const COL_BLOCKED_BY: f32 = 120.0;
 
 type ActionCb = Rc<dyn Fn(MonitorAction, &mut Window, &mut App)>;
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn click(
     cb: &ActionCb,
     action: MonitorAction,
@@ -43,12 +43,12 @@ fn click(
 
 fn state_color(state: &SessionState, tokens: &ThemeTokens) -> Hsla {
     match state {
-        SessionState::Active | SessionState::FastPathCall => tokens.success,
-        SessionState::Idle => tokens.text_muted,
+        SessionState::Active | SessionState::FastPathCall => tokens.add_ink,
+        SessionState::Idle => tokens.ink_faint,
         SessionState::IdleInTransaction => tokens.warning,
         SessionState::IdleInTransactionAborted => tokens.danger,
-        SessionState::Disabled | SessionState::Background => tokens.info,
-        SessionState::Unknown(_) => tokens.text_disabled,
+        SessionState::Disabled | SessionState::Background => tokens.accent,
+        SessionState::Unknown(_) => tokens.ink_faint,
     }
 }
 
@@ -60,18 +60,23 @@ fn engine_label(engine: DbEngine) -> &'static str {
     }
 }
 
-fn label(text: impl Into<SharedString>, color: Hsla, size: f32, tokens: &ThemeTokens) -> Div {
+fn body_text(text: impl Into<SharedString>, color: Hsla, tokens: &ThemeTokens) -> Div {
     div()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(size))
+        .text_style(&::tokens::TEXT_BODY, tokens)
+        .text_color(color)
+        .child(text.into())
+}
+
+fn small_text(text: impl Into<SharedString>, color: Hsla, tokens: &ThemeTokens) -> Div {
+    div()
+        .text_style(&::tokens::TEXT_SMALL, tokens)
         .text_color(color)
         .child(text.into())
 }
 
 fn mono(text: impl Into<SharedString>, color: Hsla, tokens: &ThemeTokens) -> Div {
     div()
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_sm))
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
         .text_color(color)
         .child(text.into())
 }
@@ -84,35 +89,21 @@ fn disabled_button(
     div()
         .id(id)
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .h(px(26.0))
-        .px(px(tokens.spacing_sm + 2.0))
+        .h(px(tokens.control_height_compact))
+        .px(px(tokens.spacing_sm))
         .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
+        .bg(tokens.bg_raised)
         .border_1()
-        .border_color(tokens.border_subtle)
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_sm))
+        .border_color(tokens.line)
+        .text_style(&::tokens::TEXT_SMALL, tokens)
         .font_weight(FontWeight::MEDIUM)
-        .text_color(tokens.text_disabled)
+        .text_color(tokens.ink_faint)
+        .cursor_default()
         .child(text)
         .into_any_element()
-}
-
-fn banner(color: Hsla, tokens: &ThemeTokens) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(tokens.spacing_sm))
-        .w_full()
-        .px(px(tokens.spacing_md))
-        .py(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .bg(with_alpha(color, 0.10))
-        .border_1()
-        .border_color(with_alpha(color, 0.35))
 }
 
 /// Mouse-first Sessions & Locks view.
@@ -137,34 +128,40 @@ pub fn render_monitor_view(
         .flex_col()
         .size_full()
         .min_h_0()
-        .gap(px(tokens.spacing_sm))
-        .p(px(tokens.spacing_md))
-        .bg(tokens.bg_app)
+        .bg(tokens.bg_panel)
         .child(render_toolbar(state, now_ms, filter_input, tokens, &cb));
 
     if let Some(reason) = &state.unsupported {
         return root
             .child(
-                banner(tokens.info, tokens)
-                    .flex_col()
-                    .items_start()
-                    .child(label(
-                        "Session & lock monitoring is not available for this connection",
-                        tokens.text_primary,
-                        tokens.text_md,
-                        tokens,
-                    ))
-                    .child(label(
-                        reason.clone(),
-                        tokens.text_secondary,
-                        tokens.text_sm,
+                div()
+                    .p(px(tokens.spacing_lg))
+                    .child(banner(
+                        BannerKind::Info,
+                        format!(
+                            "Session & lock monitoring is not available for this connection: {reason}"
+                        ),
                         tokens,
                     )),
             )
             .into_any_element();
     }
 
-    root = root.children(render_banners(state, tokens, &cb));
+    let banners = render_banners(state, tokens, &cb);
+    if !banners.is_empty() {
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(tokens.spacing_xs))
+                .px(px(tokens.spacing_md))
+                .py(px(tokens.spacing_sm))
+                .border_b_1()
+                .border_color(tokens.line)
+                .children(banners),
+        );
+    }
 
     if state.snapshot.is_none() {
         let msg = if state.is_refreshing() {
@@ -179,7 +176,7 @@ pub fn render_monitor_view(
                     .flex_1()
                     .items_center()
                     .justify_center()
-                    .child(label(msg, tokens.text_muted, tokens.text_md, tokens)),
+                    .child(body_text(msg, tokens.ink_muted, tokens)),
             )
             .into_any_element();
     }
@@ -192,29 +189,28 @@ pub fn render_monitor_view(
         .flex_col()
         .flex_1()
         .min_h_0()
+        .bg(tokens.bg_panel)
         .overflow_y_scroll();
     for row in rows.iter().take(MAX_RENDERED_ROWS) {
         body = body.child(render_row(row, state, tokens, &cb));
     }
     if total_rows == 0 {
-        body = body.child(div().p(px(tokens.spacing_md)).child(label(
+        body = body.child(div().p(px(tokens.spacing_lg)).child(body_text(
             if state.filter.trim().is_empty() {
                 "No sessions to show (idle sessions are hidden)."
             } else {
                 "No session matches the filter."
             },
-            tokens.text_muted,
-            tokens.text_sm,
+            tokens.ink_muted,
             tokens,
         )));
     } else if total_rows > MAX_RENDERED_ROWS {
-        body = body.child(div().p(px(tokens.spacing_sm)).child(label(
+        body = body.child(div().p(px(tokens.spacing_sm)).child(small_text(
             format!(
                 "… {} more sessions (refine the filter)",
                 total_rows - MAX_RENDERED_ROWS
             ),
-            tokens.text_muted,
-            tokens.text_xs,
+            tokens.ink_muted,
             tokens,
         )));
     }
@@ -224,10 +220,7 @@ pub fn render_monitor_view(
         .flex_col()
         .flex_1()
         .min_h_0()
-        .rounded(px(tokens.radius_md))
-        .border_1()
-        .border_color(tokens.border_default)
-        .bg(tokens.bg_surface)
+        .bg(tokens.bg_panel)
         .overflow_hidden()
         .child(render_header(state, tokens, &cb))
         .child(body);
@@ -254,38 +247,32 @@ fn render_toolbar(
         .gap(px(tokens.spacing_sm))
         .child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_md))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_primary)
+                .text_style(&::tokens::TEXT_TITLE, tokens)
+                .text_color(tokens.ink)
                 .child("Sessions & Locks"),
         )
-        .child(status_pill(
-            engine_label(state.engine),
-            tokens.accent,
-            tokens,
-        ));
+        .child(pill(engine_label(state.engine), PillTone::Accent, tokens));
 
     if state.is_supported() && state.snapshot.is_some() {
         left = left
-            .child(status_pill(
+            .child(pill(
                 format!("{sessions} sessions"),
-                tokens.text_secondary,
+                PillTone::Neutral,
                 tokens,
             ))
-            .child(status_pill(
+            .child(pill(
                 format!("{blocked} blocked"),
                 if blocked > 0 {
-                    tokens.warning
+                    PillTone::Warning
                 } else {
-                    tokens.text_muted
+                    PillTone::Neutral
                 },
                 tokens,
             ));
         if roots > 0 {
-            left = left.child(status_pill(
+            left = left.child(pill(
                 format!("{roots} root blocker(s)"),
-                tokens.danger,
+                PillTone::Danger,
                 tokens,
             ));
         }
@@ -301,89 +288,125 @@ fn render_toolbar(
         // Filter slot.
         let filter = match filter_input {
             Some(el) => div().w(px(220.0)).child(el),
-            None => div()
+            None => input_shell(false, tokens)
                 .w(px(220.0))
-                .h(px(26.0))
-                .px(px(tokens.spacing_sm))
-                .flex()
-                .items_center()
-                .rounded(px(tokens.radius_sm))
-                .bg(tokens.bg_input)
-                .border_1()
-                .border_color(tokens.border_default)
-                .child(label(
+                .child(body_text(
                     if state.filter.is_empty() {
                         "Filter sessions…".to_string()
                     } else {
                         state.filter.clone()
                     },
                     if state.filter.is_empty() {
-                        tokens.text_disabled
+                        tokens.ink_faint
                     } else {
-                        tokens.text_primary
+                        tokens.ink
                     },
-                    tokens.text_sm,
                     tokens,
                 )),
         };
         right = right.child(filter);
         if !state.filter.is_empty() {
             right = right.child(
-                button_base("monitor-clear-filter", "✕", ButtonVariant::Ghost, tokens)
-                    .on_click(click(cb, MonitorAction::ClearFilter)),
+                icon_button(
+                    "monitor-clear-filter",
+                    IconName::Close,
+                    ButtonVariant::Ghost,
+                    tokens,
+                )
+                .tooltip(tooltip("Clear filter"))
+                .on_click(click(cb, MonitorAction::ClearFilter)),
             );
         }
 
-        right = right.child(
-            button_base(
-                "monitor-hide-idle",
-                if state.hide_idle {
-                    "☑ Hide idle"
-                } else {
-                    "☐ Hide idle"
-                },
-                if state.hide_idle {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Ghost
-                },
-                tokens,
-            )
-            .on_click(click(cb, MonitorAction::ToggleHideIdle)),
-        );
-
-        // Auto-refresh chips.
-        let mut chips = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(2.0))
-            .child(label("Auto", tokens.text_muted, tokens.text_xs, tokens));
-        for (i, choice) in AutoRefresh::CHOICES.iter().copied().enumerate() {
-            let variant = if state.auto_refresh == choice {
-                ButtonVariant::Primary
+        let hover_bg = tokens.bg_hover;
+        let hover_ink = tokens.ink;
+        let hide_idle_btn = {
+            let base = div()
+                .id("monitor-hide-idle")
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .h(px(tokens.control_height_compact))
+                .px(px(tokens.spacing_sm))
+                .rounded(px(tokens.radius_sm))
+                .border_1()
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .child("Hide idle")
+                .on_click(click(cb, MonitorAction::ToggleHideIdle));
+            if state.hide_idle {
+                base.bg(tokens.accent_soft)
+                    .border_color(tokens.accent)
+                    .text_color(tokens.accent)
             } else {
-                ButtonVariant::Ghost
+                base.bg(tokens.bg_raised)
+                    .border_color(tokens.line)
+                    .text_color(tokens.ink_muted)
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
+            }
+        };
+        right = right.child(hide_idle_btn);
+
+        // Auto-refresh segmented well.
+        let mut well = segmented_well(tokens);
+        for (i, choice) in AutoRefresh::CHOICES.iter().copied().enumerate() {
+            let active = state.auto_refresh == choice;
+            let mut seg = div()
+                .id(("monitor-auto", i))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(tokens.control_height_compact))
+                .px(px(tokens.spacing_sm))
+                .rounded(px(tokens.radius_sm))
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .cursor_pointer()
+                .child(choice.label())
+                .on_click(click(cb, MonitorAction::SetAutoRefresh(choice)));
+            seg = if active {
+                seg.bg(tokens.bg_raised)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(tokens.ink)
+            } else {
+                seg.text_color(tokens.ink_muted)
+                    .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
             };
-            chips = chips.child(
-                button_base(("monitor-auto", i), choice.label(), variant, tokens)
-                    .on_click(click(cb, MonitorAction::SetAutoRefresh(choice))),
-            );
+            well = well.child(seg);
         }
-        right = right.child(chips);
+        right = right.child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(tokens.spacing_xs))
+                .child(small_text("Auto", tokens.ink_muted, tokens))
+                .child(well),
+        );
 
         let mut ago = refreshed_ago(state.last_refresh_ms, now_ms);
         if let Some(ms) = state.last_elapsed_ms {
             ago.push_str(&format!(" · {ms:.0} ms"));
         }
-        right = right.child(label(ago, tokens.text_muted, tokens.text_xs, tokens));
+        right = right
+            .child(divider_v(tokens))
+            .child(small_text(ago, tokens.ink_muted, tokens));
 
         right = right.child(if state.pending.is_some() {
-            disabled_button("monitor-refresh-busy", "Refreshing…", tokens)
+            button_compact_disabled(
+                "monitor-refresh-busy",
+                IconName::Refresh,
+                "Refreshing…",
+                tokens,
+            )
+            .into_any_element()
         } else {
-            button_base(
+            button_compact_with_icon(
                 "monitor-refresh",
-                "⟳ Refresh",
+                IconName::Refresh,
+                "Refresh",
                 ButtonVariant::Secondary,
                 tokens,
             )
@@ -396,10 +419,17 @@ fn render_toolbar(
         .flex()
         .flex_row()
         .flex_wrap()
+        .flex_none()
         .items_center()
         .justify_between()
         .gap(px(tokens.spacing_sm))
         .w_full()
+        .min_h(px(tokens.toolbar_height))
+        .px(px(tokens.spacing_md))
+        .py(px(tokens.spacing_xs))
+        .bg(tokens.bg_panel)
+        .border_b_1()
+        .border_color(tokens.line)
         .child(left)
         .child(right)
         .into_any_element()
@@ -426,57 +456,48 @@ fn render_banners(
             })
             .unwrap_or_default();
         out.push(
-            banner(tokens.danger, tokens)
-                .justify_between()
-                .child(label(
-                    format!(
-                        "Terminate session {target} ({who})? The connection is closed and its open \
-                         transaction is rolled back."
-                    ),
-                    tokens.text_primary,
-                    tokens.text_sm,
-                    tokens,
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .gap(px(tokens.spacing_xs))
-                        .child(
-                            button_base(
-                                "monitor-confirm-terminate",
-                                "Terminate",
-                                ButtonVariant::Danger,
-                                tokens,
-                            )
-                            .on_click(click(cb, MonitorAction::ConfirmTerminate)),
+            banner(
+                BannerKind::Danger,
+                format!(
+                    "Terminate session {target} ({who})? The connection is closed and its open \
+                     transaction is rolled back."
+                ),
+                tokens,
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .gap(px(tokens.spacing_xs))
+                    .child(
+                        button_compact(
+                            "monitor-dismiss-terminate",
+                            "Keep session",
+                            ButtonVariant::Secondary,
+                            tokens,
                         )
-                        .child(
-                            button_base(
-                                "monitor-dismiss-terminate",
-                                "Keep session",
-                                ButtonVariant::Secondary,
-                                tokens,
-                            )
-                            .on_click(click(cb, MonitorAction::DismissConfirm)),
-                        ),
-                )
-                .into_any_element(),
+                        .on_click(click(cb, MonitorAction::DismissConfirm)),
+                    )
+                    .child(
+                        button_compact(
+                            "monitor-confirm-terminate",
+                            "Terminate",
+                            ButtonVariant::Danger,
+                            tokens,
+                        )
+                        .on_click(click(cb, MonitorAction::ConfirmTerminate)),
+                    ),
+            )
+            .into_any_element(),
         );
     }
 
     if let Some(err) = &state.error {
         out.push(
-            banner(tokens.danger, tokens)
-                .justify_between()
-                .child(label(
-                    err.clone(),
-                    tokens.text_primary,
-                    tokens.text_sm,
-                    tokens,
-                ))
+            banner(BannerKind::Danger, err.clone(), tokens)
                 .child(
-                    button_base(
+                    button_compact(
                         "monitor-dismiss-error",
                         "Dismiss",
                         ButtonVariant::Ghost,
@@ -489,22 +510,15 @@ fn render_banners(
     }
 
     if let Some(notice) = &state.notice {
-        let color = if notice.is_error {
-            tokens.danger
+        let kind = if notice.is_error {
+            BannerKind::Danger
         } else {
-            tokens.success
+            BannerKind::Success
         };
         out.push(
-            banner(color, tokens)
-                .justify_between()
-                .child(label(
-                    notice.text.clone(),
-                    tokens.text_primary,
-                    tokens.text_sm,
-                    tokens,
-                ))
+            banner(kind, notice.text.clone(), tokens)
                 .child(
-                    button_base(
+                    button_compact(
                         "monitor-dismiss-notice",
                         "Dismiss",
                         ButtonVariant::Ghost,
@@ -523,30 +537,19 @@ fn render_banners(
                 path.push(first);
             }
             out.push(
-                banner(tokens.danger, tokens)
-                    .child(label(
-                        format!(
-                            "Deadlock cycle: {} — the server will abort one of them.",
-                            path.join(" → ")
-                        ),
-                        tokens.text_primary,
-                        tokens.text_sm,
-                        tokens,
-                    ))
-                    .into_any_element(),
+                banner(
+                    BannerKind::Danger,
+                    format!(
+                        "Deadlock cycle: {} — the server will abort one of them.",
+                        path.join(" → ")
+                    ),
+                    tokens,
+                )
+                .into_any_element(),
             );
         }
         for warning in &snap.warnings {
-            out.push(
-                banner(tokens.warning, tokens)
-                    .child(label(
-                        warning.clone(),
-                        tokens.text_secondary,
-                        tokens.text_xs,
-                        tokens,
-                    ))
-                    .into_any_element(),
-            );
+            out.push(banner(BannerKind::Warning, warning.clone(), tokens).into_any_element());
         }
     }
     out
@@ -576,14 +579,8 @@ fn header_cell(
         .px(px(tokens.spacing_sm))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(if active {
-            tokens.text_primary
-        } else {
-            tokens.text_muted
-        })
+        .text_style(&::tokens::TEXT_LABEL, tokens)
+        .text_color(if active { tokens.ink } else { tokens.ink_muted })
         .child(format!("{text}{arrow}"))
         .on_click(click(cb, MonitorAction::Sort(key)));
     cell = match width {
@@ -597,12 +594,13 @@ fn render_header(state: &MonitorViewState, tokens: &ThemeTokens, cb: &ActionCb) 
     div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .w_full()
-        .h(px(tokens.row_height + 4.0))
-        .bg(tokens.bg_surface_elevated)
+        .h(px(tokens.row_height))
+        .bg(tokens.bg_raised)
         .border_b_1()
-        .border_color(tokens.border_default)
+        .border_color(tokens.line)
         .child(header_cell(
             "monitor-h-blocking",
             "⚑",
@@ -662,20 +660,18 @@ fn render_header(state: &MonitorViewState, tokens: &ThemeTokens, cb: &ActionCb) 
                 .w(px(COL_WAIT))
                 .flex_shrink_0()
                 .px(px(tokens.spacing_sm))
-                .child(
-                    label("WAIT", tokens.text_muted, tokens.text_xs, tokens)
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
+                .text_style(&::tokens::TEXT_LABEL, tokens)
+                .text_color(tokens.ink_muted)
+                .child("WAIT"),
         )
         .child(
             div()
                 .w(px(COL_BLOCKED_BY))
                 .flex_shrink_0()
                 .px(px(tokens.spacing_sm))
-                .child(
-                    label("BLOCKED BY", tokens.text_muted, tokens.text_xs, tokens)
-                        .font_weight(FontWeight::SEMIBOLD),
-                ),
+                .text_style(&::tokens::TEXT_LABEL, tokens)
+                .text_color(tokens.ink_muted)
+                .child("BLOCKED BY"),
         )
         .child(header_cell(
             "monitor-h-query",
@@ -698,23 +694,23 @@ fn render_row(
     let s = row.session;
     let id_num = s.id.get();
     let base_bg = if row.selected {
-        tokens.bg_selected
+        tokens.bg_raised
     } else if row.is_root_blocker || row.in_cycle {
-        with_alpha(tokens.danger, 0.10)
+        tokens.remove_bg
     } else if row.is_blocked {
-        with_alpha(tokens.warning, 0.08)
+        tokens.warning_soft
     } else if row.related_to_selection {
-        with_alpha(tokens.accent, 0.08)
+        tokens.accent_soft
     } else {
-        tokens.bg_surface
+        tokens.bg_panel
     };
     let hover = tokens.bg_hover;
 
     // Blocking marker column.
     let marker: AnyElement = if row.in_cycle {
-        mono("⟲", tokens.danger, tokens).into_any_element()
+        mono("⟲", tokens.remove_ink, tokens).into_any_element()
     } else if row.is_root_blocker {
-        mono("⚑", tokens.danger, tokens).into_any_element()
+        mono("⚑", tokens.remove_ink, tokens).into_any_element()
     } else if row.is_blocked {
         mono("⧗", tokens.warning, tokens).into_any_element()
     } else {
@@ -725,20 +721,20 @@ fn render_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(tokens.spacing_xs))
         .w(px(COL_ID))
         .flex_shrink_0()
         .px(px(tokens.spacing_sm))
-        .child(mono(s.id.to_string(), tokens.text_primary, tokens));
+        .child(mono(s.id.to_string(), tokens.ink, tokens));
     if s.is_self {
-        id_cell = id_cell.child(label("you", tokens.accent, tokens.text_xs, tokens));
+        id_cell = id_cell.child(small_text("you", tokens.accent, tokens));
     }
 
     let mut state_cell = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(tokens.spacing_xs))
         .w(px(COL_STATE))
         .flex_shrink_0()
         .px(px(tokens.spacing_sm))
@@ -749,10 +745,9 @@ fn render_row(
             tokens,
         ));
     if row.is_root_blocker && row.waiter_count > 0 {
-        state_cell = state_cell.child(label(
+        state_cell = state_cell.child(small_text(
             format!("+{}", row.waiter_count),
-            tokens.danger,
-            tokens.text_xs,
+            tokens.remove_ink,
             tokens,
         ));
     }
@@ -767,36 +762,35 @@ fn render_row(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(tokens.spacing_xs))
         .w(px(COL_BLOCKED_BY))
         .flex_shrink_0()
         .px(px(tokens.spacing_sm))
         .overflow_hidden();
     for (i, blocker) in s.blocked_by.iter().take(3).enumerate() {
         let warn = tokens.warning;
+        let hover_bg = tokens.bg_hover;
         blocked_by = blocked_by.child(
             div()
                 .id((
                     "monitor-blocker-link",
                     (id_num as usize).wrapping_mul(8).wrapping_add(i),
                 ))
-                .px(px(4.0))
+                .px(px(tokens.spacing_xs))
                 .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(warn, 0.14))
+                .bg(tokens.warning_soft)
                 .cursor_pointer()
-                .hover(move |st| st.bg(with_alpha(warn, 0.30)))
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_xs))
+                .hover(move |st| st.bg(hover_bg))
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
                 .text_color(warn)
                 .child(format!("→{blocker}"))
                 .on_click(click(cb, MonitorAction::Select(*blocker))),
         );
     }
     if s.blocked_by.len() > 3 {
-        blocked_by = blocked_by.child(label(
+        blocked_by = blocked_by.child(small_text(
             format!("+{}", s.blocked_by.len() - 3),
-            tokens.text_muted,
-            tokens.text_xs,
+            tokens.ink_muted,
             tokens,
         ));
     }
@@ -814,11 +808,11 @@ fn render_row(
         .flex_row()
         .items_center()
         .w_full()
-        .h(px(tokens.row_height + 2.0))
+        .h(px(tokens.row_height))
         .flex_shrink_0()
         .bg(base_bg)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .cursor_pointer()
         .hover(move |st| st.bg(hover))
         .on_click(click(cb, MonitorAction::Select(s.id)))
@@ -836,10 +830,9 @@ fn render_row(
                 .flex_shrink_0()
                 .px(px(tokens.spacing_sm))
                 .truncate()
-                .child(label(
+                .child(body_text(
                     s.user.clone().unwrap_or_default(),
-                    tokens.text_secondary,
-                    tokens.text_sm,
+                    tokens.ink_muted,
                     tokens,
                 )),
         )
@@ -849,10 +842,9 @@ fn render_row(
                 .flex_shrink_0()
                 .px(px(tokens.spacing_sm))
                 .truncate()
-                .child(label(
+                .child(body_text(
                     s.database.clone().unwrap_or_default(),
-                    tokens.text_secondary,
-                    tokens.text_sm,
+                    tokens.ink_muted,
                     tokens,
                 )),
         )
@@ -862,7 +854,7 @@ fn render_row(
                 .w(px(COL_DURATION))
                 .flex_shrink_0()
                 .px(px(tokens.spacing_sm))
-                .child(mono(duration, tokens.text_secondary, tokens)),
+                .child(mono(duration, tokens.ink_muted, tokens)),
         )
         .child(
             div()
@@ -870,14 +862,13 @@ fn render_row(
                 .flex_shrink_0()
                 .px(px(tokens.spacing_sm))
                 .truncate()
-                .child(label(
+                .child(small_text(
                     s.wait.clone().unwrap_or_default(),
                     if row.is_blocked {
                         tokens.warning
                     } else {
-                        tokens.text_muted
+                        tokens.ink_muted
                     },
-                    tokens.text_xs,
                     tokens,
                 )),
         )
@@ -888,7 +879,7 @@ fn render_row(
                 .min_w_0()
                 .px(px(tokens.spacing_sm))
                 .truncate()
-                .child(mono(query, tokens.text_primary, tokens)),
+                .child(mono(query, tokens.ink, tokens)),
         )
         .into_any_element()
 }
@@ -898,18 +889,18 @@ fn detail_line(key: &'static str, value: String, tokens: &ThemeTokens) -> Div {
         .flex()
         .flex_row()
         .gap(px(tokens.spacing_sm))
-        .child(div().w(px(110.0)).flex_shrink_0().child(label(
-            key,
-            tokens.text_muted,
-            tokens.text_xs,
-            tokens,
-        )))
-        .child(div().flex_1().min_w_0().child(label(
-            value,
-            tokens.text_secondary,
-            tokens.text_sm,
-            tokens,
-        )))
+        .child(
+            div()
+                .w(px(110.0))
+                .flex_shrink_0()
+                .child(small_text(key, tokens.ink_muted, tokens)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(small_text(value, tokens.ink, tokens)),
+        )
 }
 
 fn render_detail(
@@ -924,7 +915,7 @@ fn render_detail(
     let mut info = div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
+        .gap(px(tokens.spacing_xs))
         .flex_1()
         .min_w_0()
         .child(detail_line(
@@ -1006,10 +997,14 @@ fn render_detail(
 
     // Actions.
     let busy = state.action_in_flight();
-    let mut actions = div().flex().flex_row().gap(px(tokens.spacing_xs));
+    let mut actions = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens.spacing_xs));
     if analysis.is_some_and(|a| a.is_blocked(s.id)) {
         actions = actions.child(
-            button_base(
+            button_compact(
                 "monitor-jump-blocker",
                 "Go to blocker",
                 ButtonVariant::Secondary,
@@ -1019,10 +1014,9 @@ fn render_detail(
         );
     }
     if s.is_self {
-        actions = actions.child(label(
+        actions = actions.child(small_text(
             "This is the monitor's own connection",
-            tokens.text_muted,
-            tokens.text_xs,
+            tokens.ink_muted,
             tokens,
         ));
     } else if busy {
@@ -1040,7 +1034,7 @@ fn render_detail(
     } else {
         actions = actions
             .child(
-                button_base(
+                button_compact(
                     "monitor-cancel",
                     "Cancel query",
                     ButtonVariant::Secondary,
@@ -1049,10 +1043,10 @@ fn render_detail(
                 .on_click(click(cb, MonitorAction::Cancel(s.id))),
             )
             .child(
-                button_base(
+                button_quiet_danger(
                     "monitor-terminate",
+                    IconName::Stop,
                     "Terminate…",
-                    ButtonVariant::Danger,
                     tokens,
                 )
                 .on_click(click(cb, MonitorAction::Terminate(s.id))),
@@ -1063,15 +1057,15 @@ fn render_detail(
         .id("monitor-detail")
         .flex()
         .flex_col()
+        .flex_none()
         .gap(px(tokens.spacing_sm))
         .w_full()
         .max_h(px(280.0))
         .overflow_y_scroll()
-        .p(px(tokens.spacing_md))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(tokens.border_strong)
+        .p(px(tokens.spacing_lg))
+        .bg(tokens.bg_panel)
+        .border_t_1()
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
@@ -1085,22 +1079,23 @@ fn render_detail(
                         .items_center()
                         .gap(px(tokens.spacing_sm))
                         .child(
-                            mono(format!("Session {}", s.id), tokens.text_primary, tokens)
-                                .font_weight(FontWeight::SEMIBOLD),
+                            div()
+                                .text_style(&::tokens::TEXT_TITLE, tokens)
+                                .text_color(tokens.ink)
+                                .child(format!("Session {}", s.id)),
                         )
                         .child(status_pill(
                             s.state.label().to_string(),
                             state_color(&s.state, tokens),
                             tokens,
                         ))
-                        .child(label(
+                        .child(small_text(
                             format!(
                                 "{}@{}",
                                 s.user.as_deref().unwrap_or("?"),
                                 s.database.as_deref().unwrap_or("?")
                             ),
-                            tokens.text_secondary,
-                            tokens.text_sm,
+                            tokens.ink_muted,
                             tokens,
                         )),
                 )
@@ -1110,18 +1105,20 @@ fn render_detail(
             div()
                 .flex()
                 .flex_row()
-                .gap(px(tokens.spacing_md))
+                .gap(px(tokens.spacing_lg))
                 .child(info)
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .p(px(tokens.spacing_sm))
-                        .rounded(px(tokens.radius_sm))
-                        .bg(tokens.bg_input)
+                        .rounded(px(tokens.radius_md))
+                        .bg(tokens.bg_app)
                         .border_1()
-                        .border_color(tokens.border_subtle)
-                        .child(mono(query_text, tokens.text_primary, tokens)),
+                        .border_color(tokens.line)
+                        .text_style(&::tokens::TEXT_CODE, tokens)
+                        .text_color(tokens.ink)
+                        .child(query_text),
                 ),
         )
         .into_any_element()

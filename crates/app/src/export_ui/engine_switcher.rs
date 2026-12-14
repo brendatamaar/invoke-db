@@ -6,9 +6,18 @@ use std::rc::Rc;
 use db_core::driver::DbEngine;
 use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, hsla, px, transparent_black,
+    StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
 };
-use ui_kit::ThemeTokens;
+use ui_kit::{BrandIcon, TextStyleExt, ThemeTokens, brand_icon, segmented_well};
+
+/// Official monochrome brand icon for `engine`.
+pub fn engine_brand_icon(engine: DbEngine) -> BrandIcon {
+    match engine {
+        DbEngine::Postgres => BrandIcon::Postgres,
+        DbEngine::MySql => BrandIcon::MySql,
+        DbEngine::Sqlite => BrandIcon::Sqlite,
+    }
+}
 
 /// Ordered list of supported MVP engines shown in the switcher.
 pub const SUPPORTED_ENGINES: [DbEngine; 3] =
@@ -67,10 +76,6 @@ pub(crate) fn engine_badge_color(engine: DbEngine, tokens: &ThemeTokens) -> Hsla
     }
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 /// Mouse-first 3-way segmented control for choosing PostgreSQL, MySQL, or SQLite
 /// inside the Connection Manager profile form.
 pub fn render_engine_switcher(
@@ -80,45 +85,25 @@ pub fn render_engine_switcher(
 ) -> AnyElement {
     let on_select = Rc::new(on_select);
 
-    let mut container = div()
-        .id("engine-switcher")
-        .flex()
-        .flex_row()
-        .items_center()
-        .w_full()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(tokens.border_subtle);
+    let mut container = segmented_well(tokens).id("engine-switcher").w_full();
 
     for (idx, engine) in SUPPORTED_ENGINES.into_iter().enumerate() {
         let is_selected = engine == selected;
         let badge_color = engine_badge_color(engine, tokens);
         let cb = Rc::clone(&on_select);
 
-        let badge = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(4.0))
-            .py(px(1.0))
-            .rounded(px(3.0))
-            .bg(with_alpha(badge_color, if is_selected { 0.22 } else { 0.12 }))
-            .border_1()
-            .border_color(with_alpha(
-                badge_color,
-                if is_selected { 0.45 } else { 0.24 },
-            ))
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(10.0))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(badge_color)
-            .child(engine_short_badge(engine));
+        let badge = brand_icon(
+            engine_brand_icon(engine),
+            16.0,
+            if is_selected {
+                tokens.accent
+            } else {
+                badge_color
+            },
+        );
 
         let hover_bg = tokens.bg_hover;
-        let hover_fg = tokens.text_primary;
+        let hover_fg = tokens.ink;
 
         let mut segment = div()
             .id(("engine-switcher-item", idx))
@@ -127,17 +112,16 @@ pub fn render_engine_switcher(
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
-            .h(px(28.0))
+            .gap(px(tokens.spacing_xs + 2.0))
+            .h(px(tokens.control_height))
             .px(px(tokens.spacing_sm))
-            .rounded(px(tokens.radius_sm - 1.0))
+            .rounded(px(tokens.radius_sm))
             .border_1()
-            .font_family(tokens.font_sans.clone())
-            .text_size(px(tokens.text_sm))
+            .text_style(&::tokens::TEXT_BODY, tokens)
             .font_weight(if is_selected {
-                FontWeight::SEMIBOLD
-            } else {
                 FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
             })
             .cursor_pointer()
             .child(badge)
@@ -146,14 +130,14 @@ pub fn render_engine_switcher(
 
         segment = if is_selected {
             segment
-                .bg(tokens.bg_selected)
-                .border_color(with_alpha(tokens.accent, 0.55))
-                .text_color(tokens.text_primary)
+                .bg(tokens.bg_raised)
+                .border_color(tokens.line_control)
+                .text_color(tokens.ink)
         } else {
             segment
                 .bg(transparent_black())
                 .border_color(transparent_black())
-                .text_color(tokens.text_secondary)
+                .text_color(tokens.ink_muted)
                 .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
         };
 

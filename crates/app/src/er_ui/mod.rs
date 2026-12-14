@@ -18,11 +18,14 @@ use std::rc::Rc;
 
 use db_core::schema::SchemaCache;
 use gpui::{
-    AnyElement, App, Entity, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, Entity, FontWeight, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
 use ui_kit::er_canvas::{ErCanvasAction, ErCanvasElement, ErCanvasState};
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, empty_state};
+use ui_kit::{
+    ButtonVariant, Icon, IconName, PillTone, TextStyleExt, ThemeTokens, button_base,
+    button_compact, divider_v, empty_state, input_shell, pill,
+};
 
 pub use graph_build::{
     ErBuildOptions, ErBuildOutput, ErGraphStats, ErTableRef, build_er_graph, er_node_id,
@@ -322,19 +325,14 @@ pub fn apply_er_filter_change(
     view.rebuild(cache, loaded, canvas);
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn toolbar_label(text: impl Into<SharedString>, tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_xs))
-        .text_color(tokens.text_muted)
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+        .text_color(tokens.ink_muted)
         .child(text.into())
 }
 
-/// Toolbar + ER canvas host (Linear-dark, mouse-first).
+/// Toolbar + ER canvas host.
 ///
 /// `cx` is only read (live zoom % from the canvas entity).
 pub fn render_er_view(
@@ -359,28 +357,14 @@ pub fn render_er_view(
     let badge = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(tokens.spacing_sm))
+        .child(pill("ER", PillTone::Accent, tokens))
         .child(
             div()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(tokens.badge_schema, 0.16))
-                .border_1()
-                .border_color(with_alpha(tokens.badge_schema, 0.40))
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.badge_schema)
-                .child("ER"),
-        )
-        .child(
-            div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_md))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_primary)
+                .text_style(&::tokens::TEXT_TITLE, tokens)
+                .text_color(tokens.ink)
                 .child(SharedString::from(view.schema.clone())),
         );
 
@@ -392,69 +376,71 @@ pub fn render_er_view(
     } else {
         view.table_filter.clone().into()
     };
-    let hover_border = tokens.border_strong;
-    let mut filter_box = div()
+    let mut filter_box = input_shell(filter_focused, tokens)
         .id("er-filter")
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(tokens.spacing_xs))
         .w(px(220.0))
-        .h(px(26.0))
-        .px(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(if filter_focused {
-            tokens.border_focus
-        } else {
-            tokens.border_default
-        })
         .cursor_text()
-        .hover(move |s| s.border_color(hover_border))
         .on_click(make_cb(ErViewAction::FocusFilter))
         .child(
             div()
                 .flex_1()
+                .min_w_0()
                 .overflow_hidden()
                 .whitespace_nowrap()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
+                .text_style(&::tokens::TEXT_BODY, tokens)
                 .text_color(if view.table_filter.is_empty() && !filter_focused {
-                    tokens.text_muted
+                    tokens.ink_faint
                 } else {
-                    tokens.text_primary
+                    tokens.ink
                 })
                 .child(filter_text),
         );
     if !view.table_filter.is_empty() {
-        let hover_fg = tokens.text_primary;
+        let hover_fg = tokens.ink;
         filter_box = filter_box.child(
             div()
                 .id("er-filter-clear")
-                .px(px(4.0))
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(tokens.spacing_xs))
                 .cursor_pointer()
+                .text_color(tokens.ink_muted)
                 .hover(move |s| s.text_color(hover_fg))
                 .on_click(make_cb(ErViewAction::ClearFilter))
-                .child("×"),
+                .child(Icon::new(IconName::Close, tokens.ink_muted).small()),
         );
     }
 
     let toggle = |id: &'static str, label: &'static str, on: bool, action: ErViewAction| {
-        button_base(
-            id,
-            label,
-            if on {
-                ButtonVariant::Primary
-            } else {
-                ButtonVariant::Secondary
-            },
-            tokens,
-        )
-        .on_click(make_cb(action))
+        let hover_bg = tokens.bg_hover;
+        let hover_ink = tokens.ink;
+        let base = div()
+            .id(id)
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(tokens.control_height_compact))
+            .px(px(tokens.spacing_sm))
+            .rounded(px(tokens.radius_sm))
+            .border_1()
+            .text_style(&::tokens::TEXT_SMALL, tokens)
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .child(label)
+            .on_click(make_cb(action));
+        if on {
+            base.bg(tokens.accent_soft)
+                .border_color(tokens.accent)
+                .text_color(tokens.accent)
+        } else {
+            base.bg(tokens.bg_raised)
+                .border_color(tokens.line)
+                .text_color(tokens.ink_muted)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
+        }
     };
 
     let stats = view.stats;
@@ -469,15 +455,17 @@ pub fn render_er_view(
     let toolbar = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(tokens.spacing_sm))
         .w_full()
-        .h(px(tokens.header_height + 6.0))
+        .h(px(tokens.toolbar_height))
         .px(px(tokens.spacing_md))
-        .bg(tokens.bg_sidebar)
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(badge)
+        .child(divider_v(tokens))
         .child(filter_box)
         .child(toggle(
             "er-only-related",
@@ -493,12 +481,13 @@ pub fn render_er_view(
         ))
         .child(div().flex_1())
         .child(toolbar_label(counts, tokens))
+        .child(divider_v(tokens))
         .child(
-            button_base("er-zoom-out", "−", ButtonVariant::Ghost, tokens)
+            button_compact("er-zoom-out", "−", ButtonVariant::Ghost, tokens)
                 .on_click(make_cb(ErViewAction::ZoomOut)),
         )
         .child(
-            button_base(
+            button_compact(
                 "er-zoom-reset",
                 format!("{zoom_percent}%"),
                 ButtonVariant::Ghost,
@@ -508,15 +497,15 @@ pub fn render_er_view(
             .on_click(make_cb(ErViewAction::ZoomReset)),
         )
         .child(
-            button_base("er-zoom-in", "+", ButtonVariant::Ghost, tokens)
+            button_compact("er-zoom-in", "+", ButtonVariant::Ghost, tokens)
                 .on_click(make_cb(ErViewAction::ZoomIn)),
         )
         .child(
-            button_base("er-fit", "Fit", ButtonVariant::Secondary, tokens)
+            button_compact("er-fit", "Fit", ButtonVariant::Secondary, tokens)
                 .on_click(make_cb(ErViewAction::FitToView)),
         )
         .child(
-            button_base(
+            button_compact(
                 "er-relayout",
                 "Auto-layout",
                 ButtonVariant::Secondary,
@@ -561,15 +550,15 @@ pub fn render_er_view(
                         .absolute()
                         .top(px(tokens.spacing_sm))
                         .left(px(tokens.spacing_sm))
-                        .px(px(tokens.spacing_sm))
-                        .py(px(4.0))
-                        .rounded(px(tokens.radius_sm))
-                        .bg(with_alpha(tokens.bg_surface_elevated, 0.95))
+                        .px(px(tokens.spacing_md))
+                        .py(px(tokens.spacing_xs))
+                        .rounded(px(tokens.radius_lg))
+                        .bg(tokens.bg_raised)
                         .border_1()
-                        .border_color(tokens.border_default)
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_secondary)
+                        .border_color(tokens.line)
+                        .shadow(tokens.shadow_overlay.clone())
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child(n.title()),
                 );
             }

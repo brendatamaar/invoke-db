@@ -1,13 +1,16 @@
-//! GPUI rendering of the EXPLAIN viewer (mouse-first, Linear-dark tokens).
+//! GPUI rendering of the EXPLAIN viewer.
 
 use std::rc::Rc;
 
 use db_core::explain::{ExplainMode, WeightBasis, engine_label};
 use gpui::{
     AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px, transparent_black,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, status_pill};
+use ui_kit::{
+    BannerKind, ButtonVariant, ICON_SIZE_SM, Icon, IconName, PillTone, TextStyleExt, ThemeTokens,
+    banner, button_compact, icon_button, pill, segmented_well, tooltip,
+};
 
 use super::state::{
     ExplainViewAction, ExplainViewState, Heat, PlanRowView, fmt_cost, fmt_ms, node_detail_fields,
@@ -28,10 +31,6 @@ const COL_SELF: f32 = 76.0;
 const COL_BAR: f32 = 84.0;
 const DETAIL_WIDTH: f32 = 320.0;
 const RAW_MAX_LINES: usize = 5_000;
-
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
 
 type ActionCb = Rc<dyn Fn(ExplainViewAction, &mut Window, &mut App)>;
 
@@ -66,28 +65,38 @@ pub fn render_explain_view(
         .flex_col()
         .size_full()
         .min_w_0()
-        .bg(tokens.bg_app)
-        .font_family(tokens.font_sans.clone())
+        .bg(tokens.bg_panel)
+        .text_style(&::tokens::TEXT_BODY, tokens)
         .child(render_toolbar(state, tokens, &cb));
 
+    let mut banners = Vec::new();
     if state.mode == ExplainMode::Analyze || state.plan_mode == Some(ExplainMode::Analyze) {
-        root = root.child(banner(
-            "ANALYZE",
-            ANALYZE_WARNING.to_string(),
-            tokens.warning,
-            tokens,
-        ));
+        banners.push(banner(BannerKind::Warning, ANALYZE_WARNING, tokens));
     }
     for w in &state.warnings {
-        root = root.child(banner("CAUTION", w.clone(), tokens.warning, tokens));
+        banners.push(banner(BannerKind::Warning, w.clone(), tokens));
     }
     if let Some(err) = &state.error {
-        root = root.child(banner("ERROR", err.clone(), tokens.danger, tokens));
+        banners.push(banner(BannerKind::Danger, err.clone(), tokens));
     }
     if let Some(plan) = &state.plan {
         for note in &plan.notes {
-            root = root.child(banner("NOTE", note.clone(), tokens.info, tokens));
+            banners.push(banner(BannerKind::Info, note.clone(), tokens));
         }
+    }
+    if !banners.is_empty() {
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap(px(tokens.spacing_xs))
+                .px(px(tokens.spacing_md))
+                .py(px(tokens.spacing_sm))
+                .border_b_1()
+                .border_color(tokens.line)
+                .children(banners),
+        );
     }
 
     let body: AnyElement = if state.is_loading() {
@@ -128,44 +137,52 @@ pub fn render_explain_view(
 
 fn render_toolbar(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb) -> Div {
     let loading = state.is_loading();
-    let mut seg = div()
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(tokens.border_subtle);
+    let hover_bg = tokens.bg_hover;
+    let hover_ink = tokens.ink;
+    let mut seg = segmented_well(tokens);
     for (i, mode) in [ExplainMode::Estimate, ExplainMode::Analyze]
         .into_iter()
         .enumerate()
     {
         let selected = state.mode == mode;
         let enabled = !loading && (mode == ExplainMode::Estimate || state.analyze_available());
-        let variant = if selected {
-            ButtonVariant::Primary
+        let mut btn = div()
+            .id(("explain-mode", i))
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(tokens.control_height_compact))
+            .px(px(tokens.spacing_sm))
+            .rounded(px(tokens.radius_sm))
+            .text_style(&::tokens::TEXT_SMALL, tokens)
+            .child(mode.label());
+        btn = if selected {
+            btn.bg(tokens.bg_raised)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if enabled {
+                    tokens.ink
+                } else {
+                    tokens.ink_faint
+                })
+        } else if enabled {
+            btn.text_color(tokens.ink_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
         } else {
-            ButtonVariant::Ghost
+            btn.text_color(tokens.ink_faint).cursor_default()
         };
-        let mut btn = button_base(("explain-mode", i), mode.label(), variant, tokens).h(px(22.0));
         if enabled {
             btn = btn.on_click(click(cb, ExplainViewAction::SetMode(mode)));
-        } else {
-            btn = btn.text_color(tokens.text_disabled).cursor_default();
         }
         seg = seg.child(btn);
     }
 
-    let mut run = button_base(
+    let mut run = button_compact(
         "explain-run",
         if loading { "Running…" } else { "Run" },
-        if state.mode == ExplainMode::Analyze {
-            ButtonVariant::Danger
-        } else {
-            ButtonVariant::Primary
-        },
+        ButtonVariant::Primary,
         tokens,
     );
     if !loading {
@@ -180,26 +197,12 @@ fn render_toolbar(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb)
         .gap(px(tokens.spacing_sm))
         .min_w_0()
         .overflow_hidden()
-        .child(
-            div()
-                .flex_none()
-                .px(px(6.0))
-                .py(px(2.0))
-                .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(tokens.accent, 0.16))
-                .border_1()
-                .border_color(with_alpha(tokens.accent, 0.40))
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(10.0))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.accent)
-                .child("EXPLAIN"),
-        )
-        .child(status_pill(engine_label(state.engine), tokens.badge_db, tokens).flex_none())
+        .child(pill("EXPLAIN", PillTone::Accent, tokens))
+        .child(pill(engine_label(state.engine), PillTone::Neutral, tokens))
         .child(seg.flex_none())
         .child(run.flex_none());
 
-    // Summary pills.
+    // Summary metrics.
     if let Some(plan) = &state.plan {
         if let Some(ms) = plan.planning_ms {
             left = left.child(summary("planning", fmt_ms(ms), tokens));
@@ -225,17 +228,17 @@ fn render_toolbar(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb)
     if state.plan.is_some() && !state.show_raw {
         right = right
             .child(
-                button_base("explain-expand", "Expand all", ButtonVariant::Ghost, tokens)
+                button_compact("explain-expand", "Expand all", ButtonVariant::Ghost, tokens)
                     .on_click(click(cb, ExplainViewAction::ExpandAll)),
             )
             .child(
-                button_base("explain-collapse", "Collapse", ButtonVariant::Ghost, tokens)
+                button_compact("explain-collapse", "Collapse", ButtonVariant::Ghost, tokens)
                     .on_click(click(cb, ExplainViewAction::CollapseAll)),
             );
     }
     if state.raw.is_some() {
         right = right.child(
-            button_base(
+            button_compact(
                 "explain-raw",
                 if state.show_raw { "Plan" } else { "Raw" },
                 ButtonVariant::Secondary,
@@ -245,22 +248,24 @@ fn render_toolbar(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb)
         );
     }
     right = right.child(
-        button_base("explain-close", "✕", ButtonVariant::Ghost, tokens)
+        icon_button("explain-close", IconName::Close, ButtonVariant::Ghost, tokens)
+            .tooltip(tooltip("Close plan"))
             .on_click(click(cb, ExplainViewAction::Close)),
     );
 
     div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_between()
         .w_full()
-        .h(px(tokens.header_height + 4.0))
+        .h(px(tokens.toolbar_height))
         .px(px(tokens.spacing_md))
         .gap(px(tokens.spacing_sm))
-        .bg(tokens.bg_surface)
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(left)
         .child(right)
 }
@@ -269,52 +274,20 @@ fn summary(label: &str, value: String, tokens: &ThemeTokens) -> Div {
     div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
-        .gap(px(4.0))
-        .text_size(px(tokens.text_xs))
+        .gap(px(tokens.spacing_xs))
         .child(
             div()
-                .text_color(tokens.text_muted)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child(SharedString::from(label.to_string())),
         )
         .child(
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_color(tokens.text_secondary)
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink)
                 .child(value),
-        )
-}
-
-fn banner(tag: &'static str, text: String, tone: Hsla, tokens: &ThemeTokens) -> Div {
-    div()
-        .flex()
-        .flex_row()
-        .items_start()
-        .gap(px(tokens.spacing_sm))
-        .mx(px(tokens.spacing_md))
-        .mt(px(tokens.spacing_sm))
-        .px(px(tokens.spacing_sm + 2.0))
-        .py(px(6.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(with_alpha(tone, 0.10))
-        .border_1()
-        .border_color(with_alpha(tone, 0.35))
-        .child(
-            div()
-                .flex_none()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(10.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(tone)
-                .child(tag),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_primary)
-                .child(text),
         )
 }
 
@@ -324,9 +297,9 @@ fn centered(text: &'static str, tokens: &ThemeTokens) -> AnyElement {
         .items_center()
         .justify_center()
         .size_full()
-        .p(px(tokens.spacing_lg))
-        .text_size(px(tokens.text_sm))
-        .text_color(tokens.text_muted)
+        .p(px(tokens.spacing_2xl))
+        .text_style(&::tokens::TEXT_BODY, tokens)
+        .text_color(tokens.ink_muted)
         .child(text)
         .into_any_element()
 }
@@ -338,11 +311,10 @@ fn render_raw(raw: &str, tokens: &ThemeTokens) -> AnyElement {
         .flex_col()
         .size_full()
         .overflow_y_scroll()
-        .p(px(tokens.spacing_md))
-        .bg(tokens.bg_input)
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_xs))
-        .text_color(tokens.text_secondary);
+        .p(px(tokens.spacing_lg))
+        .bg(tokens.bg_app)
+        .text_style(&::tokens::TEXT_CODE, tokens)
+        .text_color(tokens.ink);
     let total = raw.lines().count();
     for line in raw.lines().take(RAW_MAX_LINES) {
         // Keep indentation visible (leading spaces collapse otherwise).
@@ -351,14 +323,14 @@ fn render_raw(raw: &str, tokens: &ThemeTokens) -> AnyElement {
             div()
                 .flex()
                 .flex_row()
-                .child(div().flex_none().w(px(indent as f32 * 6.5)))
+                .child(div().flex_none().w(px(indent as f32 * 7.5)))
                 .child(line.trim_start().to_string()),
         );
     }
     if total > RAW_MAX_LINES {
         col = col.child(
             div()
-                .text_color(tokens.text_muted)
+                .text_color(tokens.ink_faint)
                 .child(format!("… {} more lines", total - RAW_MAX_LINES)),
         );
     }
@@ -371,9 +343,8 @@ fn header_cell(label: &'static str, width: f32, tokens: &ThemeTokens) -> Div {
         .w(px(width))
         .flex()
         .justify_end()
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(tokens.text_muted)
+        .text_style(&::tokens::TEXT_LABEL, tokens)
+        .text_color(tokens.ink_muted)
         .child(label)
 }
 
@@ -383,8 +354,7 @@ fn num_cell(text: Option<String>, width: f32, color: Hsla, tokens: &ThemeTokens)
         .w(px(width))
         .flex()
         .justify_end()
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_xs))
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
         .text_color(color)
         .child(text.unwrap_or_else(|| "—".into()))
 }
@@ -408,20 +378,20 @@ fn render_tree(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb) ->
     let mut header = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(tokens.spacing_sm))
-        .h(px(26.0))
+        .h(px(tokens.row_height))
         .px(px(tokens.spacing_md))
-        .bg(tokens.bg_sidebar)
+        .bg(tokens.bg_raised)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(tokens.text_xs))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(tokens.text_muted)
+                .text_style(&::tokens::TEXT_LABEL, tokens)
+                .text_color(tokens.ink_muted)
                 .child("OPERATION"),
         );
     if cols.cost {
@@ -454,6 +424,7 @@ fn render_tree(state: &ExplainViewState, tokens: &ThemeTokens, cb: &ActionCb) ->
         .flex_col()
         .flex_1()
         .min_h_0()
+        .bg(tokens.bg_panel)
         .overflow_y_scroll();
     for row in state.rows() {
         let selected = state.selected == Some(row.id);
@@ -480,34 +451,43 @@ fn render_row(
 ) -> AnyElement {
     let hover_bg = tokens.bg_hover;
     let chevron: AnyElement = if row.has_children {
-        let hover_fg = tokens.text_primary;
         div()
             .id(("explain-chevron", row.id))
             .flex_none()
-            .w(px(14.0))
+            .size(px(16.0))
             .flex()
+            .items_center()
             .justify_center()
-            .text_size(px(10.0))
-            .text_color(tokens.text_muted)
+            .rounded(px(tokens.radius_sm))
             .cursor_pointer()
-            .hover(move |s| s.text_color(hover_fg))
-            .child(if row.collapsed { "▸" } else { "▾" })
+            .hover(move |s| s.bg(hover_bg))
+            .child(
+                Icon::new(
+                    if row.collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
+                    },
+                    tokens.ink_muted,
+                )
+                .size(ICON_SIZE_SM),
+            )
             .on_click(click(cb, ExplainViewAction::ToggleNode(row.id)))
             .into_any_element()
     } else {
-        div().flex_none().w(px(14.0)).into_any_element()
+        div().flex_none().w(px(16.0)).into_any_element()
     };
 
     let op_color = if row.never_executed {
-        tokens.text_disabled
+        tokens.ink_faint
     } else {
-        tokens.text_primary
+        tokens.ink
     };
     let mut label = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
+        .gap(px(tokens.spacing_xs + 2.0))
         .flex_1()
         .min_w_0()
         .overflow_hidden()
@@ -516,9 +496,9 @@ fn render_row(
         .child(
             div()
                 .flex_none()
-                .text_size(px(tokens.text_sm))
+                .text_style(&::tokens::TEXT_BODY, tokens)
                 .font_weight(if row.is_hottest {
-                    FontWeight::BOLD
+                    FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
                 })
@@ -530,31 +510,31 @@ fn render_row(
             div()
                 .min_w_0()
                 .truncate()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child(t.clone()),
         );
     }
     if row.is_hottest {
-        label = label.child(status_pill("hottest", tokens.danger, tokens).flex_none());
+        label = label.child(pill("hottest", PillTone::Danger, tokens));
     }
 
     let mut line = div()
         .id(("explain-row", row.id))
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(tokens.spacing_sm))
-        .h(px(tokens.row_height + 2.0))
+        .h(px(tokens.row_height))
         .px(px(tokens.spacing_md))
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .cursor_pointer()
         .bg(if selected {
-            tokens.bg_selected
+            tokens.bg_raised
         } else {
-            transparent_black()
+            tokens.bg_panel
         })
         .on_click(click(cb, ExplainViewAction::SelectNode(row.id)))
         .child(label);
@@ -567,13 +547,13 @@ fn render_row(
             .child(num_cell(
                 row.cost.clone(),
                 COL_COST,
-                tokens.text_secondary,
+                tokens.ink_muted,
                 tokens,
             ))
             .child(num_cell(
                 row.est_rows.clone(),
                 COL_ROWS,
-                tokens.text_secondary,
+                tokens.ink_muted,
                 tokens,
             ));
     }
@@ -586,44 +566,31 @@ fn render_row(
             .flex_row()
             .items_center()
             .justify_end()
-            .gap(px(4.0));
+            .gap(px(tokens.spacing_xs));
         if let Some(mis) = &row.misestimate {
-            actual = actual.child(
-                div()
-                    .flex_none()
-                    .px(px(4.0))
-                    .rounded(px(3.0))
-                    .bg(with_alpha(tokens.warning, 0.16))
-                    .border_1()
-                    .border_color(with_alpha(tokens.warning, 0.40))
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(10.0))
-                    .text_color(tokens.warning)
-                    .child(mis.clone()),
-            );
+            actual = actual.child(pill(mis.clone(), PillTone::Warning, tokens));
         }
         actual = actual.child(
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_xs))
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
                 .text_color(if row.never_executed {
-                    tokens.text_disabled
+                    tokens.ink_faint
                 } else {
-                    tokens.text_primary
+                    tokens.ink
                 })
                 .child(row.actual_rows.clone().unwrap_or_else(|| "—".into())),
         );
         line = line.child(actual).child(num_cell(
             row.loops.clone(),
             COL_LOOPS,
-            tokens.text_secondary,
+            tokens.ink_muted,
             tokens,
         ));
     }
     if cols.bar {
         let color = heat_color(row.heat, tokens);
         let self_color = if row.heat == Heat::Cool {
-            tokens.text_secondary
+            tokens.ink_muted
         } else {
             color
         };
@@ -641,15 +608,15 @@ fn render_row(
                     .w(px(COL_BAR))
                     .h(px(8.0))
                     .p(px(1.0))
-                    .rounded(px(2.0))
-                    .bg(tokens.bg_input)
+                    .rounded(px(tokens.radius_sm))
+                    .bg(tokens.bg_app)
                     .border_1()
-                    .border_color(tokens.border_subtle)
+                    .border_color(tokens.line)
                     .child(
                         div()
                             .h_full()
                             .w(px(fill.max(if row.weight > 0.0 { 1.0 } else { 0.0 })))
-                            .rounded(px(1.0))
+                            .rounded(px(2.0))
                             .bg(color),
                     ),
             );
@@ -667,17 +634,17 @@ fn render_detail(state: &ExplainViewState, tokens: &ThemeTokens) -> AnyElement {
         .h_full()
         .overflow_y_scroll()
         .gap(px(tokens.spacing_sm))
-        .p(px(tokens.spacing_md))
-        .bg(tokens.bg_sidebar)
+        .p(px(tokens.spacing_lg))
+        .bg(tokens.bg_panel)
         .border_l_1()
-        .border_color(tokens.border_subtle);
+        .border_color(tokens.line);
 
     let (Some(plan), Some(id)) = (state.plan.as_ref(), state.selected) else {
         return panel
             .child(
                 div()
-                    .text_size(px(tokens.text_xs))
-                    .text_color(tokens.text_muted)
+                    .text_style(&::tokens::TEXT_SMALL, tokens)
+                    .text_color(tokens.ink_muted)
                     .child("Select a node to see its details."),
             )
             .into_any_element();
@@ -688,12 +655,11 @@ fn render_detail(state: &ExplainViewState, tokens: &ThemeTokens) -> AnyElement {
 
     panel = panel.child(
         div()
-            .text_size(px(tokens.text_md))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(tokens.text_primary)
+            .text_style(&::tokens::TEXT_TITLE, tokens)
+            .text_color(tokens.ink)
             .child(node.label()),
     );
-    let mut grid = div().flex().flex_col().gap(px(3.0));
+    let mut grid = div().flex().flex_col().gap(px(tokens.spacing_xs));
     for (k, v) in node_detail_fields(plan, &state.metrics, id) {
         grid = grid.child(kv_row(k, v, tokens));
     }
@@ -704,20 +670,19 @@ fn render_detail(state: &ExplainViewState, tokens: &ThemeTokens) -> AnyElement {
             .flex()
             .flex_col()
             .p(px(tokens.spacing_sm))
-            .rounded(px(tokens.radius_sm))
-            .bg(tokens.bg_input)
+            .rounded(px(tokens.radius_md))
+            .bg(tokens.bg_app)
             .border_1()
-            .border_color(tokens.border_subtle)
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(tokens.text_xs))
-            .text_color(tokens.text_secondary);
+            .border_color(tokens.line)
+            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+            .text_color(tokens.ink);
         for line in detail.lines() {
             block = block.child(line.to_string());
         }
         panel = panel.child(section_label("DETAIL", tokens)).child(block);
     }
     if !node.extra.is_empty() {
-        let mut extra = div().flex().flex_col().gap(px(3.0));
+        let mut extra = div().flex().flex_col().gap(px(tokens.spacing_xs));
         for (k, v) in &node.extra {
             extra = extra.child(kv_row(k.clone(), v.clone(), tokens));
         }
@@ -731,9 +696,8 @@ fn render_detail(state: &ExplainViewState, tokens: &ThemeTokens) -> AnyElement {
 fn section_label(text: &'static str, tokens: &ThemeTokens) -> Div {
     div()
         .mt(px(tokens.spacing_xs))
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(tokens.text_muted)
+        .text_style(&::tokens::TEXT_LABEL, tokens)
+        .text_color(tokens.ink_muted)
         .child(text)
 }
 
@@ -742,20 +706,20 @@ fn kv_row(k: String, v: String, tokens: &ThemeTokens) -> Div {
         .flex()
         .flex_row()
         .gap(px(tokens.spacing_sm))
-        .text_size(px(tokens.text_xs))
         .child(
             div()
                 .flex_none()
                 .w(px(116.0))
-                .text_color(tokens.text_muted)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child(k),
         )
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .font_family(tokens.font_mono.clone())
-                .text_color(tokens.text_primary)
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink)
                 .child(v),
         )
 }

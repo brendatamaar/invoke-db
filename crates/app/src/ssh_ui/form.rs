@@ -12,11 +12,14 @@ use std::rc::Rc;
 
 use db_transport::ssh::{SshAgentProvider, SshAuthMethod, SshHop, SshTunnelConfig};
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde::{Deserialize, Serialize};
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, status_pill};
+use ui_kit::{
+    ButtonVariant, Icon, IconName, PillTone, TextStyleExt, ThemeTokens, button_base,
+    button_compact, input_shell, pill, segmented_well, status_pill,
+};
 
 use super::secrets::SshSecretPolicy;
 
@@ -588,10 +591,6 @@ impl SshProfileFormState {
 // Render
 // =============================================================================
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 type ActionCb = Rc<dyn Fn(SshFormAction, &mut Window, &mut App)>;
 
 fn click(
@@ -604,9 +603,8 @@ fn click(
 
 fn caption(text: impl Into<gpui::SharedString>, tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .text_color(tokens.text_secondary)
+        .text_style(&::tokens::TEXT_SMALL, tokens)
+        .text_color(tokens.ink_muted)
         .child(text.into())
 }
 
@@ -628,15 +626,8 @@ fn render_text_field(
         value.to_string()
     };
     if is_focused {
-        display.push('|');
+        display.push('▏');
     }
-    let border = if error.is_some() {
-        tokens.danger
-    } else if is_focused {
-        tokens.border_focus
-    } else {
-        tokens.border_default
-    };
     let focus_cb = Rc::clone(cb);
     let id_base = match field.field {
         SshHopField::Host => "ssh-host",
@@ -645,43 +636,49 @@ fn render_text_field(
         SshHopField::KeyPath => "ssh-key",
     };
 
-    let mut col = div()
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(caption(label, tokens))
+    let mut shell = input_shell(is_focused, tokens)
+        .id((id_base, field.hop))
+        .w_full()
+        .min_w_0()
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
+            focus_cb(SshFormAction::Focus(field), window, cx)
+        })
         .child(
             div()
-                .id((id_base, field.hop))
-                .w_full()
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(tokens.radius_sm))
-                .bg(tokens.bg_input)
-                .border_1()
-                .border_color(border)
-                .font_family(if field.field == SshHopField::KeyPath {
-                    tokens.font_mono.clone()
-                } else {
-                    tokens.font_sans.clone()
-                })
-                .text_size(px(tokens.text_sm))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(
+                    if field.field == SshHopField::KeyPath {
+                        &::tokens::TEXT_CODE_SMALL
+                    } else {
+                        &::tokens::TEXT_BODY
+                    },
+                    tokens,
+                )
                 .text_color(if value.is_empty() {
-                    tokens.text_muted
+                    tokens.ink_faint
                 } else {
-                    tokens.text_primary
-                })
-                .cursor_text()
-                .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
-                    focus_cb(SshFormAction::Focus(field), window, cx)
+                    tokens.ink
                 })
                 .child(display),
         );
+    if error.is_some() {
+        shell = shell.border_color(tokens.danger);
+    }
+
+    let mut col = div()
+        .flex()
+        .flex_col()
+        .gap(px(tokens.spacing_xs))
+        .child(caption(label, tokens))
+        .child(shell);
     if let Some(msg) = error {
         col = col.child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
+                .text_style(&::tokens::TEXT_SMALL, tokens)
                 .text_color(tokens.danger)
                 .child(msg.to_string()),
         );
@@ -696,19 +693,11 @@ fn render_auth_selector(
     cb: &ActionCb,
 ) -> gpui::Div {
     let selected = state.hops[hop_index].auth;
-    let mut row = div()
-        .flex()
-        .flex_row()
-        .w_full()
-        .gap(px(2.0))
-        .p(px(2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(tokens.border_subtle);
+    let mut row = segmented_well(tokens).w_full();
     for (k, kind) in SshAuthKind::ALL.into_iter().enumerate() {
         let is_sel = kind == selected;
         let hover_bg = tokens.bg_hover;
+        let hover_ink = tokens.ink;
         let mut seg = div()
             .id(("ssh-auth", hop_index * 8 + k))
             .flex_1()
@@ -716,32 +705,28 @@ fn render_auth_selector(
             .flex_row()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
-            .h(px(24.0))
-            .rounded(px(tokens.radius_sm - 1.0))
-            .border_1()
-            .font_family(tokens.font_sans.clone())
-            .text_size(px(tokens.text_sm))
+            .gap(px(tokens.spacing_xs + 2.0))
+            .h(px(tokens.control_height_compact))
+            .rounded(px(tokens.radius_sm))
+            .text_style(&::tokens::TEXT_SMALL, tokens)
             .cursor_pointer()
             .child(kind.label())
             .on_click(click(cb, SshFormAction::SetAuth(hop_index, kind)));
         if kind == SshAuthKind::Agent {
             let dot = if state.agent.available {
-                tokens.success
+                tokens.add_ink
             } else {
-                tokens.text_disabled
+                tokens.ink_faint
             };
-            seg = seg.child(div().w(px(6.0)).h(px(6.0)).rounded(px(3.0)).bg(dot));
+            seg = seg.child(div().size(px(6.0)).rounded_full().bg(dot));
         }
         seg = if is_sel {
-            seg.bg(tokens.bg_selected)
-                .border_color(with_alpha(tokens.accent, 0.55))
-                .text_color(tokens.text_primary)
-                .font_weight(FontWeight::SEMIBOLD)
+            seg.bg(tokens.bg_raised)
+                .text_color(tokens.ink)
+                .font_weight(FontWeight::MEDIUM)
         } else {
-            seg.border_color(gpui::transparent_black())
-                .text_color(tokens.text_secondary)
-                .hover(move |s| s.bg(hover_bg))
+            seg.text_color(tokens.ink_muted)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
         };
         row = row.child(seg);
     }
@@ -758,22 +743,26 @@ fn render_hop(
     let hop = &state.hops[i];
     let n = state.hops.len();
 
-    let mut controls = div().flex().flex_row().items_center().gap(px(2.0));
+    let mut controls = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens.spacing_xs));
     if i > 0 {
         controls = controls.child(
-            button_base(("ssh-hop-up", i), "↑", ButtonVariant::Ghost, tokens)
+            button_compact(("ssh-hop-up", i), "↑", ButtonVariant::Ghost, tokens)
                 .on_click(click(cb, SshFormAction::MoveHopUp(i))),
         );
     }
     if i + 1 < n {
         controls = controls.child(
-            button_base(("ssh-hop-down", i), "↓", ButtonVariant::Ghost, tokens)
+            button_compact(("ssh-hop-down", i), "↓", ButtonVariant::Ghost, tokens)
                 .on_click(click(cb, SshFormAction::MoveHopDown(i))),
         );
     }
     if n > 1 {
         controls = controls.child(
-            button_base(
+            button_compact(
                 ("ssh-hop-remove", i),
                 "Remove",
                 ButtonVariant::Ghost,
@@ -794,18 +783,7 @@ fn render_hop(
                 .flex_row()
                 .items_center()
                 .gap(px(tokens.spacing_sm))
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(1.0))
-                        .rounded(px(3.0))
-                        .bg(with_alpha(tokens.accent, 0.16))
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.accent)
-                        .child(format!("HOP {}", i + 1)),
-                )
+                .child(pill(format!("Hop {}", i + 1), PillTone::Accent, tokens))
                 .child(caption(state.hop_role(i), tokens)),
         )
         .child(controls);
@@ -823,7 +801,7 @@ fn render_hop(
             tokens,
             cb,
         )))
-        .child(div().w(px(80.0)).child(render_text_field(
+        .child(div().w(px(84.0)).child(render_text_field(
             state,
             SshField::new(i, SshHopField::Port),
             "Port",
@@ -837,11 +815,11 @@ fn render_hop(
         .flex()
         .flex_col()
         .gap(px(tokens.spacing_sm))
-        .p(px(tokens.spacing_sm + 2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
+        .p(px(tokens.spacing_md))
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_app)
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(header)
         .child(host_row)
         .child(render_text_field(
@@ -857,7 +835,7 @@ fn render_hop(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(tokens.spacing_xs))
                 .child(caption("Authentication", tokens))
                 .child(render_auth_selector(state, i, tokens, cb)),
         );
@@ -876,7 +854,7 @@ fn render_hop(
         }
         SshAuthKind::Agent => {
             let (text, color) = if state.agent.available {
-                (format!("{} detected", state.agent.label), tokens.success)
+                (format!("{} detected", state.agent.label), tokens.add_ink)
             } else {
                 (format!("{} not running", state.agent.label), tokens.warning)
             };
@@ -899,21 +877,21 @@ fn render_hop(
                 .flex_row()
                 .items_center()
                 .justify_between()
+                .h(px(tokens.row_height))
                 .px(px(tokens.spacing_sm))
-                .py(px(4.0))
-                .rounded(px(tokens.radius_sm))
+                .rounded(px(tokens.radius_md))
+                .bg(tokens.bg_panel)
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(tokens.line)
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(click(cb, SshFormAction::ToggleSecretPolicy(i)))
                 .child(caption(secret_name, tokens))
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text_primary)
+                        .text_color(tokens.ink)
                         .child(hop.secret_policy.label()),
                 ),
         );
@@ -933,29 +911,27 @@ pub fn render_ssh_profile_form(
     let cb: ActionCb = Rc::new(on_action);
     let hover_bg = tokens.bg_hover;
 
-    let check_box = div()
+    let mut check_box = div()
         .flex()
         .flex_none()
         .items_center()
         .justify_center()
-        .w(px(16.0))
-        .h(px(16.0))
-        .rounded(px(3.0))
+        .size(px(16.0))
+        .rounded(px(tokens.radius_sm))
         .border_1()
         .bg(if state.enabled {
             tokens.accent
         } else {
-            tokens.bg_surface_elevated
+            tokens.bg_input
         })
         .border_color(if state.enabled {
-            tokens.accent_hover
+            tokens.accent
         } else {
-            tokens.border_strong
-        })
-        .text_size(px(10.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(tokens.text_primary)
-        .child(if state.enabled { "✓" } else { "" });
+            tokens.line_control
+        });
+    if state.enabled {
+        check_box = check_box.child(Icon::new(IconName::Check, tokens.on_accent).size(12.0));
+    }
 
     let toggle = div()
         .id("ssh-enable-toggle")
@@ -963,9 +939,11 @@ pub fn render_ssh_profile_form(
         .flex_row()
         .items_center()
         .gap(px(tokens.spacing_sm))
-        .px(px(tokens.spacing_sm))
-        .py(px(6.0))
-        .rounded(px(tokens.radius_sm))
+        .px(px(tokens.spacing_md))
+        .py(px(tokens.spacing_sm))
+        .rounded(px(tokens.radius_md))
+        .border_1()
+        .border_color(tokens.line)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(click(&cb, SshFormAction::ToggleEnabled))
@@ -976,10 +954,8 @@ pub fn render_ssh_profile_form(
                 .flex_col()
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_sm))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text_primary)
+                        .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                        .text_color(tokens.ink)
                         .child("Connect through SSH tunnel"),
                 )
                 .child(caption(

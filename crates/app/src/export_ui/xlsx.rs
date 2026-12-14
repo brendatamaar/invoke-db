@@ -13,10 +13,10 @@ use db_core::export::xlsx::{
     validate_sheet_name,
 };
 use gpui::{
-    AnyElement, App, Div, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
-    Stateful, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, Div, InteractiveElement, IntoElement, ParentElement, SharedString, Stateful,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::ThemeTokens;
+use ui_kit::{Icon, IconName, TextStyleExt, ThemeTokens, input_shell};
 
 /// Fallback sheet name used by the exporter when neither a sheet name nor a table name
 /// is available (rollover continues with `Sheet2`, `Sheet3`, …).
@@ -148,10 +148,8 @@ impl XlsxDialogState {
 
 fn section_label(text: &'static str, tokens: &ThemeTokens) -> Div {
     div()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(tokens.text_muted)
+        .text_style(&::tokens::TEXT_LABEL, tokens)
+        .text_color(tokens.ink_muted)
         .child(text)
 }
 
@@ -163,32 +161,29 @@ fn toggle_row(
     enabled: bool,
     tokens: &ThemeTokens,
 ) -> Stateful<Div> {
-    let (fill, border) = match (checked, enabled) {
-        (true, true) => (tokens.accent, tokens.accent_hover),
-        (true, false) => (tokens.text_disabled, tokens.border_subtle),
-        (false, _) => (tokens.bg_input, tokens.border_default),
+    let (fill, border, check_color) = match (checked, enabled) {
+        (true, true) => (tokens.accent, tokens.accent, tokens.on_accent),
+        (true, false) => (tokens.bg_raised, tokens.line, tokens.ink_faint),
+        (false, _) => (tokens.bg_input, tokens.line_control, tokens.ink_faint),
     };
     let label_color = if enabled {
-        tokens.text_primary
+        tokens.ink
     } else {
-        tokens.text_disabled
+        tokens.ink_faint
     };
-    let check_box = div()
+    let mut check_box = div()
         .flex()
         .items_center()
         .justify_center()
         .flex_none()
-        .w(px(16.0))
-        .h(px(16.0))
-        .rounded(px(3.0))
+        .size(px(16.0))
+        .rounded(px(tokens.radius_sm))
         .border_1()
         .bg(fill)
-        .border_color(border)
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(10.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(tokens.text_primary)
-        .child(if checked { "✓" } else { "" });
+        .border_color(border);
+    if checked {
+        check_box = check_box.child(Icon::new(IconName::Check, check_color).size(12.0));
+    }
 
     div()
         .id(id)
@@ -197,31 +192,27 @@ fn toggle_row(
         .items_center()
         .gap(px(tokens.spacing_sm))
         .w_full()
-        .px(px(tokens.spacing_sm + 2.0))
-        .py(px(tokens.spacing_xs + 2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
+        .px(px(tokens.spacing_md))
+        .py(px(tokens.spacing_sm))
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_panel)
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(check_box)
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_sm))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
                         .text_color(label_color)
                         .child(label),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child(hint),
                 ),
         )
@@ -247,49 +238,42 @@ pub fn render_xlsx_options(
     let error = state.sheet_name_error();
 
     // Sheet name field
-    let border = if error.is_some() {
-        tokens.danger
-    } else if sheet_name_focused {
-        tokens.border_focus
-    } else {
-        tokens.border_default
-    };
     let field_text = if state.sheet_name.is_empty() {
         div()
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(tokens.text_sm))
-            .text_color(tokens.text_muted)
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+            .text_color(tokens.ink_faint)
             .child(SharedString::from(state.effective_sheet_name(table_name)))
     } else {
         div()
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(tokens.text_sm))
-            .text_color(tokens.text_primary)
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+            .text_color(tokens.ink)
             .child(SharedString::from(state.sheet_name.clone()))
     };
     let counter = div()
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_xs))
-        .text_color(tokens.text_muted)
+        .flex_none()
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+        .text_color(tokens.ink_faint)
         .child(format!(
             "{}/{EXCEL_MAX_SHEET_NAME_CHARS}",
             state.sheet_name.chars().count()
         ));
-    let mut field = div()
+    let mut field = input_shell(sheet_name_focused, tokens)
         .id("xlsx-sheet-name-input")
-        .flex()
-        .flex_row()
-        .items_center()
         .justify_between()
         .w_full()
-        .h(px(32.0))
-        .px(px(tokens.spacing_sm + 2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(border)
+        .min_w_0()
+        .overflow_hidden()
         .child(field_text)
         .child(counter);
+    if error.is_some() {
+        field = field.border_color(tokens.danger);
+    }
     if !exporting {
         field = field
             .cursor_text()
@@ -305,8 +289,7 @@ pub fn render_xlsx_options(
     if let Some(err) = error {
         sheet_group = sheet_group.child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
+                .text_style(&::tokens::TEXT_SMALL, tokens)
                 .text_color(tokens.danger)
                 .child(SharedString::from(err.to_string())),
         );
@@ -372,13 +355,14 @@ pub fn render_xlsx_options(
         )
         .child(
             div()
-                .px(px(tokens.spacing_sm + 2.0))
+                .px(px(tokens.spacing_md))
                 .py(px(tokens.spacing_xs))
-                .rounded(px(tokens.radius_sm))
-                .bg(hsla(0.0, 0.0, 1.0, 0.03))
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
+                .rounded(px(tokens.radius_md))
+                .bg(tokens.bg_raised)
+                .border_1()
+                .border_color(tokens.line)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child(
                     "Over 1,048,575 rows continue on Sheet2, Sheet3… · NULL → empty cell · \
                      cells over 32,767 chars are truncated",

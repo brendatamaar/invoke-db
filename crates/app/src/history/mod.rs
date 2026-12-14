@@ -7,10 +7,13 @@ pub mod store;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, empty_state, panel_header, status_pill};
+use ui_kit::{
+    ButtonVariant, IconName, PillTone, TextStyleExt, ThemeTokens, button_quiet_danger, empty_state,
+    icon_button, input_shell, panel_header, pill, tooltip,
+};
 
 pub use close_guard::{
     CloseTabOutcome, CloseTabPromptState, cancel_close_prompt, confirm_close_with_commit,
@@ -23,10 +26,6 @@ pub use store::{
 
 const MAX_SQL_PREVIEW_CHARS: usize = 140;
 const MAX_ERROR_PREVIEW_CHARS: usize = 120;
-
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
 
 /// Collapse newlines/runs of whitespace into a clean single-line preview truncated at `max_chars`.
 fn compact_preview(text: &str, max_chars: usize) -> String {
@@ -107,57 +106,50 @@ pub fn render_history_panel(
 
     if profile_id.is_some() && total_for_profile > 0 {
         header_actions = header_actions.child(
-            button_base(
-                "btn-history-clear",
-                "Clear",
-                ButtonVariant::Danger,
-                tokens,
-            )
-            .on_click(move |_ev, window, cx| on_clear(window, cx)),
+            button_quiet_danger("btn-history-clear", IconName::Trash, "Clear", tokens)
+                .on_click(move |_ev, window, cx| on_clear(window, cx)),
         );
     }
 
     header_actions = header_actions.child(
-        button_base("btn-history-close", "Close", ButtonVariant::Ghost, tokens)
-            .on_click(move |_ev, window, cx| on_close(window, cx)),
+        icon_button(
+            "btn-history-close",
+            IconName::Close,
+            ButtonVariant::Ghost,
+            tokens,
+        )
+        .tooltip(tooltip("Close"))
+        .on_click(move |_ev, window, cx| on_close(window, cx)),
     );
 
     let header = panel_header("Query History", subtitle, tokens).child(header_actions);
 
-    let search_border = if search_focused {
-        tokens.border_focus
-    } else {
-        tokens.border_default
-    };
     let search_text = if search_query.is_empty() {
         SharedString::from("Search SQL or errors…")
     } else {
         SharedString::from(search_query.to_string())
     };
     let search_text_color = if search_query.is_empty() {
-        tokens.text_muted
+        tokens.ink_faint
     } else {
-        tokens.text_primary
+        tokens.ink
     };
 
-    let search_box = div()
+    let search_box = input_shell(search_focused, tokens)
         .id("history-search-input")
-        .flex()
-        .flex_row()
-        .items_center()
         .flex_1()
         .min_w_0()
-        .h(px(28.0))
-        .px(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(search_border)
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_xs))
-        .text_color(search_text_color)
+        .overflow_hidden()
         .cursor_text()
-        .child(search_text)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(search_text_color)
+                .child(search_text),
+        )
         .on_click(move |_ev, window, cx| on_focus_search(window, cx));
 
     let params_toggle_label = if save_params_enabled {
@@ -165,58 +157,53 @@ pub fn render_history_panel(
     } else {
         "Save Params: OFF"
     };
-    let params_toggle_color = if save_params_enabled {
-        tokens.warning
-    } else {
-        tokens.text_muted
-    };
 
     let params_toggle: AnyElement = if profile_id.is_some() {
         let hover_bg = tokens.bg_hover;
-        div()
+        let hover_ink = tokens.ink;
+        let base = div()
             .id("btn-history-toggle-save-params")
             .flex()
             .flex_row()
+            .flex_none()
             .items_center()
             .gap(px(tokens.spacing_xs))
-            .h(px(28.0))
+            .h(px(tokens.control_height))
             .px(px(tokens.spacing_sm))
-            .rounded(px(tokens.radius_sm))
-            .bg(if save_params_enabled {
-                with_alpha(tokens.warning, 0.14)
-            } else {
-                tokens.bg_surface_elevated
-            })
+            .rounded(px(tokens.radius_md))
             .border_1()
-            .border_color(if save_params_enabled {
-                with_alpha(tokens.warning, 0.40)
-            } else {
-                tokens.border_default
-            })
-            .font_family(tokens.font_sans.clone())
-            .text_size(px(tokens.text_xs))
+            .text_style(&::tokens::TEXT_SMALL, tokens)
             .font_weight(FontWeight::MEDIUM)
-            .text_color(params_toggle_color)
             .cursor_pointer()
-            .hover(move |s| s.bg(hover_bg))
             .child(params_toggle_label)
-            .on_click(move |_ev, window, cx| on_toggle_save_params(window, cx))
-            .into_any_element()
+            .on_click(move |_ev, window, cx| on_toggle_save_params(window, cx));
+        if save_params_enabled {
+            base.bg(tokens.warning_soft)
+                .border_color(tokens.warning)
+                .text_color(tokens.warning)
+                .into_any_element()
+        } else {
+            base.bg(tokens.bg_raised)
+                .border_color(tokens.line)
+                .text_color(tokens.ink_muted)
+                .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
+                .into_any_element()
+        }
     } else {
         div()
             .id("btn-history-toggle-save-params-disabled")
             .flex()
             .flex_row()
+            .flex_none()
             .items_center()
-            .h(px(28.0))
+            .h(px(tokens.control_height))
             .px(px(tokens.spacing_sm))
-            .rounded(px(tokens.radius_sm))
-            .bg(tokens.bg_surface)
+            .rounded(px(tokens.radius_md))
+            .bg(tokens.bg_raised)
             .border_1()
-            .border_color(tokens.border_subtle)
-            .font_family(tokens.font_sans.clone())
-            .text_size(px(tokens.text_xs))
-            .text_color(tokens.text_disabled)
+            .border_color(tokens.line)
+            .text_style(&::tokens::TEXT_SMALL, tokens)
+            .text_color(tokens.ink_faint)
             .child("Save Params: OFF")
             .into_any_element()
     };
@@ -224,14 +211,15 @@ pub fn render_history_panel(
     let controls_bar = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(tokens.spacing_sm))
         .w_full()
         .px(px(tokens.spacing_md))
         .py(px(tokens.spacing_sm))
-        .bg(tokens.bg_sidebar)
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(search_box)
         .child(params_toggle);
 
@@ -266,8 +254,6 @@ pub fn render_history_panel(
             .flex_col()
             .flex_1()
             .min_h_0()
-            .gap(px(tokens.spacing_xs))
-            .p(px(tokens.spacing_sm))
             .overflow_y_scroll();
 
         for entry in matches {
@@ -275,33 +261,31 @@ pub fn render_history_panel(
             let sql_preview = compact_preview(&entry.sql, MAX_SQL_PREVIEW_CHARS);
             let on_select = Rc::clone(&on_select);
             let hover_bg = tokens.bg_hover;
-            let border_strong = tokens.border_strong;
 
             let mut meta_row = div()
                 .flex()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .gap(px(tokens.spacing_sm))
                 .child(if entry.error.is_some() {
-                    status_pill("Error", tokens.danger, tokens)
+                    pill("Error", PillTone::Danger, tokens)
                 } else {
-                    status_pill("OK", tokens.success, tokens)
+                    pill("OK", PillTone::Success, tokens)
                 });
 
             if let Some(rows) = entry.row_count {
                 meta_row = meta_row.child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child(format!("{rows} rows")),
                 );
             } else if let Some(affected) = entry.affected_rows {
                 meta_row = meta_row.child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child(format!("{affected} affected")),
                 );
             }
@@ -309,27 +293,18 @@ pub fn render_history_panel(
             if let Some(ms) = entry.elapsed_ms {
                 meta_row = meta_row.child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child(format_elapsed(ms)),
                 );
             }
 
             if let Some(params) = &entry.parameter_values {
-                meta_row = meta_row.child(
-                    div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(tokens.radius_sm))
-                        .bg(with_alpha(tokens.info, 0.14))
-                        .border_1()
-                        .border_color(with_alpha(tokens.info, 0.30))
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.0))
-                        .text_color(tokens.info)
-                        .child(format!("{} params", params.len())),
-                );
+                meta_row = meta_row.child(pill(
+                    format!("{} params", params.len()),
+                    PillTone::Accent,
+                    tokens,
+                ));
             }
 
             let mut row = div()
@@ -338,18 +313,17 @@ pub fn render_history_panel(
                 .flex_col()
                 .gap(px(tokens.spacing_xs))
                 .w_full()
-                .p(px(tokens.spacing_sm))
-                .rounded(px(tokens.radius_sm))
-                .bg(tokens.bg_surface)
-                .border_1()
-                .border_color(tokens.border_subtle)
+                .px(px(tokens.spacing_md))
+                .py(px(tokens.spacing_sm))
+                .bg(tokens.bg_panel)
+                .border_b_1()
+                .border_color(tokens.line)
                 .cursor_pointer()
-                .hover(move |s| s.bg(hover_bg).border_color(border_strong))
+                .hover(move |s| s.bg(hover_bg))
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_primary)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink)
                         .child(SharedString::from(sql_preview)),
                 )
                 .child(meta_row);
@@ -358,9 +332,8 @@ pub fn render_history_panel(
                 let err_preview = compact_preview(err, MAX_ERROR_PREVIEW_CHARS);
                 row = row.child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.danger)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.remove_ink)
                         .child(SharedString::from(err_preview)),
                 );
             }
@@ -378,9 +351,9 @@ pub fn render_history_panel(
         .flex_col()
         .w_full()
         .h_full()
-        .bg(tokens.bg_sidebar)
+        .bg(tokens.bg_panel)
         .border_l_1()
-        .border_color(tokens.border_default)
+        .border_color(tokens.line)
         .child(header)
         .child(controls_bar)
         .child(body)

@@ -8,14 +8,18 @@ use std::rc::Rc;
 use db_core::driver::DbEngine;
 use db_core::export::{ExportFormat, ExportOptions, ExportSource, ExportStats};
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px, transparent_black,
+    AnyElement, App, FontWeight, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, status_pill};
+use ui_kit::{
+    BannerKind, ButtonVariant, Icon, IconName, PillTone, TextStyleExt, ThemeTokens, banner,
+    button_base, input_shell, overlay_card, pill, segmented_well, status_pill,
+};
 
 pub use engine_switcher::{
     SUPPORTED_ENGINES, default_database_for_engine, default_port_for_engine,
-    default_username_for_engine, engine_label, engine_short_badge, render_engine_switcher,
+    default_username_for_engine, engine_brand_icon, engine_label, engine_short_badge,
+    render_engine_switcher,
 };
 
 /// Known export file extensions automatically swapped when switching formats.
@@ -181,10 +185,6 @@ fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
     }
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn format_byte_count(bytes: usize) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const KIB: f64 = 1024.0;
@@ -206,25 +206,25 @@ fn disabled_modal_button(
         .id(id)
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_center()
-        .h(px(26.0))
-        .px(px(tokens.spacing_sm + 2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
+        .h(px(tokens.control_height))
+        .px(px(tokens.spacing_md))
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_raised)
         .border_1()
-        .border_color(tokens.border_subtle)
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_sm))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(tokens.text_disabled)
+        .border_color(tokens.line)
+        .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+        .text_color(tokens.ink_faint)
         .cursor_default()
         .child(label.into())
         .into_any_element()
 }
 
-/// Mouse-first Linear-dark GPUI modal for configuring and triggering streaming exports
-/// (`CSV`, `JSON`, `SQL INSERT`, `Markdown`) from query results or Schema Browser tables.
+/// Mouse-first GPUI modal card for configuring and triggering streaming exports
+/// (`CSV`, `JSON`, `SQL INSERT`, `Markdown`, `XLSX`) from query results or Schema
+/// Browser tables. The host wraps it in [`ui_kit::modal_scrim`].
 pub fn render_export_modal(
     dialog: &ExportDialogState,
     path_focused: bool,
@@ -238,102 +238,96 @@ pub fn render_export_modal(
         move |_ev: &gpui::ClickEvent, window: &mut Window, cx: &mut App| cb(action, window, cx)
     };
 
-    let source_pill_color = match dialog.source {
-        ExportSource::QueryResult => tokens.info,
-        ExportSource::Table { .. } => tokens.badge_table,
+    let source_tone = match dialog.source {
+        ExportSource::QueryResult => PillTone::Accent,
+        ExportSource::Table { .. } => PillTone::Neutral,
     };
-    let engine_color = engine_switcher::engine_badge_color(dialog.engine, tokens);
 
-    // Format selector row (CSV / JSON / SQL INSERT / Markdown)
-    let mut format_row = div()
+    // Format selector row (CSV / JSON / SQL INSERT / Markdown / XLSX)
+    let mut format_row = segmented_well(tokens)
         .id("export-format-selector")
+        .w_full();
+
+    let hover_bg = tokens.bg_hover;
+    let hover_ink = tokens.ink;
+    for (idx, fmt) in ExportFormat::all().into_iter().enumerate() {
+        let is_selected = dialog.format == fmt;
+        let mut seg = div()
+            .id(("export-fmt", idx))
+            .flex_1()
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_center()
+            .h(px(tokens.control_height_compact))
+            .px(px(tokens.spacing_sm))
+            .rounded(px(tokens.radius_sm))
+            .text_style(&::tokens::TEXT_SMALL, tokens)
+            .whitespace_nowrap()
+            .child(fmt.label());
+        seg = if is_selected {
+            seg.bg(tokens.bg_raised)
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if dialog.exporting {
+                    tokens.ink_faint
+                } else {
+                    tokens.ink
+                })
+        } else if dialog.exporting {
+            seg.text_color(tokens.ink_faint)
+        } else {
+            seg.text_color(tokens.ink_muted)
+                .cursor_pointer()
+                .hover(move |s| s.bg(hover_bg).text_color(hover_ink))
+                .on_click(make_cb(ExportDialogAction::SetFormat(fmt)))
+        };
+        format_row = format_row.child(seg);
+    }
+
+    let header = div()
         .flex()
         .flex_row()
         .items_center()
-        .w_full()
-        .gap(px(tokens.spacing_xs));
-
-    for (idx, fmt) in ExportFormat::all().into_iter().enumerate() {
-        let is_selected = dialog.format == fmt;
-        let variant = if is_selected {
-            ButtonVariant::Primary
-        } else {
-            ButtonVariant::Secondary
-        };
-        let btn = if dialog.exporting {
-            disabled_modal_button(("export-fmt-disabled", idx), fmt.label(), tokens)
-        } else {
-            button_base(("export-fmt", idx), fmt.label(), variant, tokens)
-                .flex_1()
-                .on_click(make_cb(ExportDialogAction::SetFormat(fmt)))
-                .into_any_element()
-        };
-        format_row = format_row.child(div().flex_1().child(btn));
-    }
-
-    // Main modal body
-    let mut card = div()
-        .id("export-modal-card")
-        .flex()
-        .flex_col()
-        .gap(px(tokens.spacing_md))
-        .w(px(540.0))
-        .p(px(tokens.spacing_lg))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(tokens.border_strong)
+        .justify_between()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_b_1()
+        .border_color(tokens.line)
         .child(
-            // Header
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
                 .gap(px(tokens.spacing_sm))
+                .child(Icon::new(IconName::Export, tokens.ink_muted))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(tokens.spacing_sm))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(tokens.radius_sm))
-                                .bg(with_alpha(tokens.accent, 0.16))
-                                .border_1()
-                                .border_color(with_alpha(tokens.accent, 0.40))
-                                .font_family(tokens.font_mono.clone())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.accent)
-                                .child("EXPORT"),
-                        )
-                        .child(
-                            div()
-                                .font_family(tokens.font_sans.clone())
-                                .text_size(px(tokens.text_md))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text_primary)
-                                .child("Export Data"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(tokens.spacing_xs))
-                        .child(status_pill(dialog.source_label(), source_pill_color, tokens))
-                        .child(status_pill(
-                            engine_short_badge(dialog.engine),
-                            engine_color,
-                            tokens,
-                        )),
+                        .text_style(&::tokens::TEXT_TITLE, tokens)
+                        .text_color(tokens.ink)
+                        .child("Export data"),
                 ),
         )
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(tokens.spacing_xs))
+                .child(pill(dialog.source_label(), source_tone, tokens))
+                .child(pill(
+                    engine_short_badge(dialog.engine),
+                    PillTone::Neutral,
+                    tokens,
+                )),
+        );
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(tokens.spacing_md))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
         .child(
             // Format group
             div()
@@ -342,10 +336,8 @@ pub fn render_export_modal(
                 .gap(px(tokens.spacing_xs))
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_LABEL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child("FORMAT"),
                 )
                 .child(format_row),
@@ -353,14 +345,13 @@ pub fn render_export_modal(
 
     // Format-specific options
     if dialog.format == ExportFormat::Csv {
-        let hover_bg = tokens.bg_hover;
-        let check_box = div()
+        let mut check_box = div()
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
-            .w(px(16.0))
-            .h(px(16.0))
-            .rounded(px(3.0))
+            .size(px(16.0))
+            .rounded(px(tokens.radius_sm))
             .border_1()
             .bg(if dialog.include_bom {
                 tokens.accent
@@ -368,15 +359,13 @@ pub fn render_export_modal(
                 tokens.bg_input
             })
             .border_color(if dialog.include_bom {
-                tokens.accent_hover
+                tokens.accent
             } else {
-                tokens.border_default
-            })
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(10.0))
-            .font_weight(FontWeight::BOLD)
-            .text_color(tokens.text_primary)
-            .child(if dialog.include_bom { "✓" } else { "" });
+                tokens.line_control
+            });
+        if dialog.include_bom {
+            check_box = check_box.child(Icon::new(IconName::Check, tokens.on_accent).size(12.0));
+        }
 
         let mut bom_toggle = div()
             .id("export-toggle-bom")
@@ -385,12 +374,12 @@ pub fn render_export_modal(
             .items_center()
             .justify_between()
             .w_full()
-            .px(px(tokens.spacing_sm + 2.0))
+            .px(px(tokens.spacing_md))
             .py(px(tokens.spacing_sm))
-            .rounded(px(tokens.radius_sm))
-            .bg(tokens.bg_surface)
+            .rounded(px(tokens.radius_md))
+            .bg(tokens.bg_panel)
             .border_1()
-            .border_color(tokens.border_subtle)
+            .border_color(tokens.line)
             .child(
                 div()
                     .flex()
@@ -402,20 +391,16 @@ pub fn render_export_modal(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
                             .child(
                                 div()
-                                    .font_family(tokens.font_sans.clone())
-                                    .text_size(px(tokens.text_sm))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(tokens.text_primary)
+                                    .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                                    .text_color(tokens.ink)
                                     .child("UTF-8 BOM (Excel)"),
                             )
                             .child(
                                 div()
-                                    .font_family(tokens.font_sans.clone())
-                                    .text_size(px(tokens.text_xs))
-                                    .text_color(tokens.text_muted)
+                                    .text_style(&::tokens::TEXT_SMALL, tokens)
+                                    .text_color(tokens.ink_muted)
                                     .child("Prepend EF BB BF so Microsoft Excel opens UTF-8 cleanly"),
                             ),
                     ),
@@ -427,10 +412,10 @@ pub fn render_export_modal(
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(make_cb(ExportDialogAction::ToggleBom));
         }
-        card = card.child(bom_toggle);
+        body = body.child(bom_toggle);
     } else if dialog.format == ExportFormat::Xlsx {
         let cb = Rc::clone(&on_action);
-        card = card.child(xlsx::render_xlsx_options(
+        body = body.child(xlsx::render_xlsx_options(
             &dialog.xlsx,
             dialog.table_name.as_deref(),
             sheet_name_focused,
@@ -444,23 +429,22 @@ pub fn render_export_modal(
             (_, Some(t)) => t.clone(),
             _ => "exported_rows".to_string(),
         };
-        card = card.child(
+        body = body.child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_between()
-                .px(px(tokens.spacing_sm + 2.0))
-                .py(px(tokens.spacing_xs + 2.0))
-                .rounded(px(tokens.radius_sm))
-                .bg(tokens.bg_surface)
+                .px(px(tokens.spacing_md))
+                .py(px(tokens.spacing_sm))
+                .rounded(px(tokens.radius_md))
+                .bg(tokens.bg_raised)
                 .border_1()
-                .border_color(tokens.border_subtle)
+                .border_color(tokens.line)
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child(format!(
                             "Dialect: {} · Target: {target_table}",
                             engine_label(dialog.engine)
@@ -470,45 +454,29 @@ pub fn render_export_modal(
     }
 
     // Output file path input
-    let path_border = if path_focused {
-        tokens.border_focus
-    } else {
-        tokens.border_default
-    };
     let path_display = if dialog.output_path.is_empty() {
         div()
             .flex_1()
             .min_w_0()
             .truncate()
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(tokens.text_sm))
-            .text_color(tokens.text_muted)
+            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+            .text_color(tokens.ink_faint)
             .child(format!("export.{}", dialog.format.extension()))
     } else {
         div()
             .flex_1()
             .min_w_0()
             .truncate()
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(tokens.text_sm))
-            .text_color(tokens.text_primary)
+            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+            .text_color(tokens.ink)
             .child(SharedString::from(dialog.output_path.clone()))
     };
 
-    let mut path_box = div()
+    let mut path_box = input_shell(path_focused, tokens)
         .id("export-output-path-input")
-        .flex()
-        .flex_row()
-        .items_center()
         .w_full()
         .min_w_0()
         .overflow_hidden()
-        .h(px(32.0))
-        .px(px(tokens.spacing_sm + 2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(path_border)
         .child(path_display);
 
     if !dialog.exporting {
@@ -517,17 +485,15 @@ pub fn render_export_modal(
             .on_click(make_cb(ExportDialogAction::FocusPath));
     }
 
-    card = card.child(
+    body = body.child(
         div()
             .flex()
             .flex_col()
             .gap(px(tokens.spacing_xs))
             .child(
                 div()
-                    .font_family(tokens.font_sans.clone())
-                    .text_size(px(tokens.text_xs))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(tokens.text_muted)
+                    .text_style(&::tokens::TEXT_LABEL, tokens)
+                    .text_color(tokens.ink_muted)
                     .child("OUTPUT FILE PATH"),
             )
             .child(path_box),
@@ -535,7 +501,7 @@ pub fn render_export_modal(
 
     // Feedback area (progress / error / stats)
     if dialog.exporting {
-        card = card.child(
+        body = body.child(
             div().flex().flex_row().items_center().child(status_pill(
                 format!("Streaming export… {} rows written", dialog.progress_rows),
                 tokens.accent,
@@ -543,32 +509,16 @@ pub fn render_export_modal(
             )),
         );
     } else if let Some(ref err) = dialog.error {
-        card = card.child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .w_full()
-                .px(px(tokens.spacing_sm + 2.0))
-                .py(px(tokens.spacing_sm))
-                .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(tokens.danger, 0.14))
-                .border_1()
-                .border_color(with_alpha(tokens.danger, 0.35))
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.danger)
-                .child(SharedString::from(err.clone())),
-        );
+        body = body.child(banner(BannerKind::Danger, err.clone(), tokens));
     } else if let Some(stats) = dialog.last_stats {
-        card = card.child(
+        body = body.child(
             div().flex().flex_row().items_center().child(status_pill(
                 format!(
                     "Exported {} rows ({})",
                     stats.rows_written,
                     format_byte_count(stats.bytes_written)
                 ),
-                tokens.success,
+                tokens.add_ink,
                 tokens,
             )),
         );
@@ -589,32 +539,25 @@ pub fn render_export_modal(
     let cancel_btn = button_base("export-btn-cancel", "Cancel", ButtonVariant::Secondary, tokens)
         .on_click(make_cb(ExportDialogAction::Cancel));
 
-    card = card.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(px(tokens.spacing_sm))
-            .pt(px(tokens.spacing_xs))
-            .border_t_1()
-            .border_color(transparent_black())
-            .child(cancel_btn)
-            .child(export_btn),
-    );
-
-    div()
-        .id("export-modal-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
+    let footer = div()
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
-        .p(px(tokens.spacing_lg))
-        .child(card)
+        .justify_end()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_t_1()
+        .border_color(tokens.line)
+        .child(cancel_btn)
+        .child(export_btn);
+
+    overlay_card(tokens)
+        .id("export-modal-card")
+        .w(px(540.0))
+        .child(header)
+        .child(body)
+        .child(footer)
         .into_any_element()
 }
 

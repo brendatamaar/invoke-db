@@ -1,9 +1,9 @@
 //! Phase 8 data tools (CSV/JSON import, backup/restore) wired into the shell.
 
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Styled,
-    Window, div,
+    AnyElement, Context, IntoElement, KeyDownEvent, ParentElement, Styled, Window, px,
 };
+use ui_kit::modal_scrim;
 
 use db_core::backup::CancelToken;
 use db_core::connection::SessionId;
@@ -90,16 +90,10 @@ impl JobSessions {
     }
 }
 
-fn modal_backdrop(modal: AnyElement) -> AnyElement {
-    div()
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(gpui::hsla(0.0, 0.0, 0.0, 0.55))
+fn modal_backdrop(modal: AnyElement, tokens: &ui_kit::ThemeTokens) -> AnyElement {
+    // Clicks and scrolling must not reach the editor or grid behind.
+    modal_scrim(tokens)
+        .p(px(tokens.spacing_lg))
         .child(modal)
         .into_any_element()
 }
@@ -470,23 +464,29 @@ impl InvokeDbView {
         let mut modals = Vec::new();
         if let Some(session) = &self.data_tools.import {
             let view = cx.entity().clone();
-            modals.push(modal_backdrop(render_import_modal(
-                &session.dialog,
+            modals.push(modal_backdrop(
+                render_import_modal(
+                    &session.dialog,
+                    &self.tokens,
+                    move |action, _window: &mut Window, cx| {
+                        view.update(cx, |this, cx| this.handle_import_action(action, cx));
+                    },
+                ),
                 &self.tokens,
-                move |action, _window: &mut Window, cx| {
-                    view.update(cx, |this, cx| this.handle_import_action(action, cx));
-                },
-            )));
+            ));
         }
         if let Some(session) = &self.data_tools.backup {
             let view = cx.entity().clone();
-            modals.push(modal_backdrop(render_backup_modal(
-                &session.dialog,
+            modals.push(modal_backdrop(
+                render_backup_modal(
+                    &session.dialog,
+                    &self.tokens,
+                    move |action, _window: &mut Window, cx| {
+                        view.update(cx, |this, cx| this.handle_backup_action(action, cx));
+                    },
+                ),
                 &self.tokens,
-                move |action, _window: &mut Window, cx| {
-                    view.update(cx, |this, cx| this.handle_backup_action(action, cx));
-                },
-            )));
+            ));
         }
         modals
     }

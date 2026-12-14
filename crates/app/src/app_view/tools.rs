@@ -793,9 +793,9 @@ impl InvokeDbView {
                     .w(px(220.0))
                     .child(self.render_input_field(
                         "monitor-filter",
-                        "Filter",
+                        "",
                         &monitor.filter,
-                        "user, query, state...",
+                        "Filter user, query, state…",
                         false,
                         ActiveField::MonitorFilter,
                         cx,

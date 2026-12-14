@@ -17,12 +17,14 @@ use db_transport::ssh::{
     SshAuthMethod, SshError, SshHop, SshSecretKind, SshSecretRequest, SshSecretSource,
 };
 use gpui::{
-    AnyElement, App, FontWeight, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::oneshot;
-use ui_kit::{ButtonVariant, ThemeTokens, button_base};
+use ui_kit::{
+    ButtonVariant, TextStyleExt, ThemeTokens, button_base, input_shell, modal_scrim, overlay_card,
+};
 
 use crate::credentials::{CredentialError, CredentialStore};
 
@@ -349,122 +351,115 @@ pub fn render_ssh_secret_prompt(
     let mut details = div()
         .flex()
         .flex_col()
-        .gap(px(2.0))
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_xs))
-        .text_color(tokens.text_secondary)
+        .gap(px(tokens.spacing_xs))
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+        .text_color(tokens.ink_muted)
         .child(state.target_line());
     if let SshAuthMethod::KeyFile { path } = &state.request.hop.auth {
         details = details.child(format!("Key: {path}"));
     }
 
-    let card = div()
-        .id("ssh-secret-card")
+    let header = div()
+        .flex()
+        .flex_col()
+        .gap(px(tokens.spacing_xs))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_b_1()
+        .border_color(tokens.line)
+        .child(
+            div()
+                .text_style(&::tokens::TEXT_TITLE, tokens)
+                .text_color(tokens.ink)
+                .child(state.title()),
+        )
+        .child(
+            div()
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
+                .child(state.profile_name.clone()),
+        );
+
+    let body = div()
         .flex()
         .flex_col()
         .gap(px(tokens.spacing_md))
-        .w(px(420.0))
-        .p(px(tokens.spacing_lg))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(tokens.border_strong)
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_md))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
-                        .child(state.title()),
-                )
-                .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
-                        .child(state.profile_name.clone()),
-                ),
-        )
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
         .child(details)
         .child(
-            div()
+            input_shell(focused, tokens)
                 .id("ssh-secret-input")
                 .w_full()
-                .px(px(8.0))
-                .py(px(5.0))
-                .rounded(px(tokens.radius_sm))
-                .bg(tokens.bg_input)
-                .border_1()
-                .border_color(if focused {
-                    tokens.border_focus
-                } else {
-                    tokens.border_default
-                })
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(if len == 0 {
-                    tokens.text_muted
-                } else {
-                    tokens.text_primary
-                })
+                .min_w_0()
+                .overflow_hidden()
                 .cursor_text()
                 .on_mouse_down(MouseButton::Left, move |_ev, window, cx| {
                     focus_cb(SshSecretPromptAction::FocusInput, window, cx)
                 })
-                .child(display),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_style(&::tokens::TEXT_BODY, tokens)
+                        .text_color(if len == 0 {
+                            tokens.ink_faint
+                        } else {
+                            tokens.ink
+                        })
+                        .child(display),
+                ),
         )
         .child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child(if state.will_save {
                     "Will be saved in Credential Manager (never in config files)."
                 } else {
                     "Always ask: used for this connection only, never saved."
                 }),
-        )
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .justify_end()
-                .gap(px(tokens.spacing_sm))
-                .child(
-                    button_base(
-                        "ssh-secret-cancel",
-                        "Cancel",
-                        ButtonVariant::Secondary,
-                        tokens,
-                    )
-                    .on_click(cb(SshSecretPromptAction::Cancel)),
-                )
-                .child(
-                    button_base(
-                        "ssh-secret-submit",
-                        "Connect",
-                        ButtonVariant::Primary,
-                        tokens,
-                    )
-                    .on_click(cb(SshSecretPromptAction::Submit)),
-                ),
         );
 
-    div()
-        .id("ssh-secret-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
+    let footer = div()
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
+        .justify_end()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_t_1()
+        .border_color(tokens.line)
+        .child(
+            button_base(
+                "ssh-secret-cancel",
+                "Cancel",
+                ButtonVariant::Secondary,
+                tokens,
+            )
+            .on_click(cb(SshSecretPromptAction::Cancel)),
+        )
+        .child(
+            button_base(
+                "ssh-secret-submit",
+                "Connect",
+                ButtonVariant::Primary,
+                tokens,
+            )
+            .on_click(cb(SshSecretPromptAction::Submit)),
+        );
+
+    let card = overlay_card(tokens)
+        .id("ssh-secret-card")
+        .w(px(440.0))
+        .child(header)
+        .child(body)
+        .child(footer);
+
+    modal_scrim(tokens)
+        .id("ssh-secret-backdrop")
         .p(px(tokens.spacing_lg))
         .child(card)
         .into_any_element()

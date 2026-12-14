@@ -11,10 +11,13 @@
 
 use db_core::session::{SessionCore, SessionEffect, SessionInput, SessionState, TabState, step};
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, InteractiveElement, IntoElement, ParentElement, SharedString,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base};
+use ui_kit::{
+    BannerKind, ButtonVariant, PillTone, TextStyleExt, ThemeTokens, banner, button_base,
+    overlay_card, pill,
+};
 
 /// Result of requesting to close an editor tab via [`request_close_tab`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,11 +119,8 @@ pub fn cancel_close_prompt(core: &mut SessionCore) -> Vec<SessionEffect> {
     effects
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
-/// Mouse-first GPUI modal for the `Q1` Close-Tab Guard.
+/// Mouse-first GPUI modal card for the `Q1` Close-Tab Guard (host wraps it in
+/// [`ui_kit::modal_scrim`]).
 ///
 /// Disables **Commit & Close** whenever `prompt.has_active_query_in_tx` is `true`,
 /// while keeping **Rollback & Close** and **Cancel** enabled.
@@ -131,7 +131,7 @@ pub fn render_close_tab_prompt_modal(
     on_rollback: impl Fn(&mut Window, &mut App) + 'static,
     on_cancel: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let title_text = format!("Close \"{}\" with Open Transaction?", prompt.tab_title);
+    let title_text = format!("Close \"{}\" with open transaction?", prompt.tab_title);
     let description =
         "This tab has an uncommitted explicit transaction. Choose whether to commit or roll back changes before closing the session.";
 
@@ -141,19 +141,18 @@ pub fn render_close_tab_prompt_modal(
             .id("btn-close-tab-commit-disabled")
             .flex()
             .flex_row()
+            .flex_none()
             .items_center()
             .justify_center()
-            .gap(px(tokens.spacing_xs))
-            .h(px(26.0))
-            .px(px(tokens.spacing_sm + 2.0))
-            .rounded(px(tokens.radius_sm))
+            .h(px(tokens.control_height))
+            .px(px(tokens.spacing_md))
+            .rounded(px(tokens.radius_md))
             .border_1()
-            .bg(tokens.bg_surface)
-            .border_color(tokens.border_subtle)
-            .font_family(tokens.font_sans.clone())
-            .text_size(px(tokens.text_sm))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(tokens.text_disabled)
+            .bg(tokens.bg_raised)
+            .border_color(tokens.line)
+            .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+            .text_color(tokens.ink_faint)
+            .cursor_default()
             .child("Commit & Close")
             .into_any_element()
     } else {
@@ -167,109 +166,82 @@ pub fn render_close_tab_prompt_modal(
         .into_any_element()
     };
 
-    let mut card = div()
-        .id("close-tab-guard-modal-card")
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_b_1()
+        .border_color(tokens.line)
+        .child(pill("Open TX", PillTone::Warning, tokens))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_style(&::tokens::TEXT_TITLE, tokens)
+                .text_color(tokens.ink)
+                .child(SharedString::from(title_text)),
+        );
+
+    let mut body = div()
         .flex()
         .flex_col()
         .gap(px(tokens.spacing_md))
-        .w(px(480.0))
-        .p(px(tokens.spacing_lg))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(with_alpha(tokens.warning, 0.55))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
         .child(
             div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(tokens.spacing_sm))
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(tokens.radius_sm))
-                        .bg(with_alpha(tokens.warning, 0.16))
-                        .border_1()
-                        .border_color(with_alpha(tokens.warning, 0.40))
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.warning)
-                        .child("OPEN TX"),
-                )
-                .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_md))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
-                        .child(SharedString::from(title_text)),
-                ),
-        )
-        .child(
-            div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_secondary)
+                .text_style(&::tokens::TEXT_BODY, tokens)
+                .text_color(tokens.ink_muted)
                 .child(description),
         );
 
     if prompt.has_active_query_in_tx {
-        card = card.child(
-            div()
-                .p(px(tokens.spacing_sm))
-                .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(tokens.warning, 0.10))
-                .border_1()
-                .border_color(with_alpha(tokens.warning, 0.35))
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.warning)
-                .child("A query is still active inside this transaction. Commit is disabled until it finishes; you may still Rollback & Close."),
-        );
+        body = body.child(banner(
+            BannerKind::Warning,
+            "A query is still active inside this transaction. Commit is disabled until it finishes; you may still Rollback & Close.",
+            tokens,
+        ));
     }
 
-    card = card.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(px(tokens.spacing_sm))
-            .child(
-                button_base(
-                    "btn-close-tab-cancel",
-                    "Cancel",
-                    ButtonVariant::Secondary,
-                    tokens,
-                )
-                .on_click(move |_ev, window, cx| on_cancel(window, cx)),
-            )
-            .child(
-                button_base(
-                    "btn-close-tab-rollback",
-                    "Rollback & Close",
-                    ButtonVariant::Danger,
-                    tokens,
-                )
-                .on_click(move |_ev, window, cx| on_rollback(window, cx)),
-            )
-            .child(commit_button),
-    );
-
-    div()
-        .id("close-tab-guard-modal-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
+    let footer = div()
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
-        .p(px(tokens.spacing_lg))
-        .child(card)
+        .justify_end()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_t_1()
+        .border_color(tokens.line)
+        .child(
+            button_base(
+                "btn-close-tab-cancel",
+                "Cancel",
+                ButtonVariant::Secondary,
+                tokens,
+            )
+            .on_click(move |_ev, window, cx| on_cancel(window, cx)),
+        )
+        .child(
+            button_base(
+                "btn-close-tab-rollback",
+                "Rollback & Close",
+                ButtonVariant::Danger,
+                tokens,
+            )
+            .on_click(move |_ev, window, cx| on_rollback(window, cx)),
+        )
+        .child(commit_button);
+
+    overlay_card(tokens)
+        .id("close-tab-guard-modal-card")
+        .w(px(tokens.dialog_width))
+        .child(header)
+        .child(body)
+        .child(footer)
         .into_any_element()
 }
 

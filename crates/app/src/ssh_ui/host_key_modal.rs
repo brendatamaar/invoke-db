@@ -12,11 +12,14 @@ use std::rc::Rc;
 
 use db_transport::ssh::{HostKeyFingerprint, HostKeyVerdict};
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    AnyElement, App, Hsla, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 use tokio::sync::oneshot;
-use ui_kit::{ButtonVariant, ThemeTokens, button_base};
+use ui_kit::{
+    ButtonVariant, PillTone, TextStyleExt, ThemeTokens, button_base, modal_scrim, overlay_card,
+    pill,
+};
 
 use super::verifier::{HostKeyMismatchNotice, HostKeyPromptRequest};
 
@@ -170,10 +173,6 @@ impl Drop for HostKeyModalState {
     }
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn kv_row(
     label: &'static str,
     value: String,
@@ -184,25 +183,28 @@ fn kv_row(
     div()
         .flex()
         .flex_row()
+        .items_center()
         .gap(px(tokens.spacing_sm))
         .child(
             div()
-                .w(px(96.0))
+                .w(px(88.0))
                 .flex_none()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_muted)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child(label),
         )
         .child(
             div()
                 .flex_1()
-                .font_family(if mono {
-                    tokens.font_mono.clone()
-                } else {
-                    tokens.font_sans.clone()
-                })
-                .text_size(px(tokens.text_sm))
+                .min_w_0()
+                .text_style(
+                    if mono {
+                        &::tokens::TEXT_CODE_SMALL
+                    } else {
+                        &::tokens::TEXT_BODY
+                    },
+                    tokens,
+                )
                 .text_color(color)
                 .child(value),
         )
@@ -212,37 +214,35 @@ fn fingerprint_box(
     caption: &'static str,
     fp: &HostKeyFingerprint,
     accent: Hsla,
+    border_color: Hsla,
+    bg: Hsla,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(4.0))
-        .p(px(tokens.spacing_sm + 2.0))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
+        .gap(px(tokens.spacing_xs))
+        .p(px(tokens.spacing_md))
+        .rounded(px(tokens.radius_md))
+        .bg(bg)
         .border_1()
-        .border_color(with_alpha(accent, 0.45))
+        .border_color(border_color)
         .child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_style(&::tokens::TEXT_LABEL, tokens)
                 .text_color(accent)
-                .child(caption),
+                .child(caption.to_uppercase()),
         )
         .child(
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.text_secondary)
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child(fp.algorithm.clone()),
         )
         .child(
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_md))
-                .text_color(tokens.text_primary)
+                .text_style(&::tokens::TEXT_CODE, tokens)
+                .text_color(tokens.ink)
                 .child(fp.sha256.clone()),
         )
 }
@@ -256,15 +256,11 @@ pub fn render_host_key_modal(
 ) -> AnyElement {
     let on_action = Rc::new(on_action);
     let mismatch = state.is_mismatch();
-    let tone = if mismatch {
-        tokens.danger
-    } else {
-        tokens.warning
-    };
 
-    let (badge, title, body) = if mismatch {
+    let (badge, tone, title, body_text) = if mismatch {
         (
-            "HOST KEY CHANGED",
+            "Host key changed",
+            PillTone::Danger,
             "SSH host key does not match",
             "The server presented a different key than the one pinned for this host. \
              This can mean a man-in-the-middle attack or a reinstalled server. \
@@ -273,7 +269,8 @@ pub fn render_host_key_modal(
         )
     } else {
         (
-            "VERIFY HOST",
+            "Verify host",
+            PillTone::Warning,
             "Verify SSH host key",
             "This host has not been seen before. Compare the fingerprint with the one \
              published by your server administrator before accepting. Accepting pins \
@@ -281,118 +278,108 @@ pub fn render_host_key_modal(
         )
     };
 
-    let mut card = div()
-        .id("host-key-modal-card")
+    let header = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_b_1()
+        .border_color(tokens.line)
+        .child(pill(badge, tone, tokens))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_style(&::tokens::TEXT_TITLE, tokens)
+                .text_color(tokens.ink)
+                .child(title),
+        );
+
+    let mut body = div()
         .flex()
         .flex_col()
         .gap(px(tokens.spacing_md))
-        .w(px(520.0))
-        .p(px(tokens.spacing_lg))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(if mismatch {
-            with_alpha(tokens.danger, 0.6)
-        } else {
-            tokens.border_strong
-        })
-        .child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(tokens.spacing_sm))
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(tokens.radius_sm))
-                        .bg(with_alpha(tone, 0.16))
-                        .border_1()
-                        .border_color(with_alpha(tone, 0.40))
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tone)
-                        .child(badge),
-                )
-                .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_md))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
-                        .child(title),
-                ),
-        )
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
         .child(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(tokens.spacing_xs))
                 .child(kv_row(
                     "Profile",
                     state.profile_name.clone(),
                     false,
-                    tokens.text_primary,
+                    tokens.ink,
                     tokens,
                 ))
                 .child(kv_row(
                     "Host",
                     state.endpoint(),
                     true,
-                    tokens.text_primary,
+                    tokens.ink,
                     tokens,
                 ))
                 .child(kv_row(
                     "Chain",
                     state.hop_label(),
                     false,
-                    tokens.text_secondary,
+                    tokens.ink_muted,
                     tokens,
                 )),
         );
 
-    card = match &state.kind {
-        HostKeyModalKind::FirstConnect => card.child(fingerprint_box(
+    body = match &state.kind {
+        HostKeyModalKind::FirstConnect => body.child(fingerprint_box(
             "Presented key",
             &state.presented,
             tokens.accent,
+            tokens.line_control,
+            tokens.bg_app,
             tokens,
         )),
-        HostKeyModalKind::Mismatch { pinned } => card
+        HostKeyModalKind::Mismatch { pinned } => body
             .child(fingerprint_box(
                 "Pinned (trusted) key",
                 pinned,
-                tokens.text_muted,
+                tokens.ink_muted,
+                tokens.line,
+                tokens.bg_app,
                 tokens,
             ))
             .child(fingerprint_box(
                 "Presented key (refused)",
                 &state.presented,
+                tokens.remove_ink,
                 tokens.danger,
+                tokens.remove_bg,
                 tokens,
             )),
     };
 
-    card = card.child(
+    body = body.child(
         div()
-            .font_family(tokens.font_sans.clone())
-            .text_size(px(tokens.text_xs))
-            .text_color(tokens.text_secondary)
-            .child(body),
+            .text_style(&::tokens::TEXT_SMALL, tokens)
+            .text_color(tokens.ink_muted)
+            .child(body_text),
     );
 
     let mut buttons = div()
         .flex()
         .flex_row()
+        .items_center()
         .justify_end()
-        .gap(px(tokens.spacing_sm));
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_t_1()
+        .border_color(tokens.line);
     for (idx, action) in state.available_actions().iter().copied().enumerate() {
         let variant = match action {
             HostKeyModalAction::Accept => ButtonVariant::Primary,
-            HostKeyModalAction::Reject => ButtonVariant::Danger,
-            HostKeyModalAction::Close => ButtonVariant::Secondary,
+            HostKeyModalAction::Reject | HostKeyModalAction::Close => ButtonVariant::Secondary,
         };
         let cb = Rc::clone(&on_action);
         buttons = buttons.child(
@@ -400,18 +387,19 @@ pub fn render_host_key_modal(
                 .on_click(move |_ev, window, cx| cb(action, window, cx)),
         );
     }
-    card = card.child(buttons);
 
-    div()
+    let mut card = overlay_card(tokens)
+        .id("host-key-modal-card")
+        .w(px(tokens.dialog_width))
+        .child(header)
+        .child(body)
+        .child(buttons);
+    if mismatch {
+        card = card.border_color(tokens.danger);
+    }
+
+    modal_scrim(tokens)
         .id("host-key-modal-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.62))
         .p(px(tokens.spacing_lg))
         .child(card)
         .into_any_element()

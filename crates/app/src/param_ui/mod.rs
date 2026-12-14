@@ -27,9 +27,12 @@ use db_sql::{
 };
 use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, status_pill};
+use ui_kit::{
+    BannerKind, ButtonVariant, Icon, IconName, PillTone, TextStyleExt, ThemeTokens, banner,
+    button_base, input_shell, modal_scrim, overlay_card, pill,
+};
 
 use crate::editor_tab::PlannedStatement;
 
@@ -485,27 +488,21 @@ pub enum ParamFormAction {
     Cancel,
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn section_label(text: &'static str, tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(tokens.text_muted)
+        .text_style(&::tokens::TEXT_LABEL, tokens)
+        .text_color(tokens.ink_muted)
         .child(text)
 }
 
 fn checkbox(checked: bool, tokens: &ThemeTokens) -> gpui::Div {
-    div()
+    let mut box_el = div()
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .w(px(16.0))
-        .h(px(16.0))
-        .rounded(px(3.0))
+        .size(px(16.0))
+        .rounded(px(tokens.radius_sm))
         .border_1()
         .bg(if checked {
             tokens.accent
@@ -513,15 +510,14 @@ fn checkbox(checked: bool, tokens: &ThemeTokens) -> gpui::Div {
             tokens.bg_input
         })
         .border_color(if checked {
-            tokens.accent_hover
+            tokens.accent
         } else {
-            tokens.border_default
-        })
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(10.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(tokens.text_primary)
-        .child(if checked { "✓" } else { "" })
+            tokens.line_control
+        });
+    if checked {
+        box_el = box_el.child(Icon::new(IconName::Check, tokens.on_accent).size(12.0));
+    }
+    box_el
 }
 
 /// Mouse-first GPUI modal listing `${name}` identifiers and `:name` values
@@ -537,7 +533,8 @@ pub fn render_param_form(
         let cb = Rc::clone(&on_action);
         move |_ev: &gpui::ClickEvent, window: &mut Window, cx: &mut App| cb(action, window, cx)
     };
-    let subst_color = hsla(332.0 / 360.0, 0.80, 0.68, 1.0);
+    // lane-4 (pink) meets 3:1 contrast on bg-panel in both themes.
+    let subst_color = tokens.lane(3);
 
     let input_box = |id: ParamFieldId, text: &str, placeholder: &str, disabled: bool| {
         let focused = form.focused == Some(id);
@@ -552,39 +549,34 @@ pub fn render_param_form(
         };
         let content = if disabled {
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_disabled)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink_faint)
                 .child("NULL")
         } else if text.is_empty() && !focused {
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_muted)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink_faint)
                 .child(SharedString::from(placeholder.to_string()))
         } else {
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_primary)
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                .text_color(tokens.ink)
                 .child(SharedString::from(shown))
         };
-        div()
+        input_shell(focused, tokens)
             .id(element_id)
-            .flex()
             .flex_1()
-            .flex_row()
-            .items_center()
-            .h(px(30.0))
-            .px(px(tokens.spacing_sm + 2.0))
-            .rounded(px(tokens.radius_sm))
-            .bg(tokens.bg_input)
-            .border_1()
-            .border_color(if focused {
-                tokens.border_focus
-            } else {
-                tokens.border_default
-            })
+            .min_w_0()
+            .overflow_hidden()
             .cursor_text()
             .on_click(make_cb(ParamFormAction::Focus(id)))
             .child(content)
@@ -592,10 +584,11 @@ pub fn render_param_form(
 
     let name_chip = |label: String, color: Hsla| {
         div()
-            .w(px(150.0))
+            .w(px(148.0))
+            .flex_none()
             .overflow_hidden()
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(tokens.text_sm))
+            .truncate()
+            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
             .font_weight(FontWeight::MEDIUM)
             .text_color(color)
             .child(SharedString::from(label))
@@ -610,7 +603,7 @@ pub fn render_param_form(
         .overflow_y_scroll();
 
     if !form.idents.is_empty() {
-        fields = fields.child(section_label("IDENTIFIERS  ${name}", tokens));
+        fields = fields.child(section_label("IDENTIFIERS  ${NAME}", tokens));
         for (i, f) in form.idents.iter().enumerate() {
             fields = fields.child(
                 div()
@@ -626,34 +619,34 @@ pub fn render_param_form(
                         false,
                     ))
                     // Same width as the NULL toggle so inputs line up.
-                    .child(div().w(px(64.0))),
+                    .child(div().w(px(68.0)).flex_none()),
             );
         }
     }
 
     if !form.values.is_empty() {
-        fields = fields.child(section_label("VALUES  :name", tokens));
+        fields = fields.child(section_label("VALUES  :NAME", tokens));
         for (i, f) in form.values.iter().enumerate() {
             let hover_bg = tokens.bg_hover;
             let null_toggle = div()
                 .id(("param-null-toggle", i))
                 .flex()
                 .flex_row()
+                .flex_none()
                 .items_center()
-                .gap(px(4.0))
-                .w(px(64.0))
-                .px(px(4.0))
-                .py(px(2.0))
-                .rounded(px(tokens.radius_sm))
+                .gap(px(tokens.spacing_xs))
+                .w(px(68.0))
+                .h(px(tokens.row_height))
+                .px(px(tokens.spacing_xs))
+                .rounded(px(tokens.radius_md))
                 .cursor_pointer()
                 .hover(move |s| s.bg(hover_bg))
                 .on_click(make_cb(ParamFormAction::ToggleNull(i)))
                 .child(checkbox(f.is_null, tokens))
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_secondary)
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child("NULL"),
                 );
             fields = fields.child(
@@ -681,14 +674,13 @@ pub fn render_param_form(
         .flex_col()
         .max_h(px(160.0))
         .overflow_y_scroll()
-        .p(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
+        .p(px(tokens.spacing_md))
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_app)
         .border_1()
-        .border_color(tokens.border_subtle)
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_sm))
-        .text_color(tokens.text_primary)
+        .border_color(tokens.line)
+        .text_style(&::tokens::TEXT_CODE, tokens)
+        .text_color(tokens.ink)
         .child(SharedString::from(preview.sql.clone()));
 
     let hover_bg = tokens.bg_hover;
@@ -698,12 +690,12 @@ pub fn render_param_form(
         .flex_row()
         .items_center()
         .gap(px(tokens.spacing_sm))
-        .px(px(tokens.spacing_sm + 2.0))
+        .px(px(tokens.spacing_md))
         .py(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_panel)
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .cursor_pointer()
         .hover(move |s| s.bg(hover_bg))
         .on_click(make_cb(ParamFormAction::ToggleSaveParamValues))
@@ -712,80 +704,60 @@ pub fn render_param_form(
             div()
                 .flex()
                 .flex_col()
-                .gap(px(1.0))
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_sm))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(tokens.text_primary)
+                        .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                        .text_color(tokens.ink)
                         .child("Save parameter values in Query History"),
                 )
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_xs))
-                        .text_color(tokens.text_muted)
+                        .text_style(&::tokens::TEXT_SMALL, tokens)
+                        .text_color(tokens.ink_muted)
                         .child("Per connection · off by default"),
                 ),
         );
 
-    let mut card = div()
-        .id("param-form-card")
+    let header = div()
         .flex()
-        .flex_col()
-        .gap(px(tokens.spacing_md))
-        .w(px(600.0))
-        .p(px(tokens.spacing_lg))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(tokens.border_strong)
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_b_1()
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
+                .gap(px(tokens.spacing_sm))
+                .child(pill("Params", PillTone::Accent, tokens))
                 .child(
                     div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(tokens.spacing_sm))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(tokens.radius_sm))
-                                .bg(with_alpha(tokens.info, 0.16))
-                                .border_1()
-                                .border_color(with_alpha(tokens.info, 0.40))
-                                .font_family(tokens.font_mono.clone())
-                                .text_size(px(10.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.info)
-                                .child("PARAMS"),
-                        )
-                        .child(
-                            div()
-                                .font_family(tokens.font_sans.clone())
-                                .text_size(px(tokens.text_md))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text_primary)
-                                .child("Query Parameters"),
-                        ),
-                )
-                .child(status_pill(
-                    format!(
-                        "{} statement(s) · {:?}",
-                        form.statements.len(),
-                        form.dialect
-                    ),
-                    tokens.text_secondary,
-                    tokens,
-                )),
+                        .text_style(&::tokens::TEXT_TITLE, tokens)
+                        .text_color(tokens.ink)
+                        .child("Query parameters"),
+                ),
         )
+        .child(pill(
+            format!(
+                "{} statement(s) · {:?}",
+                form.statements.len(),
+                form.dialect
+            ),
+            PillTone::Neutral,
+            tokens,
+        ));
+
+    let mut body = div()
+        .flex()
+        .flex_col()
+        .gap(px(tokens.spacing_md))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
         .child(fields)
         .child(
             div()
@@ -793,7 +765,7 @@ pub fn render_param_form(
                 .flex_col()
                 .gap(px(tokens.spacing_xs))
                 .child(section_label(
-                    "PREVIEW (values bound as parameters)",
+                    "PREVIEW (VALUES BOUND AS PARAMETERS)",
                     tokens,
                 ))
                 .child(preview_box),
@@ -805,53 +777,42 @@ pub fn render_param_form(
         .clone()
         .or_else(|| (!preview.errors.is_empty()).then(|| preview.errors.join("; ")));
     if let Some(err) = blocking {
-        card = card.child(
-            div()
-                .px(px(tokens.spacing_sm + 2.0))
-                .py(px(tokens.spacing_xs + 2.0))
-                .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(tokens.danger, 0.12))
-                .border_1()
-                .border_color(with_alpha(tokens.danger, 0.40))
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_xs))
-                .text_color(tokens.danger)
-                .child(SharedString::from(err)),
-        );
+        body = body.child(banner(BannerKind::Danger, err, tokens));
     }
 
-    card = card.child(
-        div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .justify_end()
-            .gap(px(tokens.spacing_sm))
-            .child(
-                button_base(
-                    "btn-param-cancel",
-                    "Cancel",
-                    ButtonVariant::Secondary,
-                    tokens,
-                )
-                .on_click(make_cb(ParamFormAction::Cancel)),
-            )
-            .child(
-                button_base("btn-param-run", "Run", ButtonVariant::Primary, tokens)
-                    .on_click(make_cb(ParamFormAction::Run)),
-            ),
-    );
-
-    div()
-        .id("param-form-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
+    let footer = div()
         .flex()
+        .flex_row()
         .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
+        .justify_end()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_t_1()
+        .border_color(tokens.line)
+        .child(
+            button_base(
+                "btn-param-cancel",
+                "Cancel",
+                ButtonVariant::Secondary,
+                tokens,
+            )
+            .on_click(make_cb(ParamFormAction::Cancel)),
+        )
+        .child(
+            button_base("btn-param-run", "Run", ButtonVariant::Primary, tokens)
+                .on_click(make_cb(ParamFormAction::Run)),
+        );
+
+    let card = overlay_card(tokens)
+        .id("param-form-card")
+        .w(px(600.0))
+        .child(header)
+        .child(body)
+        .child(footer);
+
+    modal_scrim(tokens)
+        .id("param-form-backdrop")
         .p(px(tokens.spacing_lg))
         .child(card)
         .into_any_element()

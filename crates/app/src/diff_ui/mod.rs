@@ -24,9 +24,12 @@ use db_core::driver::DbEngine;
 use db_core::schema::{ColumnInfo, ForeignKeyInfo, SchemaCache, TableInfo};
 use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    SharedString, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, empty_state, status_pill};
+use ui_kit::{
+    ButtonVariant, ICON_SIZE_SM, Icon, IconName, PillTone, TextStyleExt, ThemeTokens, button_base,
+    button_compact, empty_state, icon_button, pill, status_pill, tooltip,
+};
 
 // ---------------------------------------------------------------------------
 // State
@@ -149,12 +152,30 @@ impl ChangeBadge {
         }
     }
 
-    fn color(self, tokens: &ThemeTokens) -> Hsla {
+    fn ink(self, tokens: &ThemeTokens) -> Hsla {
         match self {
-            Self::Added => tokens.success,
-            Self::Removed => tokens.danger,
+            Self::Added => tokens.add_ink,
+            Self::Removed => tokens.remove_ink,
             Self::Changed => tokens.warning,
-            Self::Same => tokens.text_muted,
+            Self::Same => tokens.ink_faint,
+        }
+    }
+
+    fn row_bg(self, tokens: &ThemeTokens) -> Hsla {
+        match self {
+            Self::Added => tokens.add_bg,
+            Self::Removed => tokens.remove_bg,
+            Self::Changed => tokens.warning_soft,
+            Self::Same => tokens.bg_panel,
+        }
+    }
+
+    fn chip_bg(self, tokens: &ThemeTokens) -> Hsla {
+        match self {
+            Self::Added => tokens.add_bg,
+            Self::Removed => tokens.remove_bg,
+            Self::Changed => tokens.warning_soft,
+            Self::Same => tokens.bg_raised,
         }
     }
 }
@@ -870,45 +891,35 @@ pub struct DiffEndpointChoice {
     pub schemas: Vec<String>,
 }
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn small_label(text: impl Into<SharedString>, tokens: &ThemeTokens) -> gpui::Div {
     div()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(tokens.text_muted)
+        .text_style(&::tokens::TEXT_LABEL, tokens)
+        .text_color(tokens.ink_muted)
         .child(text.into())
 }
 
 fn badge_chip(badge: ChangeBadge, tokens: &ThemeTokens) -> gpui::Div {
-    let color = badge.color(tokens);
     div()
         .flex()
+        .flex_none()
         .items_center()
         .justify_center()
-        .w(px(16.0))
-        .h(px(16.0))
+        .size(px(18.0))
         .rounded(px(tokens.radius_sm))
-        .bg(with_alpha(color, 0.16))
-        .border_1()
-        .border_color(with_alpha(color, 0.40))
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(11.0))
-        .font_weight(FontWeight::BOLD)
-        .text_color(color)
+        .bg(badge.chip_bg(tokens))
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(badge.ink(tokens))
         .child(badge.symbol())
 }
 
 fn status_view(side: &DiffSideState, tokens: &ThemeTokens) -> AnyElement {
     match side.status() {
-        SideStatus::Idle => status_pill("not loaded", tokens.text_muted, tokens).into_any_element(),
+        SideStatus::Idle => pill("not loaded", PillTone::Neutral, tokens).into_any_element(),
         SideStatus::Loading => status_pill("loading…", tokens.accent, tokens).into_any_element(),
         SideStatus::Loaded { tables, elapsed_ms } => status_pill(
             format!("{tables} objects · {elapsed_ms:.0} ms"),
-            tokens.success,
+            tokens.add_ink,
             tokens,
         )
         .into_any_element(),
@@ -925,48 +936,50 @@ fn checkbox_row(
     tokens: &ThemeTokens,
     danger: bool,
 ) -> gpui::Stateful<gpui::Div> {
-    let accent = if danger { tokens.danger } else { tokens.accent };
+    let on_bg = if danger { tokens.danger } else { tokens.accent };
+    let on_fg = if danger {
+        tokens.on_danger
+    } else {
+        tokens.on_accent
+    };
     let hover = tokens.bg_hover;
+    let mut box_el = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .rounded(px(tokens.radius_sm))
+        .border_1()
+        .bg(if checked { on_bg } else { tokens.bg_input })
+        .border_color(if checked {
+            on_bg
+        } else {
+            tokens.line_control
+        });
+    if checked {
+        box_el = box_el.child(Icon::new(IconName::Check, on_fg).size(12.0));
+    }
     div()
         .id(id)
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .gap(px(tokens.spacing_xs + 2.0))
         .px(px(tokens.spacing_sm))
-        .h(px(26.0))
+        .h(px(tokens.control_height_compact))
         .rounded(px(tokens.radius_sm))
         .cursor_pointer()
         .hover(move |s| s.bg(hover))
+        .child(box_el)
         .child(
             div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(px(3.0))
-                .border_1()
-                .bg(if checked { accent } else { tokens.bg_input })
-                .border_color(if checked {
-                    accent
-                } else {
-                    tokens.border_default
-                })
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(10.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(tokens.text_primary)
-                .child(if checked { "✓" } else { "" }),
-        )
-        .child(
-            div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
+                .text_style(&::tokens::TEXT_SMALL, tokens)
                 .text_color(if danger && checked {
                     tokens.danger
                 } else {
-                    tokens.text_secondary
+                    tokens.ink_muted
                 })
                 .child(label),
         )
@@ -991,15 +1004,17 @@ fn render_side_selector(
 ) -> AnyElement {
     let s = state.side(side);
     let (title, id_base) = match side {
-        DiffSideId::Source => ("SOURCE  (desired shape)", "diff-src-choice"),
-        DiffSideId::Target => ("TARGET  (gets the migration)", "diff-tgt-choice"),
+        DiffSideId::Source => ("SOURCE  (DESIRED SHAPE)", "diff-src-choice"),
+        DiffSideId::Target => ("TARGET  (GETS THE MIGRATION)", "diff-tgt-choice"),
     };
     let current = s
         .endpoint
         .as_ref()
         .map(DiffEndpoint::label)
-        .unwrap_or_else(|| "choose a connection + schema".into());
+        .unwrap_or_else(|| "Choose a connection and schema".into());
 
+    let hover_bg = tokens.bg_hover;
+    let hover_ink = tokens.ink;
     let mut chips = div()
         .flex()
         .flex_row()
@@ -1015,24 +1030,39 @@ fn render_side_selector(
                 schema: schema.clone(),
             };
             let selected = s.endpoint.as_ref() == Some(&endpoint);
-            let variant = if selected {
-                ButtonVariant::Primary
+            let mut chip = div()
+                .id((id_base, idx))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(tokens.control_height_compact))
+                .px(px(tokens.spacing_sm))
+                .rounded(px(tokens.radius_sm))
+                .border_1()
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .font_weight(FontWeight::MEDIUM)
+                .cursor_pointer()
+                .child(endpoint.label())
+                .on_click(click(cb, DiffViewAction::SetEndpoint { side, endpoint }));
+            chip = if selected {
+                chip.bg(tokens.accent_soft)
+                    .border_color(tokens.accent)
+                    .text_color(tokens.accent)
             } else {
-                ButtonVariant::Secondary
+                chip.bg(tokens.bg_raised)
+                    .border_color(tokens.line)
+                    .text_color(tokens.ink_muted)
+                    .hover(move |st| st.bg(hover_bg).text_color(hover_ink))
             };
-            chips = chips.child(
-                button_base((id_base, idx), endpoint.label(), variant, tokens)
-                    .on_click(click(cb, DiffViewAction::SetEndpoint { side, endpoint })),
-            );
+            chips = chips.child(chip);
             idx += 1;
         }
     }
     if idx == 0 {
         chips = chips.child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_muted)
+                .text_style(&::tokens::TEXT_SMALL, tokens)
+                .text_color(tokens.ink_muted)
                 .child("No connected profiles with loaded schemas"),
         );
     }
@@ -1043,11 +1073,11 @@ fn render_side_selector(
         .flex_1()
         .min_w_0()
         .gap(px(tokens.spacing_xs))
-        .p(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
+        .p(px(tokens.spacing_md))
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_app)
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
@@ -1060,10 +1090,13 @@ fn render_side_selector(
         )
         .child(
             div()
-                .font_family(tokens.font_mono.clone())
-                .text_size(px(tokens.text_md))
+                .text_style(&::tokens::TEXT_CODE, tokens)
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(tokens.text_primary)
+                .text_color(if s.endpoint.is_some() {
+                    tokens.ink
+                } else {
+                    tokens.ink_faint
+                })
                 .truncate()
                 .child(current),
         )
@@ -1081,9 +1114,9 @@ fn render_tree(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb) -> An
         .h_full()
         .gap(px(1.0))
         .p(px(tokens.spacing_xs))
-        .bg(tokens.bg_sidebar)
+        .bg(tokens.bg_panel)
         .border_r_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .overflow_y_scroll();
     let rows = state.tree_rows();
     if rows.is_empty() {
@@ -1096,9 +1129,8 @@ fn render_tree(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb) -> An
             .child(
                 div()
                     .p(px(tokens.spacing_md))
-                    .font_family(tokens.font_sans.clone())
-                    .text_size(px(tokens.text_sm))
-                    .text_color(tokens.text_muted)
+                    .text_style(&::tokens::TEXT_BODY, tokens)
+                    .text_color(tokens.ink_muted)
                     .child(msg),
             )
             .into_any_element();
@@ -1116,36 +1148,40 @@ fn render_tree(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb) -> An
                         .id(("diff-tree-group", i))
                         .flex()
                         .flex_row()
+                        .flex_none()
                         .items_center()
                         .gap(px(tokens.spacing_xs))
                         .h(px(tokens.row_height))
-                        .px(px(tokens.spacing_xs))
-                        .rounded(px(tokens.radius_sm))
+                        .px(px(tokens.spacing_sm))
+                        .rounded(px(tokens.radius_md))
                         .cursor_pointer()
                         .hover(move |s| s.bg(hover))
                         .on_click(click(cb, DiffViewAction::ToggleGroup(group)))
                         .child(
-                            div()
-                                .w(px(12.0))
-                                .text_size(px(10.0))
-                                .text_color(tokens.text_muted)
-                                .child(if expanded { "▾" } else { "▸" }),
+                            Icon::new(
+                                if expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                },
+                                tokens.ink_muted,
+                            )
+                            .size(ICON_SIZE_SM),
                         )
                         .child(badge_chip(group.badge(), tokens))
                         .child(
                             div()
                                 .flex_1()
-                                .font_family(tokens.font_sans.clone())
-                                .text_size(px(tokens.text_sm))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(tokens.text_secondary)
+                                .min_w_0()
+                                .truncate()
+                                .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                                .text_color(tokens.ink_muted)
                                 .child(group.label()),
                         )
                         .child(
                             div()
-                                .font_family(tokens.font_mono.clone())
-                                .text_size(px(tokens.text_xs))
-                                .text_color(tokens.text_muted)
+                                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                                .text_color(group.badge().ink(tokens))
                                 .child(count.to_string()),
                         ),
                 );
@@ -1166,14 +1202,15 @@ fn render_tree(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb) -> An
                         .id(("diff-tree-item", i))
                         .flex()
                         .flex_row()
+                        .flex_none()
                         .items_center()
                         .gap(px(tokens.spacing_xs))
                         .h(px(tokens.row_height))
-                        .pl(px(tokens.spacing_lg + 4.0))
-                        .pr(px(tokens.spacing_xs))
-                        .rounded(px(tokens.radius_sm))
+                        .pl(px(tokens.spacing_xl))
+                        .pr(px(tokens.spacing_sm))
+                        .rounded(px(tokens.radius_md))
                         .cursor_pointer()
-                        .when_selected(selected, tokens.bg_selected)
+                        .when_selected(selected, tokens.bg_raised)
                         .hover(move |s| s.bg(hover))
                         .on_click(click(cb, DiffViewAction::Select(sel)))
                         .child(badge_chip(badge, tokens))
@@ -1182,16 +1219,14 @@ fn render_tree(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb) -> An
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
-                                .font_family(tokens.font_mono.clone())
-                                .text_size(px(tokens.text_sm))
-                                .text_color(tokens.text_primary)
+                                .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                                .text_color(tokens.ink)
                                 .child(name),
                         )
                         .child(
                             div()
-                                .font_family(tokens.font_sans.clone())
-                                .text_size(px(tokens.text_xs))
-                                .text_color(tokens.text_muted)
+                                .text_style(&::tokens::TEXT_SMALL, tokens)
+                                .text_color(tokens.ink_muted)
                                 .whitespace_nowrap()
                                 .child(detail),
                         ),
@@ -1211,26 +1246,46 @@ trait WhenSelected: Styled + Sized {
 
 impl<T: Styled> WhenSelected for T {}
 
-fn cell_text(text: String, changed: bool, present: bool, tokens: &ThemeTokens) -> gpui::Div {
-    div()
+/// Render one column attribute cell inside a diff row.
+///
+/// Follows Invoke Git diff rules: code text is ALWAYS `ink` on every diff
+/// background (never green/red code text). Word/field-level differences use
+/// `add_bg_strong` (source side) or `remove_bg_strong` (target side) while
+/// keeping `ink` legible on top.
+fn cell_text(
+    text: String,
+    changed: bool,
+    present: bool,
+    is_source: bool,
+    tokens: &ThemeTokens,
+) -> gpui::Div {
+    let mut cell = div()
         .flex_1()
         .min_w_0()
         .truncate()
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_sm))
+        .px(px(tokens.spacing_xs))
+        .rounded(px(tokens.radius_sm))
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
         .text_color(if !present {
-            tokens.text_disabled
-        } else if changed {
-            tokens.warning
+            tokens.ink_faint
         } else {
-            tokens.text_primary
+            tokens.ink
         })
-        .child(text)
+        .child(text);
+    if present && changed {
+        cell = cell.bg(if is_source {
+            tokens.add_bg_strong
+        } else {
+            tokens.remove_bg_strong
+        });
+    }
+    cell
 }
 
 fn column_side(
     cell: Option<&ColumnCell>,
     row: &ColumnCompareRow,
+    is_source: bool,
     tokens: &ThemeTokens,
 ) -> gpui::Div {
     let mut side = div()
@@ -1238,37 +1293,41 @@ fn column_side(
         .flex_row()
         .flex_1()
         .min_w_0()
-        .gap(px(tokens.spacing_sm));
+        .items_center()
+        .gap(px(tokens.spacing_xs));
     match cell {
         Some(c) => {
             let name = if c.is_primary_key {
-                format!("🔑 {}", c.name)
+                format!("{} [PK]", c.name)
             } else {
                 c.name.clone()
             };
             side = side
-                .child(cell_text(name, row.pk_changed, true, tokens))
+                .child(cell_text(name, row.pk_changed, true, is_source, tokens))
                 .child(cell_text(
                     c.data_type.clone(),
                     row.type_changed,
                     true,
+                    is_source,
                     tokens,
                 ))
                 .child(cell_text(
                     if c.nullable { "NULL" } else { "NOT NULL" }.into(),
                     row.nullability_changed,
                     true,
+                    is_source,
                     tokens,
                 ))
                 .child(cell_text(
                     c.default_expr.clone().unwrap_or_else(|| "—".into()),
                     row.default_changed,
                     true,
+                    is_source,
                     tokens,
                 ));
         }
         None => {
-            side = side.child(cell_text("(absent)".into(), false, false, tokens));
+            side = side.child(cell_text("(absent)".into(), false, false, is_source, tokens));
         }
     }
     side
@@ -1291,23 +1350,25 @@ fn render_columns(state: &DiffViewState, tokens: &ThemeTokens) -> AnyElement {
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap(px(1.0))
-        .p(px(tokens.spacing_sm))
+        .bg(tokens.bg_panel)
         .overflow_y_scroll()
         .child(
             div()
                 .flex()
                 .flex_row()
+                .flex_none()
                 .items_center()
                 .gap(px(tokens.spacing_sm))
-                .pb(px(tokens.spacing_xs))
+                .h(px(tokens.toolbar_height))
+                .px(px(tokens.spacing_md))
+                .border_b_1()
+                .border_color(tokens.line)
                 .child(badge_chip(sel.group.badge(), tokens))
                 .child(
                     div()
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(tokens.text_md))
+                        .text_style(&::tokens::TEXT_CODE, tokens)
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
+                        .text_color(tokens.ink)
                         .child(sel.name.clone()),
                 ),
         )
@@ -1315,35 +1376,57 @@ fn render_columns(state: &DiffViewState, tokens: &ThemeTokens) -> AnyElement {
             div()
                 .flex()
                 .flex_row()
+                .flex_none()
+                .items_center()
+                .h(px(tokens.row_height))
                 .gap(px(tokens.spacing_md))
-                .pl(px(24.0))
+                .pl(px(44.0))
+                .pr(px(tokens.spacing_md))
+                .bg(tokens.bg_raised)
+                .border_b_1()
+                .border_color(tokens.line)
                 .child(div().flex_1().child(small_label("SOURCE", tokens)))
                 .child(div().flex_1().child(small_label("TARGET", tokens))),
         );
-    for row in &rows {
-        let bg = match row.badge {
-            ChangeBadge::Same => tokens.bg_surface,
-            b => with_alpha(b.color(tokens), 0.07),
-        };
+    for (idx, row) in rows.iter().enumerate() {
         body = body.child(
             div()
                 .flex()
                 .flex_row()
+                .flex_none()
                 .items_center()
-                .gap(px(tokens.spacing_md))
+                .gap(px(tokens.spacing_sm))
                 .h(px(tokens.row_height))
-                .px(px(tokens.spacing_xs))
-                .rounded(px(tokens.radius_sm))
-                .bg(bg)
+                .px(px(tokens.spacing_sm))
+                .bg(row.badge.row_bg(tokens))
+                .border_b_1()
+                .border_color(tokens.line)
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(20.0))
+                        .flex()
+                        .justify_end()
+                        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                        .text_color(tokens.ink_faint)
+                        .child((idx + 1).to_string()),
+                )
                 .child(badge_chip(row.badge, tokens))
-                .child(column_side(row.source.as_ref(), row, tokens))
-                .child(column_side(row.target.as_ref(), row, tokens)),
+                .child(column_side(row.source.as_ref(), row, true, tokens))
+                .child(column_side(row.target.as_ref(), row, false, tokens)),
         );
     }
     if !fk_rows.is_empty() {
         body = body.child(
             div()
-                .pt(px(tokens.spacing_sm))
+                .flex()
+                .flex_none()
+                .items_center()
+                .h(px(tokens.row_height))
+                .px(px(tokens.spacing_md))
+                .bg(tokens.bg_raised)
+                .border_b_1()
+                .border_color(tokens.line)
                 .child(small_label("KEYS", tokens)),
         );
         for fk in fk_rows {
@@ -1351,16 +1434,21 @@ fn render_columns(state: &DiffViewState, tokens: &ThemeTokens) -> AnyElement {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_none()
                     .items_center()
                     .gap(px(tokens.spacing_sm))
                     .h(px(tokens.row_height))
-                    .px(px(tokens.spacing_xs))
+                    .px(px(tokens.spacing_md))
+                    .bg(fk.badge.row_bg(tokens))
+                    .border_b_1()
+                    .border_color(tokens.line)
                     .child(badge_chip(fk.badge, tokens))
                     .child(
                         div()
-                            .font_family(tokens.font_mono.clone())
-                            .text_size(px(tokens.text_sm))
-                            .text_color(tokens.text_secondary)
+                            .flex_1()
+                            .min_w_0()
+                            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                            .text_color(tokens.ink)
                             .truncate()
                             .child(fk.text),
                     ),
@@ -1368,6 +1456,36 @@ fn render_columns(state: &DiffViewState, tokens: &ThemeTokens) -> AnyElement {
         }
     }
     body.into_any_element()
+}
+
+fn statement_style(st: &DiffStatement, tokens: &ThemeTokens) -> (Hsla, Hsla, &'static str) {
+    if st.destructive
+        || matches!(
+            st.kind,
+            DiffStatementKind::DropForeignKey
+                | DiffStatementKind::DropPrimaryKey
+                | DiffStatementKind::DropView
+                | DiffStatementKind::DropColumn
+                | DiffStatementKind::DropTable
+        )
+    {
+        (tokens.remove_bg, tokens.remove_ink, "−")
+    } else if matches!(
+        st.kind,
+        DiffStatementKind::CreateTable
+            | DiffStatementKind::AddColumn
+            | DiffStatementKind::AddPrimaryKey
+            | DiffStatementKind::AddForeignKey
+    ) {
+        (tokens.add_bg, tokens.add_ink, "+")
+    } else if matches!(
+        st.kind,
+        DiffStatementKind::AlterColumn | DiffStatementKind::RebuildTable
+    ) {
+        (tokens.warning_soft, tokens.warning, "~")
+    } else {
+        (tokens.bg_panel, tokens.ink_faint, " ")
+    }
 }
 
 fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb) -> AnyElement {
@@ -1378,32 +1496,34 @@ fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb
     let mut header = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_between()
         .gap(px(tokens.spacing_sm))
-        .px(px(tokens.spacing_sm))
-        .py(px(tokens.spacing_xs))
+        .h(px(tokens.toolbar_height))
+        .px(px(tokens.spacing_md))
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(tokens.spacing_sm))
-                .child(small_label("MIGRATION SQL (target ← source)", tokens))
-                .child(status_pill(
+                .child(small_label("MIGRATION SQL (TARGET ← SOURCE)", tokens))
+                .child(pill(
                     format!(
                         "{} statements",
                         visible.iter().filter(|s| s.is_executable()).count()
                     ),
-                    tokens.info,
+                    PillTone::Neutral,
                     tokens,
                 ))
                 .children((hidden > 0).then(|| {
-                    status_pill(
+                    pill(
                         format!("{hidden} destructive hidden"),
-                        tokens.warning,
+                        PillTone::Warning,
                         tokens,
                     )
                 })),
@@ -1412,7 +1532,7 @@ fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(tokens.spacing_xs))
+        .gap(px(tokens.spacing_sm))
         .child(
             checkbox_row(
                 "diff-toggle-destructive",
@@ -1425,10 +1545,10 @@ fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb
         );
     if can_open {
         controls = controls.child(
-            button_base(
+            button_compact(
                 "diff-open-editor",
                 "Open in editor",
-                ButtonVariant::Primary,
+                ButtonVariant::Secondary,
                 tokens,
             )
             .on_click(click(cb, DiffViewAction::OpenInEditor)),
@@ -1442,8 +1562,7 @@ fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb
         .flex_col()
         .flex_1()
         .min_h_0()
-        .gap(px(tokens.spacing_xs))
-        .p(px(tokens.spacing_sm))
+        .bg(tokens.bg_panel)
         .overflow_y_scroll();
     if visible.is_empty() {
         let msg = if state.diff.is_none() {
@@ -1455,67 +1574,51 @@ fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb
         };
         list = list.child(
             div()
-                .font_family(tokens.font_sans.clone())
-                .text_size(px(tokens.text_sm))
-                .text_color(tokens.text_muted)
+                .p(px(tokens.spacing_md))
+                .text_style(&::tokens::TEXT_BODY, tokens)
+                .text_color(tokens.ink_muted)
                 .child(msg),
         );
     }
+    let mut line_no = 0usize;
     for st in visible {
-        let accent = if st.destructive {
-            tokens.danger
-        } else if st.kind == DiffStatementKind::Manual {
-            tokens.text_muted
-        } else {
-            tokens.accent
-        };
-        let mut block = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .pl(px(tokens.spacing_sm))
-            .pr(px(tokens.spacing_xs))
-            .py(px(tokens.spacing_xs))
-            .rounded(px(tokens.radius_sm))
-            .bg(if st.destructive {
-                with_alpha(tokens.danger, 0.08)
-            } else {
-                tokens.bg_surface
-            })
-            .border_l_2()
-            .border_color(accent);
-        let mut meta = div()
+        let (line_bg, gutter_ink, sign) = statement_style(st, tokens);
+        let mut hunk_meta = div()
             .flex()
             .flex_row()
+            .flex_none()
             .items_center()
-            .gap(px(tokens.spacing_xs))
+            .gap(px(tokens.spacing_sm))
+            .h(px(tokens.row_height))
+            .px(px(tokens.spacing_md))
+            .bg(tokens.bg_raised)
+            .border_b_1()
+            .border_color(tokens.line)
             .child(
                 div()
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(10.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(accent)
+                    .text_style(&::tokens::TEXT_LABEL, tokens)
+                    .text_color(gutter_ink)
                     .child(st.kind.label().to_ascii_uppercase()),
             );
         if st.destructive {
-            meta = meta.child(status_pill("DESTRUCTIVE", tokens.danger, tokens));
+            hunk_meta = hunk_meta.child(pill("Destructive", PillTone::Danger, tokens));
         }
         if let Some(t) = &st.table {
-            meta = meta.child(
+            hunk_meta = hunk_meta.child(
                 div()
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(tokens.text_xs))
-                    .text_color(tokens.text_muted)
+                    .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                    .text_color(tokens.ink_muted)
                     .child(t.clone()),
             );
         }
-        block = block.child(meta);
         if let Some(c) = &st.comment {
-            block = block.child(
+            hunk_meta = hunk_meta.child(
                 div()
-                    .font_family(tokens.font_sans.clone())
-                    .text_size(px(tokens.text_xs))
-                    .text_color(tokens.text_muted)
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_style(&::tokens::TEXT_SMALL, tokens)
+                    .text_color(tokens.ink_muted)
                     .child(c.clone()),
             );
         }
@@ -1524,22 +1627,60 @@ fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb
         } else {
             st.sql.clone()
         };
-        let mut code = div().flex().flex_col();
+        let mut code = div()
+            .flex()
+            .flex_col()
+            .border_b_1()
+            .border_color(tokens.line);
         for line in sql.lines() {
+            line_no += 1;
             code = code.child(
                 div()
-                    .font_family(tokens.font_mono.clone())
-                    .text_size(px(tokens.text_sm))
-                    .text_color(if st.kind == DiffStatementKind::Manual {
-                        tokens.text_muted
-                    } else {
-                        tokens.text_primary
-                    })
-                    .whitespace_nowrap()
-                    .child(line.to_string()),
+                    .flex()
+                    .flex_row()
+                    .flex_none()
+                    .items_center()
+                    .h(px(tokens.code_line_height))
+                    .bg(line_bg)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(40.0))
+                            .pr(px(tokens.spacing_sm))
+                            .flex()
+                            .justify_end()
+                            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                            .text_color(tokens.ink_faint)
+                            .child(line_no.to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(18.0))
+                            .flex()
+                            .justify_center()
+                            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(gutter_ink)
+                            .child(sign),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .pr(px(tokens.spacing_md))
+                            .text_style(&::tokens::TEXT_CODE, tokens)
+                            .text_color(if st.kind == DiffStatementKind::Manual {
+                                tokens.ink_muted
+                            } else {
+                                tokens.ink
+                            })
+                            .whitespace_nowrap()
+                            .child(line.to_string()),
+                    ),
             );
         }
-        list = list.child(block.child(code));
+        list = list.child(div().flex().flex_col().child(hunk_meta).child(code));
     }
 
     div()
@@ -1548,7 +1689,7 @@ fn render_sql_preview(state: &DiffViewState, tokens: &ThemeTokens, cb: &ActionCb
         .flex_1()
         .min_h_0()
         .border_t_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(header)
         .child(list)
         .into_any_element()
@@ -1573,76 +1714,68 @@ pub fn render_diff_view(
         .gap(px(tokens.spacing_xs));
     if let Some(sum) = state.summary() {
         let pills = [
-            (sum.tables_changed, "changed", tokens.warning),
-            (sum.tables_added, "only in source", tokens.success),
-            (sum.tables_removed, "only in target", tokens.danger),
+            (sum.tables_changed, "changed", PillTone::Warning),
+            (sum.tables_added, "only in source", PillTone::Success),
+            (sum.tables_removed, "only in target", PillTone::Danger),
             (
                 sum.views_added + sum.views_removed + sum.views_changed,
                 "views",
-                tokens.badge_view,
+                PillTone::Accent,
             ),
-            (sum.tables_unchanged, "identical", tokens.text_muted),
+            (sum.tables_unchanged, "identical", PillTone::Neutral),
         ];
-        for (n, label, color) in pills {
-            summary_row = summary_row.child(status_pill(format!("{n} {label}"), color, tokens));
+        for (n, label, tone) in pills {
+            summary_row = summary_row.child(pill(format!("{n} {label}"), tone, tokens));
         }
     }
     if let Some(diff) = &state.diff {
         for w in &diff.warnings {
-            summary_row = summary_row.child(status_pill(w.clone(), tokens.warning, tokens));
+            summary_row = summary_row.child(pill(w.clone(), PillTone::Warning, tokens));
         }
     }
 
     let header = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_between()
         .gap(px(tokens.spacing_sm))
         .px(px(tokens.spacing_md))
-        .h(px(tokens.header_height))
+        .h(px(tokens.toolbar_height))
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(tokens.spacing_sm))
+                .child(pill("DIFF", PillTone::Accent, tokens))
                 .child(
                     div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(tokens.radius_sm))
-                        .bg(with_alpha(tokens.accent, 0.16))
-                        .border_1()
-                        .border_color(with_alpha(tokens.accent, 0.40))
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.accent)
-                        .child("DIFF"),
-                )
-                .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_md))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
+                        .text_style(&::tokens::TEXT_TITLE, tokens)
+                        .text_color(tokens.ink)
                         .child("Schema Compare"),
                 ),
         )
         .child(
-            button_base("diff-close", "Close", ButtonVariant::Ghost, tokens)
+            icon_button("diff-close", IconName::Close, ButtonVariant::Ghost, tokens)
+                .tooltip(tooltip("Close schema compare"))
                 .on_click(click(&cb, DiffViewAction::Close)),
         );
 
     let selector = div()
         .flex()
         .flex_row()
+        .flex_none()
         .gap(px(tokens.spacing_sm))
         .px(px(tokens.spacing_md))
-        .pt(px(tokens.spacing_sm))
+        .py(px(tokens.spacing_sm))
+        .bg(tokens.bg_panel)
+        .border_b_1()
+        .border_color(tokens.line)
         .child(render_side_selector(
             state,
             DiffSideId::Source,
@@ -1676,13 +1809,15 @@ pub fn render_diff_view(
     let options_row = div()
         .flex()
         .flex_row()
+        .flex_none()
         .items_center()
         .justify_between()
         .gap(px(tokens.spacing_sm))
         .px(px(tokens.spacing_md))
         .py(px(tokens.spacing_xs))
+        .bg(tokens.bg_panel)
         .border_b_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
         .child(summary_row)
         .child(
             div()
@@ -1734,7 +1869,7 @@ pub fn render_diff_view(
         .flex()
         .flex_col()
         .size_full()
-        .bg(tokens.bg_app)
+        .bg(tokens.bg_panel)
         .child(header)
         .child(selector)
         .child(options_row)

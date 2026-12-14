@@ -1,4 +1,4 @@
-//! GPUI rendering of the Import Data modal (mouse-first, Linear-dark tokens).
+//! GPUI rendering of the Import Data modal.
 
 use std::rc::Rc;
 
@@ -8,9 +8,12 @@ use db_core::import::{
 };
 use gpui::{
     AnyElement, App, Div, FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement,
-    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, hsla, px,
+    SharedString, Stateful, StatefulInteractiveElement, Styled, Window, div, px,
 };
-use ui_kit::{ButtonVariant, ThemeTokens, button_base, status_pill};
+use ui_kit::{
+    BannerKind, ButtonVariant, Icon, IconName, PillTone, TextStyleExt, ThemeTokens, banner,
+    button_base, input_shell, overlay_card, pill,
+};
 
 use super::{
     BATCH_PRESETS, DELIMITER_CHOICES, ImportDialogAction as A, ImportDialogState, ImportField,
@@ -24,10 +27,6 @@ const PREVIEW_SHOWN_COLS: usize = 8;
 const CELL_CHARS: usize = 18;
 const REPORT_ERRORS_SHOWN: usize = 20;
 
-fn with_alpha(color: Hsla, alpha: f32) -> Hsla {
-    hsla(color.h, color.s, color.l, alpha.clamp(0.0, 1.0))
-}
-
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -40,25 +39,21 @@ fn clip(s: &str, n: usize) -> String {
 
 fn label(text: impl Into<SharedString>, tokens: &ThemeTokens) -> Div {
     div()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(tokens.text_muted)
+        .text_style(&::tokens::TEXT_LABEL, tokens)
+        .text_color(tokens.ink_muted)
         .child(text.into())
 }
 
 fn small(text: impl Into<SharedString>, color: Hsla, tokens: &ThemeTokens) -> Div {
     div()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
+        .text_style(&::tokens::TEXT_SMALL, tokens)
         .text_color(color)
         .child(text.into())
 }
 
 fn mono(text: impl Into<SharedString>, color: Hsla, tokens: &ThemeTokens) -> Div {
     div()
-        .font_family(tokens.font_mono.clone())
-        .text_size(px(tokens.text_xs))
+        .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
         .text_color(color)
         .child(text.into())
 }
@@ -75,37 +70,46 @@ fn chip(
 ) -> Stateful<Div> {
     let mut el = div()
         .id(id)
-        .px(px(8.0))
-        .py(px(3.0))
+        .flex()
+        .flex_none()
+        .items_center()
+        .h(px(tokens.control_height_compact))
+        .px(px(tokens.spacing_sm))
         .rounded(px(tokens.radius_sm))
         .border_1()
-        .font_family(tokens.font_sans.clone())
-        .text_size(px(tokens.text_xs))
+        .text_style(&::tokens::TEXT_SMALL, tokens)
         .font_weight(FontWeight::MEDIUM)
         .bg(if selected {
-            with_alpha(tokens.accent, 0.22)
+            tokens.accent_soft
         } else {
-            tokens.bg_surface
+            tokens.bg_raised
         })
         .border_color(if selected {
-            with_alpha(tokens.accent, 0.55)
+            tokens.accent
         } else {
-            tokens.border_subtle
+            tokens.line
         })
         .text_color(if disabled {
-            tokens.text_disabled
+            tokens.ink_faint
         } else if selected {
-            tokens.text_primary
+            tokens.accent
         } else {
-            tokens.text_secondary
+            tokens.ink_muted
         })
         .child(text.into());
     if !disabled {
         let hover = tokens.bg_hover;
+        let hover_ink = tokens.ink;
         let cb = Rc::clone(cb);
         el = el
             .cursor_pointer()
-            .hover(move |s| s.bg(hover))
+            .hover(move |s| {
+                if selected {
+                    s
+                } else {
+                    s.bg(hover).text_color(hover_ink)
+                }
+            })
             .on_click(move |_, w, cx| cb(action, w, cx));
     }
     el
@@ -122,34 +126,44 @@ fn checkbox(
     cb: &Cb,
     tokens: &ThemeTokens,
 ) -> Stateful<Div> {
-    let on = if danger { tokens.danger } else { tokens.accent };
+    let on_bg = if danger { tokens.danger } else { tokens.accent };
+    let on_fg = if danger {
+        tokens.on_danger
+    } else {
+        tokens.on_accent
+    };
+    let mut box_el = div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(16.0))
+        .rounded(px(tokens.radius_sm))
+        .border_1()
+        .bg(if checked { on_bg } else { tokens.bg_input })
+        .border_color(if checked {
+            on_bg
+        } else {
+            tokens.line_control
+        });
+    if checked {
+        box_el = box_el.child(Icon::new(IconName::Check, on_fg).size(12.0));
+    }
     let mut el = div()
         .id(id)
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(14.0))
-                .h(px(14.0))
-                .rounded(px(3.0))
-                .border_1()
-                .bg(if checked { on } else { tokens.bg_input })
-                .border_color(if checked { on } else { tokens.border_default })
-                .text_size(px(9.0))
-                .text_color(tokens.text_primary)
-                .child(if checked { "✓" } else { "" }),
-        )
+        .gap(px(tokens.spacing_xs + 2.0))
+        .child(box_el)
         .child(small(
             text.to_string(),
-            if danger && checked {
+            if disabled {
+                tokens.ink_faint
+            } else if danger && checked {
                 tokens.danger
             } else {
-                tokens.text_secondary
+                tokens.ink
             },
             tokens,
         ));
@@ -179,34 +193,28 @@ fn input(
         text.to_string()
     };
     let content = if text.is_empty() && !focused {
-        mono(placeholder.to_string(), tokens.text_muted, tokens)
+        mono(placeholder.to_string(), tokens.ink_faint, tokens)
+            .flex_1()
+            .min_w_0()
+            .truncate()
     } else {
         mono(
             shown,
             if disabled {
-                tokens.text_disabled
+                tokens.ink_faint
             } else {
-                tokens.text_primary
+                tokens.ink
             },
             tokens,
         )
+        .flex_1()
+        .min_w_0()
+        .truncate()
     };
-    let mut el = div()
+    let mut el = input_shell(focused, tokens)
         .id(id)
-        .flex()
-        .flex_row()
-        .items_center()
-        .h(px(26.0))
-        .px(px(tokens.spacing_sm))
+        .min_w_0()
         .overflow_hidden()
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(if focused {
-            tokens.border_focus
-        } else {
-            tokens.border_default
-        })
         .child(content);
     if !disabled {
         let cb = Rc::clone(cb);
@@ -219,7 +227,7 @@ fn section(title: &str, tokens: &ThemeTokens) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(tokens.spacing_xs + 2.0))
+        .gap(px(tokens.spacing_sm))
         .child(label(title.to_string(), tokens))
 }
 
@@ -230,8 +238,8 @@ fn issue_color(level: IssueLevel, tokens: &ThemeTokens) -> Hsla {
     }
 }
 
-/// Render the Import Data modal. Clicks are reported through `on_action`;
-/// apply them with [`ImportDialogState::apply`].
+/// Render the Import Data modal card (host wraps it in [`ui_kit::modal_scrim`]).
+/// Clicks are reported through `on_action`; apply them with [`ImportDialogState::apply`].
 pub fn render_import_modal(
     dialog: &ImportDialogState,
     tokens: &ThemeTokens,
@@ -246,32 +254,22 @@ pub fn render_import_modal(
         .flex_row()
         .items_center()
         .justify_between()
+        .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_b_1()
+        .border_color(tokens.line)
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .gap(px(tokens.spacing_sm))
+                .child(Icon::new(IconName::Import, tokens.ink_muted))
                 .child(
                     div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(tokens.radius_sm))
-                        .bg(with_alpha(tokens.accent, 0.16))
-                        .border_1()
-                        .border_color(with_alpha(tokens.accent, 0.40))
-                        .font_family(tokens.font_mono.clone())
-                        .text_size(px(10.0))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.accent)
-                        .child("IMPORT"),
-                )
-                .child(
-                    div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_md))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(tokens.text_primary)
+                        .text_style(&::tokens::TEXT_TITLE, tokens)
+                        .text_color(tokens.ink)
                         .child(format!("Import into {}", dialog.target.display_name())),
                 ),
         )
@@ -280,14 +278,10 @@ pub fn render_import_modal(
                 .flex()
                 .flex_row()
                 .gap(px(tokens.spacing_xs))
-                .child(status_pill(
-                    dialog.profile_label.clone(),
-                    tokens.badge_db,
-                    tokens,
-                ))
-                .child(status_pill(
+                .child(pill(dialog.profile_label.clone(), PillTone::Accent, tokens))
+                .child(pill(
                     crate::export_ui::engine_short_badge(dialog.target.engine),
-                    tokens.info,
+                    PillTone::Neutral,
                     tokens,
                 )),
         );
@@ -296,42 +290,31 @@ pub fn render_import_modal(
         .id("import-modal-body")
         .flex()
         .flex_col()
-        .gap(px(tokens.spacing_md))
+        .gap(px(tokens.spacing_lg))
         .max_h(px(560.0))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
         .overflow_y_scroll()
         .child(source_section(dialog, running, &cb, tokens))
         .child(preview_section(dialog, tokens))
         .child(mapping_section(dialog, &issues, running, &cb, tokens))
         .child(options_section(dialog, running, &cb, tokens));
 
-    let card = div()
+    let status = status_area(dialog, tokens);
+    let mut card = overlay_card(tokens)
         .id("import-modal-card")
-        .flex()
-        .flex_col()
-        .gap(px(tokens.spacing_md))
         .w(px(780.0))
-        .p(px(tokens.spacing_lg))
-        .rounded(px(tokens.radius_md))
-        .bg(tokens.bg_surface_elevated)
-        .border_1()
-        .border_color(tokens.border_strong)
         .child(header)
-        .child(body)
-        .child(status_area(dialog, tokens))
-        .child(footer(dialog, &issues, &cb, tokens));
-
-    div()
-        .id("import-modal-backdrop")
-        .absolute()
-        .inset_0()
-        // Clicks and scrolling must not reach the editor or grid behind.
-        .occlude()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(hsla(0.0, 0.0, 0.0, 0.58))
-        .p(px(tokens.spacing_lg))
-        .child(card)
+        .child(body);
+    if let Some(status) = status {
+        card = card.child(
+            div()
+                .px(px(tokens.spacing_xl))
+                .pb(px(tokens.spacing_md))
+                .child(status),
+        );
+    }
+    card.child(footer(dialog, &issues, &cb, tokens))
         .into_any_element()
 }
 
@@ -355,14 +338,23 @@ fn source_section(dialog: &ImportDialogState, running: bool, cb: &Cb, tokens: &T
             .flex_1(),
         )
         .child(if running || dialog.preview_loading {
-            button_base(
-                "import-load-disabled",
-                "Load preview",
-                ButtonVariant::Secondary,
-                tokens,
-            )
-            .text_color(tokens.text_disabled)
-            .into_any_element()
+            div()
+                .id("import-load-disabled")
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .h(px(tokens.control_height))
+                .px(px(tokens.spacing_md))
+                .rounded(px(tokens.radius_md))
+                .bg(tokens.bg_raised)
+                .border_1()
+                .border_color(tokens.line)
+                .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                .text_color(tokens.ink_faint)
+                .cursor_default()
+                .child("Load preview")
+                .into_any_element()
         } else {
             let cb = Rc::clone(cb);
             button_base(
@@ -380,7 +372,7 @@ fn source_section(dialog: &ImportDialogState, running: bool, cb: &Cb, tokens: &T
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(px(4.0));
+        .gap(px(tokens.spacing_xs));
     for (i, (f, text)) in [
         (FormatChoice::Auto, "Auto"),
         (FormatChoice::Csv, "CSV"),
@@ -414,8 +406,8 @@ fn source_section(dialog: &ImportDialogState, running: bool, cb: &Cb, tokens: &T
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
-            .child(small("Delimiter", tokens.text_muted, tokens));
+            .gap(px(tokens.spacing_xs))
+            .child(small("Delimiter", tokens.ink_muted, tokens));
         for (i, d) in DELIMITER_CHOICES.into_iter().enumerate() {
             let text = match d {
                 None => match dialog.preview.as_ref().map(|p| p.format) {
@@ -439,7 +431,7 @@ fn source_section(dialog: &ImportDialogState, running: bool, cb: &Cb, tokens: &T
             ));
         }
         delim_row = delim_row
-            .child(div().w(px(10.0)))
+            .child(div().w(px(tokens.spacing_sm)))
             .child(checkbox(
                 ("import-header", 0),
                 "First row is header",
@@ -450,7 +442,7 @@ fn source_section(dialog: &ImportDialogState, running: bool, cb: &Cb, tokens: &T
                 cb,
                 tokens,
             ))
-            .child(div().w(px(10.0)))
+            .child(div().w(px(tokens.spacing_sm)))
             .child(checkbox(
                 ("import-enc", 0),
                 "Windows-1252",
@@ -464,9 +456,9 @@ fn source_section(dialog: &ImportDialogState, running: bool, cb: &Cb, tokens: &T
         sec = sec.child(delim_row);
     }
     if let Some(err) = &dialog.preview_error {
-        sec = sec.child(small(err.clone(), tokens.danger, tokens));
+        sec = sec.child(banner(BannerKind::Danger, err.clone(), tokens));
     } else if dialog.preview_loading {
-        sec = sec.child(small("Reading preview…", tokens.text_muted, tokens));
+        sec = sec.child(small("Reading preview…", tokens.ink_muted, tokens));
     }
     sec
 }
@@ -481,11 +473,12 @@ fn preview_section(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
             .w(px(88.0))
             .flex_none()
             .overflow_hidden()
-            .px(px(4.0))
-            .font_family(tokens.font_mono.clone())
-            .text_size(px(tokens.text_xs))
+            .truncate()
+            .px(px(tokens.spacing_xs))
+            .py(px(2.0))
+            .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
             .font_weight(if bold {
-                FontWeight::SEMIBOLD
+                FontWeight::MEDIUM
             } else {
                 FontWeight::NORMAL
             })
@@ -495,30 +488,35 @@ fn preview_section(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
     let mut head = div()
         .flex()
         .flex_row()
+        .bg(tokens.bg_raised)
         .border_b_1()
-        .border_color(tokens.border_subtle);
+        .border_color(tokens.line);
     for c in p.columns.iter().take(cols) {
-        head = head.child(cell(clip(c, CELL_CHARS), tokens.text_primary, true));
+        head = head.child(cell(clip(c, CELL_CHARS), tokens.ink, true));
     }
     let mut grid = div()
         .flex()
         .flex_col()
-        .p(px(tokens.spacing_xs))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_surface)
+        .rounded(px(tokens.radius_md))
+        .bg(tokens.bg_app)
         .border_1()
-        .border_color(tokens.border_subtle)
+        .border_color(tokens.line)
+        .overflow_hidden()
         .child(head);
     for r in p.rows.iter().take(PREVIEW_SHOWN_ROWS) {
-        let mut line = div().flex().flex_row();
+        let mut line = div()
+            .flex()
+            .flex_row()
+            .border_b_1()
+            .border_color(tokens.line);
         for c in r.cells.iter().take(cols) {
             line = line.child(match c {
                 Some(v) => cell(
                     clip(&v.replace(['\n', '\r'], "↵"), CELL_CHARS),
-                    tokens.text_secondary,
+                    tokens.ink,
                     false,
                 ),
-                None => cell("NULL".into(), tokens.text_disabled, false),
+                None => cell("NULL".into(), tokens.ink_faint, false),
             });
         }
         grid = grid.child(line);
@@ -534,10 +532,9 @@ fn preview_section(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
     if p.columns.len() > cols {
         meta.push_str(&format!(" · +{} more columns", p.columns.len() - cols));
     }
-    let mut sec =
-        section("PREVIEW", tokens)
-            .child(grid)
-            .child(small(meta, tokens.text_muted, tokens));
+    let mut sec = section("PREVIEW", tokens)
+        .child(grid)
+        .child(small(meta, tokens.ink_muted, tokens));
     for prob in p.problems.iter().take(3) {
         let text = match prob.row {
             Some(r) => format!("row {r}: {}", prob.message),
@@ -561,48 +558,35 @@ fn mapping_row_el(
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(4.0))
+        .gap(px(tokens.spacing_xs))
         .w(px(220.0))
         .flex_none()
         .overflow_hidden()
-        .child(mono(clip(&row.target, 24), tokens.text_primary, tokens));
+        .child(mono(clip(&row.target, 24), tokens.ink, tokens));
     if row.is_primary_key {
-        name = name.child(small("PK", tokens.warning, tokens));
+        name = name.child(pill("PK", PillTone::Warning, tokens));
     }
     if row.required() {
         name = name.child(small("required", tokens.danger, tokens));
     }
 
     let choice_color = match row.choice {
-        SourceChoice::Column(_) => tokens.text_primary,
-        SourceChoice::Constant => tokens.info,
-        _ => tokens.text_muted,
+        SourceChoice::Column(_) => tokens.ink,
+        SourceChoice::Constant => tokens.accent,
+        _ => tokens.ink_muted,
     };
     let open = dialog.picker_row == Some(idx);
-    let mut source_btn = div()
+    let mut source_btn = input_shell(open, tokens)
         .id(("import-map-src", idx))
-        .flex()
-        .flex_row()
-        .items_center()
         .justify_between()
         .w(px(200.0))
         .flex_none()
-        .h(px(24.0))
-        .px(px(tokens.spacing_sm))
-        .rounded(px(tokens.radius_sm))
-        .bg(tokens.bg_input)
-        .border_1()
-        .border_color(if open {
-            tokens.border_focus
-        } else {
-            tokens.border_default
-        })
-        .child(mono(
-            clip(&dialog.choice_label(row), 22),
-            choice_color,
-            tokens,
-        ))
-        .child(small("▾", tokens.text_muted, tokens));
+        .child(
+            mono(clip(&dialog.choice_label(row), 22), choice_color, tokens)
+                .min_w_0()
+                .truncate(),
+        )
+        .child(Icon::new(IconName::ChevronDown, tokens.ink_muted).small());
     if !running {
         let cb = Rc::clone(cb);
         source_btn = source_btn
@@ -621,9 +605,10 @@ fn mapping_row_el(
                 .w(px(110.0))
                 .flex_none()
                 .overflow_hidden()
-                .child(small(clip(&row.type_label, 16), tokens.text_muted, tokens)),
+                .truncate()
+                .child(small(clip(&row.type_label, 16), tokens.ink_muted, tokens)),
         )
-        .child(small("←", tokens.text_muted, tokens))
+        .child(small("←", tokens.ink_faint, tokens))
         .child(source_btn);
     if row.choice == SourceChoice::Constant {
         line = line.child(
@@ -641,7 +626,7 @@ fn mapping_row_el(
         );
     }
 
-    let mut wrap = div().flex().flex_col().gap(px(2.0)).child(line);
+    let mut wrap = div().flex().flex_col().gap(px(tokens.spacing_xs)).child(line);
     for issue in row_issues {
         wrap = wrap.child(div().pl(px(228.0)).child(small(
             issue.message.clone(),
@@ -654,13 +639,13 @@ fn mapping_row_el(
             .flex()
             .flex_row()
             .flex_wrap()
-            .gap(px(4.0))
+            .gap(px(tokens.spacing_xs))
             .ml(px(228.0))
-            .p(px(tokens.spacing_xs))
-            .rounded(px(tokens.radius_sm))
-            .bg(tokens.bg_surface)
+            .p(px(tokens.spacing_sm))
+            .rounded(px(tokens.radius_md))
+            .bg(tokens.bg_app)
             .border_1()
-            .border_color(tokens.border_default);
+            .border_color(tokens.line);
         let base = idx * 10_000;
         let fixed = [
             (
@@ -716,7 +701,7 @@ fn mapping_section(
         .flex_row()
         .items_center()
         .justify_between()
-        .child(label("COLUMN MAPPING (target ← source)", tokens))
+        .child(label("COLUMN MAPPING (TARGET ← SOURCE)", tokens))
         .child(chip(
             ("import-automap", 0),
             "Auto-map",
@@ -729,7 +714,7 @@ fn mapping_section(
     let mut sec = div()
         .flex()
         .flex_col()
-        .gap(px(tokens.spacing_xs + 2.0))
+        .gap(px(tokens.spacing_sm))
         .child(title);
     for (i, row) in dialog.rows.iter().enumerate() {
         let row_issues = dialog.row_issues(issues, i);
@@ -754,7 +739,7 @@ fn mapping_section(
     if !skipped.is_empty() {
         sec = sec.child(small(
             format!("Skipped source columns: {}", clip(&skipped.join(", "), 120)),
-            tokens.text_muted,
+            tokens.ink_muted,
             tokens,
         ));
     }
@@ -774,7 +759,7 @@ fn options_section(
             .flex_row()
             .flex_wrap()
             .items_center()
-            .gap(px(4.0))
+            .gap(px(tokens.spacing_xs))
     };
 
     let nulls = row()
@@ -788,8 +773,8 @@ fn options_section(
             cb,
             tokens,
         ))
-        .child(div().w(px(12.0)))
-        .child(small("NULL marker", tokens.text_muted, tokens))
+        .child(div().w(px(tokens.spacing_md)))
+        .child(small("NULL marker", tokens.ink_muted, tokens))
         .child(
             input(
                 ("import-null-marker", 0),
@@ -804,7 +789,7 @@ fn options_section(
             .w(px(120.0)),
         );
 
-    let mut dates = row().child(small("Dates", tokens.text_muted, tokens));
+    let mut dates = row().child(small("Dates", tokens.ink_muted, tokens));
     for (i, (d, text)) in [
         (DateOrder::YearFirst, "YYYY-MM-DD only"),
         (DateOrder::DayFirst, "DD/MM/YYYY"),
@@ -826,7 +811,7 @@ fn options_section(
 
     let skip = matches!(o.error_policy, ErrorPolicy::SkipInvalid { .. });
     let mut policy = row()
-        .child(small("Invalid rows", tokens.text_muted, tokens))
+        .child(small("Invalid rows", tokens.ink_muted, tokens))
         .child(chip(
             ("import-policy", 0),
             "Abort & roll back",
@@ -845,8 +830,8 @@ fn options_section(
             cb,
             tokens,
         ))
-        .child(div().w(px(12.0)))
-        .child(small("Batch", tokens.text_muted, tokens));
+        .child(div().w(px(tokens.spacing_md)))
+        .child(small("Batch", tokens.ink_muted, tokens));
     for (i, b) in BATCH_PRESETS.into_iter().enumerate() {
         let text = b.map_or("Auto".to_string(), |n| n.to_string());
         policy = policy.child(chip(
@@ -878,7 +863,7 @@ fn options_section(
         .child(delete)
         .child(small(
             "Everything runs in one transaction: an error or Cancel leaves the table unchanged.",
-            tokens.text_muted,
+            tokens.ink_muted,
             tokens,
         ))
 }
@@ -888,18 +873,21 @@ fn progress_bar(fraction: Option<f32>, tokens: &ThemeTokens) -> Div {
     div()
         .w_full()
         .h(px(6.0))
-        .rounded(px(999.0))
-        .bg(tokens.bg_input)
+        .rounded(px(tokens.radius_sm))
+        .bg(tokens.bg_app)
+        .border_1()
+        .border_color(tokens.line)
+        .overflow_hidden()
         .child(
             div()
                 .h_full()
                 .w(gpui::relative(f))
-                .rounded(px(999.0))
+                .rounded(px(tokens.radius_sm))
                 .bg(tokens.accent),
         )
 }
 
-fn status_area(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
+fn status_area(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Option<Div> {
     match &dialog.run {
         RunState::Running {
             progress,
@@ -930,37 +918,37 @@ fn status_area(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
                 }
                 None => "Starting…".into(),
             };
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(progress_bar(
-                    progress.as_ref().and_then(|p| p.fraction()),
-                    tokens,
-                ))
-                .child(small(text, tokens.text_secondary, tokens))
+            Some(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(tokens.spacing_xs))
+                    .child(progress_bar(
+                        progress.as_ref().and_then(|p| p.fraction()),
+                        tokens,
+                    ))
+                    .child(small(text, tokens.ink_muted, tokens)),
+            )
         }
         RunState::Finished(report) => {
-            let color = match &report.outcome {
-                ImportOutcome::Committed => tokens.success,
-                ImportOutcome::Cancelled => tokens.warning,
-                ImportOutcome::Failed(_) => tokens.danger,
+            let (fill, ink) = match &report.outcome {
+                ImportOutcome::Committed => (tokens.add_bg, tokens.add_ink),
+                ImportOutcome::Cancelled => (tokens.warning_soft, tokens.warning),
+                ImportOutcome::Failed(_) => (tokens.remove_bg, tokens.danger),
             };
             let mut el = div()
                 .flex()
                 .flex_col()
-                .gap(px(3.0))
-                .p(px(tokens.spacing_sm))
-                .rounded(px(tokens.radius_sm))
-                .bg(with_alpha(color, 0.10))
+                .gap(px(tokens.spacing_xs))
+                .p(px(tokens.spacing_md))
+                .rounded(px(tokens.radius_md))
+                .bg(fill)
                 .border_1()
-                .border_color(with_alpha(color, 0.35))
+                .border_color(tokens.line)
                 .child(
                     div()
-                        .font_family(tokens.font_sans.clone())
-                        .text_size(px(tokens.text_sm))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(color)
+                        .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+                        .text_color(ink)
                         .child(report.summary()),
                 )
                 .child(small(
@@ -968,20 +956,16 @@ fn status_area(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
                         "{} rows read · {} batches · {} ms",
                         report.rows_read, report.batches, report.elapsed_ms
                     ),
-                    tokens.text_muted,
+                    tokens.ink_muted,
                     tokens,
                 ));
             if let ImportOutcome::Failed(ImportFailure::InvalidRow(e)) = &report.outcome
                 && report.errors.is_empty()
             {
-                el = el.child(mono(e.to_string(), tokens.danger, tokens));
+                el = el.child(mono(e.to_string(), tokens.remove_ink, tokens));
             }
             for e in report.errors.iter().take(REPORT_ERRORS_SHOWN) {
-                el = el.child(mono(
-                    clip(&e.to_string(), 140),
-                    tokens.text_secondary,
-                    tokens,
-                ));
+                el = el.child(mono(clip(&e.to_string(), 140), tokens.ink, tokens));
             }
             let hidden = report
                 .errors_total
@@ -989,7 +973,7 @@ fn status_area(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
             if hidden > 0 {
                 el = el.child(small(
                     format!("… and {hidden} more row errors"),
-                    tokens.text_muted,
+                    tokens.ink_muted,
                     tokens,
                 ));
             }
@@ -1000,12 +984,12 @@ fn status_area(dialog: &ImportDialogState, tokens: &ThemeTokens) -> Div {
                     tokens,
                 ));
             }
-            el
+            Some(el)
         }
-        RunState::Idle => match &dialog.error {
-            Some(e) => small(e.clone(), tokens.danger, tokens),
-            None => div(),
-        },
+        RunState::Idle => dialog
+            .error
+            .as_ref()
+            .map(|e| banner(BannerKind::Danger, e.clone(), tokens)),
     }
 }
 
@@ -1038,15 +1022,23 @@ fn footer(
             .on_click(move |_, w, cx| cb(A::Start, w, cx))
             .into_any_element()
     } else {
-        button_base(
-            "import-start-disabled",
-            start_label,
-            ButtonVariant::Secondary,
-            tokens,
-        )
-        .text_color(tokens.text_disabled)
-        .cursor_default()
-        .into_any_element()
+        div()
+            .id("import-start-disabled")
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_center()
+            .h(px(tokens.control_height))
+            .px(px(tokens.spacing_md))
+            .rounded(px(tokens.radius_md))
+            .bg(tokens.bg_raised)
+            .border_1()
+            .border_color(tokens.line)
+            .text_style(&::tokens::TEXT_BODY_MEDIUM, tokens)
+            .text_color(tokens.ink_faint)
+            .cursor_default()
+            .child(start_label)
+            .into_any_element()
     };
     let secondary = if running {
         let cb = Rc::clone(cb);
@@ -1064,7 +1056,7 @@ fn footer(
             } else {
                 "Cancel import"
             },
-            ButtonVariant::Danger,
+            ButtonVariant::Secondary,
             tokens,
         )
         .on_click(move |_, w, cx| cb(A::CancelRun, w, cx))
@@ -1081,6 +1073,10 @@ fn footer(
         .items_center()
         .justify_end()
         .gap(px(tokens.spacing_sm))
+        .px(px(tokens.spacing_xl))
+        .py(px(tokens.spacing_lg))
+        .border_t_1()
+        .border_color(tokens.line)
         .child(secondary)
         .child(start)
 }
