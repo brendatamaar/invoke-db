@@ -841,3 +841,4 @@ impl InvokeDbView {
             .into_any_element()
     }
 }
+                    tab.core.auto_title = false;

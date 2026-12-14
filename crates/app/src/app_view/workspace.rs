@@ -135,7 +135,39 @@ impl InvokeDbView {
         let bound = self.context_profile_id();
         let title = format!("Query {}", self.next_query_number);
         self.next_query_number += 1;
-        self.push_tab(title, bound, None, cx);
+        let id = self.push_tab(title, bound, None, cx);
+        if let Some(tab) = self.editor_tabs.iter_mut().find(|t| t.core.id.0 == id) {
+            tab.core.auto_title = true;
+        }
+    }
+
+    /// Visible title of the tab at `index`. An unnamed query tab is named
+    /// after its connection (`crm_emi_dev`, then `crm_emi_dev 2`, ...), like
+    /// DBeaver; anything else keeps its own title.
+    pub(super) fn tab_display_title(&self, index: usize) -> String {
+        let Some(tab) = self.editor_tabs.get(index) else {
+            return String::new();
+        };
+        let name_of = |t: &EditorTab| {
+            t.core
+                .auto_title
+                .then(|| t.core.profile_id.as_deref())
+                .flatten()
+                .and_then(|pid| self.profiles.iter().find(|p| p.profile.id == pid))
+                .map(|rt| rt.profile.name.clone())
+        };
+        let Some(name) = name_of(tab) else {
+            return tab.core.title.clone();
+        };
+        let nth = self.editor_tabs[..index]
+            .iter()
+            .filter(|t| name_of(t).as_deref() == Some(name.as_str()))
+            .count();
+        if nth == 0 {
+            name
+        } else {
+            format!("{name} {}", nth + 1)
+        }
     }
 
     pub(super) fn open_query_with_sql(
@@ -296,9 +328,9 @@ impl InvokeDbView {
                 Some(TabKind::Diff(_)) => (IconName::Diff, false),
             };
             let title = if dirty {
-                format!("{} •", tab.core.title)
+                format!("{} •", self.tab_display_title(index))
             } else {
-                tab.core.title.clone()
+                self.tab_display_title(index)
             };
             let group = gpui::SharedString::from(format!("tab-{id}"));
             let hover_bg = t.bg_hover;

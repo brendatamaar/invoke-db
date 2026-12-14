@@ -57,6 +57,9 @@ pub struct EditorTabId(pub u64);
 pub struct EditorTabCore {
     pub id: EditorTabId,
     pub title: String,
+    /// `true` while the tab is unnamed: the visible title then follows the
+    /// bound connection (see `InvokeDbView::tab_display_title`).
+    pub auto_title: bool,
     pub file_path: Option<PathBuf>,
     pub profile_id: Option<String>,
     pub needs_connection_picker: bool,
@@ -78,6 +81,7 @@ impl EditorTabCore {
         Self {
             id,
             title: title.into(),
+            auto_title: false,
             file_path: None,
             profile_id,
             needs_connection_picker: false,
@@ -130,6 +134,7 @@ impl EditorTabCore {
             .to_string();
 
         self.title = title.clone();
+        self.auto_title = false;
         self.autocomplete.dismiss();
         self.pending_unsafe_confirm = None;
         self.pending_param_form = None;
@@ -180,6 +185,7 @@ impl EditorTabCore {
             .filter(|s| !s.is_empty())
         {
             self.title = name.to_string();
+            self.auto_title = false;
         }
         let changed = self
             .profile_id
