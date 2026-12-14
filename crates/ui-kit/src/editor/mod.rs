@@ -45,6 +45,19 @@ mod tests {
     use super::*;
     use crate::tokens::ThemeTokens;
 
+    #[test]
+    fn a_theme_change_drops_the_shaped_lines() {
+        use ::tokens::Theme;
+        let mut state = SqlEditorState::new_headless("select 1");
+        state.sync_cache_theme(Theme::Dark);
+        assert_eq!(state.cache_theme, Some(Theme::Dark));
+        state.sync_cache_theme(Theme::Light);
+        assert_eq!(state.cache_theme, Some(Theme::Light));
+        state.invalidate_theme_cache();
+        assert_eq!(state.cache_theme, None);
+        assert!(state.shaped_lines.is_empty() && state.gutter_lines.is_empty());
+    }
+
     fn assert_b1_parity(state: &SqlEditorState, context: &str) {
         let text = state.text();
         let expected_lines = lex_full(&text);
@@ -326,7 +339,9 @@ mod tests {
         ));
 
         let line = "SELECT u.email, created_at, :user_id::int, ${tbl_name}, 'ok', 42 -- note";
-        let full = format!("{line}\nFROM public.users u\nJOIN analytics.active_users_v v ON v.user_id = u.id");
+        let full = format!(
+            "{line}\nFROM public.users u\nJOIN analytics.active_users_v v ON v.user_id = u.id"
+        );
         let ed = SqlEditorState::new_headless(&full);
 
         let ctx = StatementContext::from_line_window(ed.line_cache(), 0..3, Some(&cache));
@@ -338,21 +353,30 @@ mod tests {
         let spans1 = classify_line_with_context(line1, Some(&cache), &ctx);
         let spans2 = classify_line_with_context(line2, Some(&cache), &ctx);
 
-        let find_kind = |src: &str, spans: &[(std::ops::Range<usize>, HighlightKind)], needle: &str| {
-            let pos = src.find(needle).unwrap_or_else(|| panic!("missing {needle:?}"));
-            spans
-                .iter()
-                .find(|(r, _)| r.start == pos && r.end == pos + needle.len())
-                .map(|(_, k)| *k)
-                .unwrap_or_else(|| panic!("no span for {needle:?}"))
-        };
+        let find_kind =
+            |src: &str, spans: &[(std::ops::Range<usize>, HighlightKind)], needle: &str| {
+                let pos = src
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("missing {needle:?}"));
+                spans
+                    .iter()
+                    .find(|(r, _)| r.start == pos && r.end == pos + needle.len())
+                    .map(|(_, k)| *k)
+                    .unwrap_or_else(|| panic!("no span for {needle:?}"))
+            };
 
         assert_eq!(find_kind(line, &spans0, "SELECT"), HighlightKind::Keyword);
         assert_eq!(find_kind(line, &spans0, "email"), HighlightKind::Column);
-        assert_eq!(find_kind(line, &spans0, "created_at"), HighlightKind::Column);
+        assert_eq!(
+            find_kind(line, &spans0, "created_at"),
+            HighlightKind::Column
+        );
         assert_eq!(find_kind(line, &spans0, ":user_id"), HighlightKind::Param);
         assert_eq!(find_kind(line, &spans0, "::int"), HighlightKind::PgCast);
-        assert_eq!(find_kind(line, &spans0, "${tbl_name}"), HighlightKind::SubstVar);
+        assert_eq!(
+            find_kind(line, &spans0, "${tbl_name}"),
+            HighlightKind::SubstVar
+        );
         assert_eq!(find_kind(line, &spans0, "'ok'"), HighlightKind::StringLit);
         assert_eq!(find_kind(line, &spans0, "42"), HighlightKind::Number);
         assert_eq!(find_kind(line, &spans0, "-- note"), HighlightKind::Comment);
@@ -362,8 +386,14 @@ mod tests {
         assert_eq!(find_kind(l1_src, &spans1, "users"), HighlightKind::Table);
 
         let l2_src = "JOIN analytics.active_users_v v ON v.user_id = u.id";
-        assert_eq!(find_kind(l2_src, &spans2, "analytics"), HighlightKind::Schema);
-        assert_eq!(find_kind(l2_src, &spans2, "active_users_v"), HighlightKind::View);
+        assert_eq!(
+            find_kind(l2_src, &spans2, "analytics"),
+            HighlightKind::Schema
+        );
+        assert_eq!(
+            find_kind(l2_src, &spans2, "active_users_v"),
+            HighlightKind::View
+        );
         assert_eq!(find_kind(l2_src, &spans2, "user_id"), HighlightKind::Column);
         let u_id_pos = l2_src.rfind("id").unwrap();
         assert_eq!(
@@ -446,7 +476,8 @@ mod tests {
         let t0 = Instant::now();
         ed.replace_byte_range(edit_pos..edit_pos, "t.created_at, ");
         let visible = (target_line - 1)..(target_line + 39);
-        let ctx = StatementContext::from_line_window(ed.line_cache(), visible.clone(), Some(&schema));
+        let ctx =
+            StatementContext::from_line_window(ed.line_cache(), visible.clone(), Some(&schema));
         let mut total_runs = 0usize;
         for line_idx in visible {
             let line_str = ed.line_content_str(line_idx);
@@ -462,8 +493,16 @@ mod tests {
         let edited_entry = &ed.line_cache().lines()[target_line];
         let edited_spans = classify_line_with_context(edited_entry, Some(&schema), &ctx);
         assert!(edited_spans.iter().any(|(_, k)| *k == HighlightKind::Table));
-        assert!(edited_spans.iter().any(|(_, k)| *k == HighlightKind::Column));
-        assert!(edited_spans.iter().any(|(_, k)| *k == HighlightKind::Schema));
+        assert!(
+            edited_spans
+                .iter()
+                .any(|(_, k)| *k == HighlightKind::Column)
+        );
+        assert!(
+            edited_spans
+                .iter()
+                .any(|(_, k)| *k == HighlightKind::Schema)
+        );
 
         let view_entry = &ed.line_cache().lines()[2_500];
         let view_spans = classify_line_with_context(view_entry, Some(&schema), &ctx);

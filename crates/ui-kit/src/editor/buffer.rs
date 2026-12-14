@@ -17,15 +17,19 @@ use ropey::Rope;
 
 use crate::editor::SqlEditorAction;
 
-pub const DEFAULT_LINE_HEIGHT: f32 = 20.0;
-pub const DEFAULT_SCROLLBAR_WIDTH: f32 = 10.0;
-pub const GUTTER_PAD_LEFT: f32 = 10.0;
-pub const GUTTER_PAD_RIGHT: f32 = 10.0;
-pub const TEXT_PAD_LEFT: f32 = 10.0;
-pub const TEXT_PAD_RIGHT: f32 = 24.0;
-pub const EDITOR_PAD_TOP: f32 = 6.0;
-pub const EDITOR_PAD_BOTTOM: f32 = 24.0;
-pub(crate) const MIN_THUMB_HEIGHT: f32 = 24.0;
+/// One code line: the `code` style line height (20px, equal to `row-diff`).
+pub const DEFAULT_LINE_HEIGHT: f32 = ::tokens::TEXT_CODE.line_height;
+/// Scrollbar track width (`space-3`, as in Invoke Git).
+pub const DEFAULT_SCROLLBAR_WIDTH: f32 = ::tokens::SPACE_3;
+/// Gutter padding around line numbers (`space-3`).
+pub const GUTTER_PAD_LEFT: f32 = ::tokens::SPACE_3;
+pub const GUTTER_PAD_RIGHT: f32 = ::tokens::SPACE_3;
+/// Gap between the gutter divider and the text (`space-3`).
+pub const TEXT_PAD_LEFT: f32 = ::tokens::SPACE_3;
+pub const TEXT_PAD_RIGHT: f32 = ::tokens::SPACE_6;
+pub const EDITOR_PAD_TOP: f32 = ::tokens::SPACE_2;
+pub const EDITOR_PAD_BOTTOM: f32 = ::tokens::SPACE_6;
+pub(crate) const MIN_THUMB_HEIGHT: f32 = ::tokens::SPACE_6;
 pub(crate) const MAX_SHAPED_LINES: usize = 512;
 pub(crate) const MAX_GUTTER_LINES: usize = 512;
 const MAX_UNDO_ENTRIES: usize = 500;
@@ -94,6 +98,9 @@ pub struct SqlEditorState {
     pub(crate) frame_counter: u64,
     pub(crate) shaped_lines: HashMap<usize, CachedShapedLine>,
     pub(crate) gutter_lines: HashMap<(usize, bool), CachedGutterLine>,
+    /// The theme the shaped-line caches were painted with; a paint with a
+    /// different theme drops them so no old colours linger.
+    pub(crate) cache_theme: Option<::tokens::Theme>,
 
     // Deferred action callback wired during `SqlEditorElement::paint` so IME
     // commits (`EntityInputHandler`) notify the host view cleanly.
@@ -137,6 +144,7 @@ impl SqlEditorState {
             frame_counter: 0,
             shaped_lines: HashMap::with_capacity(128),
             gutter_lines: HashMap::with_capacity(128),
+            cache_theme: None,
             action_callback: None,
         }
     }
@@ -223,6 +231,23 @@ impl SqlEditorState {
         self.schema_cache = schema;
         self.schema_generation = self.schema_generation.wrapping_add(1);
         self.shaped_lines.clear();
+    }
+
+    /// Drops every shaped line (code and gutter), so the next paint reshapes
+    /// with the current theme's colours. Paint also does this by itself
+    /// when the theme it is given differs from the one the cache holds.
+    pub fn invalidate_theme_cache(&mut self) {
+        self.shaped_lines.clear();
+        self.gutter_lines.clear();
+        self.cache_theme = None;
+    }
+
+    /// Drops the caches when `theme` is not the one they were shaped with.
+    pub(crate) fn sync_cache_theme(&mut self, theme: ::tokens::Theme) {
+        if self.cache_theme != Some(theme) {
+            self.invalidate_theme_cache();
+            self.cache_theme = Some(theme);
+        }
     }
 
     pub fn schema_cache(&self) -> Option<&Arc<SchemaCache>> {
@@ -718,7 +743,9 @@ impl SqlEditorState {
 
     #[inline]
     pub fn total_height(&self) -> f32 {
-        EDITOR_PAD_TOP + (self.rope.len_lines() as f32 * self.line_height_safe()) + EDITOR_PAD_BOTTOM
+        EDITOR_PAD_TOP
+            + (self.rope.len_lines() as f32 * self.line_height_safe())
+            + EDITOR_PAD_BOTTOM
     }
 
     #[inline]
@@ -754,9 +781,7 @@ impl SqlEditorState {
         }
         let lh = self.line_height_safe();
         let start = ((self.scroll_y - EDITOR_PAD_TOP) / lh).floor().max(0.0) as usize;
-        let end = ((self.scroll_y + vh - EDITOR_PAD_TOP) / lh)
-            .ceil()
-            .max(0.0) as usize;
+        let end = ((self.scroll_y + vh - EDITOR_PAD_TOP) / lh).ceil().max(0.0) as usize;
         let start = start.min(total);
         let end = end.min(total).max(start);
         start..end
@@ -955,9 +980,11 @@ impl SqlEditorState {
             .saturating_sub(unchanged_tail_lines);
 
         // Incremental B1 update (NEVER calls LineCache::build on normal edits!).
-        let relexed =
-            self.line_cache
-                .apply_edit(old_start_line..old_end_exclusive, new_line_count, &self.rope);
+        let relexed = self.line_cache.apply_edit(
+            old_start_line..old_end_exclusive,
+            new_line_count,
+            &self.rope,
+        );
 
         // Invalidate only affected ShapedLine viewport cache entries.
         if new_len_lines == old_len_lines {
@@ -1002,10 +1029,7 @@ impl SqlEditorState {
         }
         let mut next_ch = ch + 1;
         // Treat `\r\n` as one atomic line break when moving/deleting forward.
-        if next_ch < len_chars
-            && self.rope.char(ch) == '\r'
-            && self.rope.char(next_ch) == '\n'
-        {
+        if next_ch < len_chars && self.rope.char(ch) == '\r' && self.rope.char(next_ch) == '\n' {
             next_ch += 1;
         }
         self.rope.char_to_byte(next_ch)
@@ -1039,7 +1063,10 @@ enum WordClass {
 }
 
 fn char_word_class(c: char) -> WordClass {
-    if matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+    if matches!(
+        c,
+        '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}'
+    ) {
         WordClass::LineBreak
     } else if c.is_alphanumeric() || c == '_' {
         WordClass::Word
@@ -1194,7 +1221,10 @@ impl EntityInputHandler for SqlEditorState {
             (text_x0 + xs, text_x0 + xe)
         } else {
             let line_start_char = self.rope.line_to_char(line);
-            let sc = self.rope.byte_to_char(start_byte).saturating_sub(line_start_char);
+            let sc = self
+                .rope
+                .byte_to_char(start_byte)
+                .saturating_sub(line_start_char);
             let ec = self
                 .rope
                 .byte_to_char(end_byte.min(line_end))

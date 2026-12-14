@@ -87,6 +87,8 @@ pub struct VirtualGridState {
     pub(super) row_num_cache: HashMap<(usize, RowVisualState), (ShapedLine, u64)>,
     pub(super) header_cache: HashMap<(usize, u32, bool), ShapedLine>,
     pub(super) fk_glyph_cache: Option<ShapedLine>,
+    /// The theme the shaped caches were painted with.
+    pub(super) cache_theme: Option<::tokens::Theme>,
     pub(super) scratch: String,
 }
 
@@ -126,6 +128,7 @@ impl VirtualGridState {
             row_num_cache: HashMap::with_capacity(256),
             header_cache: HashMap::with_capacity(64),
             fk_glyph_cache: None,
+            cache_theme: None,
             scratch: String::with_capacity(256),
         }
     }
@@ -686,7 +689,10 @@ impl VirtualGridState {
         let oy: f32 = self.viewport_bounds.origin.y.into();
         let w: f32 = self.viewport_bounds.size.width.into();
         Bounds {
-            origin: point(px(ox + w - GRID_SCROLLBAR_THICKNESS), px(oy + GRID_HEADER_HEIGHT)),
+            origin: point(
+                px(ox + w - GRID_SCROLLBAR_THICKNESS),
+                px(oy + GRID_HEADER_HEIGHT),
+            ),
             size: size(px(GRID_SCROLLBAR_THICKNESS), px(self.body_height())),
         }
     }
@@ -719,7 +725,10 @@ impl VirtualGridState {
         let oy: f32 = self.viewport_bounds.origin.y.into();
         let h: f32 = self.viewport_bounds.size.height.into();
         Bounds {
-            origin: point(px(ox + GRID_ROW_NUM_WIDTH), px(oy + h - GRID_SCROLLBAR_THICKNESS)),
+            origin: point(
+                px(ox + GRID_ROW_NUM_WIDTH),
+                px(oy + h - GRID_SCROLLBAR_THICKNESS),
+            ),
             size: size(px(self.body_width()), px(GRID_SCROLLBAR_THICKNESS)),
         }
     }
@@ -835,6 +844,23 @@ impl VirtualGridState {
         self.cell_cache.clear();
         self.row_num_cache.clear();
         self.header_cache.clear();
+    }
+
+    /// Drops every shaped cell, header, row number and the FK glyph, so the
+    /// next paint reshapes with the current theme's colours. Paint also
+    /// does this by itself when its tokens' theme differs from the cache's.
+    pub fn invalidate_theme_cache(&mut self) {
+        self.invalidate_all_caches();
+        self.fk_glyph_cache = None;
+        self.cache_theme = None;
+    }
+
+    /// Drops the caches when `theme` is not the one they were shaped with.
+    pub(super) fn sync_cache_theme(&mut self, theme: ::tokens::Theme) {
+        if self.cache_theme != Some(theme) {
+            self.invalidate_theme_cache();
+            self.cache_theme = Some(theme);
+        }
     }
 
     #[cfg(test)]

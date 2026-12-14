@@ -10,3 +10,7 @@ db-core = { workspace = true }
 db-sql = { workspace = true }
 gpui = { workspace = true }
 ropey = { workspace = true }
+tokens = { workspace = true }
+
+[dev-dependencies]
+proptest = { workspace = true }

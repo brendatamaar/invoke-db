@@ -4,28 +4,43 @@ use std::rc::Rc;
 
 use gpui::{
     App, Bounds, ContentMask, Corners, DefiniteLength, DispatchPhase, Element, ElementId, Entity,
-    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
-    ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, Window, fill, hsla, point, px,
-    size,
+    GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId, Length,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta,
+    ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, Window, fill, point, px, size,
 };
 
-use crate::icon::{IconName, paint_icon};
+use crate::icon::{ICON_SIZE_SM, IconName, paint_icon};
 use crate::tokens::{ThemeTokens, theme};
 
-pub const DEFAULT_ROW_HEIGHT: f32 = 26.0;
-pub const DEFAULT_INDENT_WIDTH: f32 = 14.0;
-pub const DEFAULT_SCROLLBAR_WIDTH: f32 = 10.0;
-pub const ROW_PAD_LEFT: f32 = 10.0;
-pub const ROW_PAD_RIGHT: f32 = 12.0;
-pub const CHEVRON_WIDTH: f32 = 14.0;
+/// Row height: `row-list` (28px).
+pub const DEFAULT_ROW_HEIGHT: f32 = ::tokens::ROW_LIST;
+/// One indentation level (the commit-graph `lane` width, 14px).
+pub const DEFAULT_INDENT_WIDTH: f32 = ::tokens::LANE;
+/// Scrollbar track width (`space-3`, as in Invoke Git).
+pub const DEFAULT_SCROLLBAR_WIDTH: f32 = ::tokens::SPACE_3;
+/// Row padding before the chevron (`space-2`).
+pub const ROW_PAD_LEFT: f32 = ::tokens::SPACE_2;
+/// Row padding after the label/detail (`space-3`).
+pub const ROW_PAD_RIGHT: f32 = ::tokens::SPACE_3;
+/// Slot of the disclosure chevron.
+pub const CHEVRON_WIDTH: f32 = ::tokens::LANE;
 /// Slot of the kind icon (or the status dot of a connection).
-pub const KIND_SLOT_WIDTH: f32 = 13.0;
+pub const KIND_SLOT_WIDTH: f32 = ICON_SIZE_SM;
 /// Width of the hover "more actions" button on connection rows.
-pub const MORE_WIDTH: f32 = 22.0;
-/// Horizontal inset of the rounded hover/selection background.
-const ROW_INSET: f32 = 6.0;
+pub const MORE_WIDTH: f32 = ::tokens::ROW_DIFF + ::tokens::SPACE_1 / 2.0;
+/// Horizontal inset of the rounded hover/selection background (`space-1`).
+const ROW_INSET: f32 = ::tokens::SPACE_1;
+/// Gap between the chevron, the kind icon and the label (`space-1`).
+const SLOT_GAP: f32 = ::tokens::SPACE_1;
+/// Chevron glyph size (`space-3`).
+const CHEVRON_GLYPH: f32 = ::tokens::SPACE_3;
+/// Status dot diameter for connection rows.
+const STATUS_DOT: f32 = ::tokens::SPACE_2;
+/// Vertical inset of the filter-match highlight inside a row (`space-1`).
+const MATCH_INSET_Y: f32 = ::tokens::SPACE_1;
 const MIN_LABEL_WIDTH: f32 = 48.0;
-const MIN_THUMB_HEIGHT: f32 = 24.0;
+/// The thumb never gets shorter than this (`space-6`), so it stays easy to grab.
+const MIN_THUMB_HEIGHT: f32 = ::tokens::SPACE_6;
 const MAX_SHAPE_CACHE_ENTRIES: usize = 512;
 const MAX_LABEL_PREVIEW_CHARS: usize = 256;
 
@@ -105,6 +120,8 @@ pub struct VirtualTreeState {
     last_viewport_width_px: u32,
     label_cache: HashMap<RowCacheKey, CachedLine>,
     detail_cache: HashMap<RowCacheKey, CachedLine>,
+    /// The theme the shaped caches were painted with.
+    cache_theme: Option<::tokens::Theme>,
     /// Lower-case filter text; matching label parts are highlighted.
     highlight: String,
 }
@@ -131,6 +148,7 @@ impl VirtualTreeState {
             last_viewport_width_px: 0,
             label_cache: HashMap::with_capacity(MAX_SHAPE_CACHE_ENTRIES),
             detail_cache: HashMap::with_capacity(MAX_SHAPE_CACHE_ENTRIES / 2),
+            cache_theme: None,
             highlight: String::new(),
         }
     }
@@ -345,6 +363,22 @@ impl VirtualTreeState {
         self.detail_cache.clear();
     }
 
+    /// Drops the shaped labels and details so the next paint reshapes them
+    /// with the current theme's colours. Paint also does this by itself
+    /// when its tokens' theme differs from the cache's.
+    pub fn invalidate_theme_cache(&mut self) {
+        self.clear_text_cache();
+        self.cache_theme = None;
+    }
+
+    /// Drops the caches when `theme` is not the one they were shaped with.
+    fn sync_cache_theme(&mut self, theme: ::tokens::Theme) {
+        if self.cache_theme != Some(theme) {
+            self.invalidate_theme_cache();
+            self.cache_theme = Some(theme);
+        }
+    }
+
     fn evict_cache_if_needed(&mut self) {
         if self.label_cache.len() > MAX_SHAPE_CACHE_ENTRIES {
             let cutoff = self.frame_counter.saturating_sub(2);
@@ -555,6 +589,7 @@ impl Element for VirtualTreeElement {
         let font_sans = tokens.sans_font();
 
         self.state.update(cx, |state, cx| {
+            state.sync_cache_theme(tokens.theme_mode);
             state.frame_counter = state.frame_counter.wrapping_add(1);
             let frame_id = state.frame_counter;
             let width_px = bw.round().max(0.0) as u32;
@@ -577,6 +612,9 @@ impl Element for VirtualTreeElement {
             let visible = state.visible_range();
 
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                // The tree sits on its own panel surface.
+                window.paint_quad(fill(bounds, tokens.bg_panel));
+
                 for row in visible {
                     let node = &state.nodes[row];
                     let row_y = oy + (row as f32 * rh) - scroll_y;
@@ -590,18 +628,34 @@ impl Element for VirtualTreeElement {
                                 size: size(px((content_w - 2.0 * ROW_INSET).max(0.0)), px(rh)),
                             },
                             if is_selected {
-                                tokens.bg_selected
+                                tokens.bg_raised
                             } else {
                                 tokens.bg_hover
                             },
                         );
-                        quad.corner_radii = Corners::all(px(tokens.radius_sm));
+                        quad.corner_radii = Corners::all(px(tokens.radius_md));
                         window.paint_quad(quad);
                     }
 
+                    // 0. Indentation guides: one 1px `line` per ancestor level,
+                    //    centred under that level's chevron.
+                    for level in 0..node.depth {
+                        let guide_x = ox
+                            + ROW_PAD_LEFT
+                            + (level as f32 * indent_w)
+                            + (CHEVRON_WIDTH * 0.5).floor();
+                        window.paint_quad(fill(
+                            Bounds {
+                                origin: point(px(guide_x), px(row_y)),
+                                size: size(px(1.0), px(rh)),
+                            },
+                            tokens.line,
+                        ));
+                    }
+
                     let chevron_x = ox + ROW_PAD_LEFT + (node.depth as f32 * indent_w);
-                    let icon_x = chevron_x + CHEVRON_WIDTH + 3.0;
-                    let label_x = icon_x + KIND_SLOT_WIDTH + 7.0;
+                    let icon_x = chevron_x + CHEVRON_WIDTH + SLOT_GAP;
+                    let label_x = icon_x + KIND_SLOT_WIDTH + SLOT_GAP * 1.5;
                     let kind = node.kind;
                     let square = |x: f32, side: f32| Bounds {
                         origin: point(px(x), px(row_y + (rh - side) * 0.5)),
@@ -615,40 +669,56 @@ impl Element for VirtualTreeElement {
                         } else {
                             IconName::ChevronRight
                         };
-                        paint_icon(name, square(chevron_x + 1.5, 11.0), tokens.text_muted, window);
+                        paint_icon(
+                            name,
+                            square(
+                                chevron_x + (CHEVRON_WIDTH - CHEVRON_GLYPH) * 0.5,
+                                CHEVRON_GLYPH,
+                            ),
+                            tokens.ink_faint,
+                            window,
+                        );
                     }
 
                     // 2. Status dot for connections, monochrome icon for objects
                     if let Some(status) = node.status {
                         let color = match status {
-                            NodeStatus::Off => tokens.text_disabled,
+                            NodeStatus::Off => tokens.ink_faint,
                             NodeStatus::Busy => tokens.warning,
-                            NodeStatus::On => tokens.success,
+                            NodeStatus::On => tokens.add_ink,
                             NodeStatus::Error => tokens.danger,
                         };
-                        let mut dot = fill(square(icon_x + 3.0, 7.0), color);
-                        dot.corner_radii = Corners::all(px(3.5));
+                        let mut dot = fill(
+                            square(icon_x + (KIND_SLOT_WIDTH - STATUS_DOT) * 0.5, STATUS_DOT),
+                            color,
+                        );
+                        dot.corner_radii = Corners::all(px(STATUS_DOT * 0.5));
                         window.paint_quad(dot);
                     } else {
                         let color = if is_selected {
-                            tokens.text_secondary
+                            tokens.ink
                         } else {
-                            tokens.text_muted
+                            tokens.ink_muted
                         };
-                        paint_icon(kind_icon(kind), square(icon_x, KIND_SLOT_WIDTH), color, window);
+                        paint_icon(
+                            kind_icon(kind),
+                            square(icon_x, KIND_SLOT_WIDTH),
+                            color,
+                            window,
+                        );
                     }
 
                     // 3. Trailing "more" button and detail, shown on demand only
                     let mut right_edge = content_right - ROW_PAD_RIGHT;
                     if is_hovered && kind == TreeNodeKind::Connection {
-                        right_edge -= MORE_WIDTH - 6.0;
+                        right_edge -= MORE_WIDTH - SLOT_GAP;
                         paint_icon(
                             IconName::More,
-                            square(right_edge + 2.0, 13.0),
-                            tokens.text_secondary,
+                            square(right_edge + SLOT_GAP / 2.0, ICON_SIZE_SM),
+                            tokens.ink_muted,
                             window,
                         );
-                        right_edge -= 4.0;
+                        right_edge -= SLOT_GAP;
                     }
                     let avail_total_w = (right_edge - label_x).max(0.0);
                     let mut label_avail_w = avail_total_w;
@@ -670,9 +740,9 @@ impl Element for VirtualTreeElement {
                             let entry = state.detail_cache.entry(dkey).or_insert_with(|| {
                                 let shaped = shape_truncated_line(
                                     detail_text.as_ref(),
-                                    px(tokens.text_xs),
+                                    px(tokens.text_sm),
                                     font_sans.clone(),
-                                    tokens.text_muted,
+                                    tokens.ink_muted,
                                     detail_max_w,
                                     window,
                                 );
@@ -714,11 +784,7 @@ impl Element for VirtualTreeElement {
                         };
                         if !state.label_cache.contains_key(&lkey) {
                             let label_text = state.nodes[row].label.clone();
-                            let label_color = if is_selected {
-                                tokens.text_primary
-                            } else {
-                                tokens.text_secondary
-                            };
+                            let label_color = tokens.ink;
                             let shaped = shape_truncated_line(
                                 label_text.as_ref(),
                                 px(tokens.text_md),
@@ -752,18 +818,13 @@ impl Element for VirtualTreeElement {
                                             Bounds {
                                                 origin: point(
                                                     px(label_x) + from,
-                                                    px(row_y + 5.0),
+                                                    px(row_y + MATCH_INSET_Y),
                                                 ),
-                                                size: size(to - from, px(rh - 10.0)),
+                                                size: size(to - from, px(rh - 2.0 * MATCH_INSET_Y)),
                                             },
-                                            hsla(
-                                                tokens.accent.h,
-                                                tokens.accent.s,
-                                                tokens.accent.l,
-                                                0.22,
-                                            ),
+                                            tokens.accent_soft,
                                         );
-                                        mark.corner_radii = Corners::all(px(2.0));
+                                        mark.corner_radii = Corners::all(px(tokens.radius_sm));
                                         window.paint_quad(mark);
                                     }
                                     let _ = entry.line.paint(
@@ -782,13 +843,12 @@ impl Element for VirtualTreeElement {
                 if let (Some(track), Some(thumb)) = (track_rect, thumb_rect) {
                     window.paint_quad(fill(track, tokens.scrollbar_track()));
                     let thumb_color = if state.drag_thumb.is_some() {
-                        let base = tokens.scrollbar_thumb();
-                        hsla(base.h, base.s, (base.l + 0.12).min(1.0), 0.95)
+                        tokens.scrollbar_thumb_active()
                     } else {
                         tokens.scrollbar_thumb()
                     };
                     let mut thumb_quad = fill(thumb, thumb_color);
-                    thumb_quad.corner_radii = Corners::all(px(3.0));
+                    thumb_quad.corner_radii = Corners::all(px(tokens.radius_sm));
                     window.paint_quad(thumb_quad);
                 }
             });
@@ -999,13 +1059,14 @@ mod tests {
     #[test]
     fn visible_range_slices_10k_nodes_in_o1_at_top_middle_and_bottom() {
         let mut state = VirtualTreeState::new();
-        state.viewport_bounds = viewport(0.0, 0.0, 280.0, 260.0); // exactly 10 rows tall
+        let rh = DEFAULT_ROW_HEIGHT;
+        state.viewport_bounds = viewport(0.0, 0.0, 280.0, 10.0 * rh); // exactly 10 rows tall
         state.set_nodes(make_nodes(10_000));
 
         assert_eq!(state.len(), 10_000);
         assert!(!state.is_empty());
-        assert_eq!(state.total_height(), 260_000.0);
-        assert_eq!(state.max_scroll_y(), 259_740.0);
+        assert_eq!(state.total_height(), 10_000.0 * rh);
+        assert_eq!(state.max_scroll_y(), 9_990.0 * rh);
 
         // Top
         assert_eq!(state.visible_range(), 0..10);
@@ -1022,6 +1083,19 @@ mod tests {
         // Bottom
         state.scroll_y = state.max_scroll_y();
         assert_eq!(state.visible_range(), 9_990..10_000);
+    }
+
+    #[test]
+    fn a_theme_change_drops_the_shaped_labels() {
+        use ::tokens::Theme;
+        let mut tree = VirtualTreeState::new();
+        tree.sync_cache_theme(Theme::Light);
+        assert_eq!(tree.cache_theme, Some(Theme::Light));
+        tree.sync_cache_theme(Theme::Dark);
+        assert_eq!(tree.cache_theme, Some(Theme::Dark));
+        tree.invalidate_theme_cache();
+        assert_eq!(tree.cache_theme, None);
+        assert!(tree.label_cache.is_empty() && tree.detail_cache.is_empty());
     }
 
     #[test]
@@ -1073,13 +1147,21 @@ mod tests {
         assert!(state.thumb_rect().is_none());
         assert!(state.scrollbar_track_rect().is_none());
 
-        // 20 rows (520px total) in 260px viewport -> thumb is 50% of track height
+        // 20 rows in a 260px viewport -> thumb is track * track / content
         state.set_nodes(make_nodes(20));
         let top_thumb = state.thumb_rect().expect("scrollbar should be visible");
+        let content = 20.0 * state.row_height;
         assert_eq!(f32::from(top_thumb.origin.y), 20.0);
-        assert_eq!(f32::from(top_thumb.size.height), 130.0);
-        assert_eq!(f32::from(top_thumb.origin.x), 10.0 + 280.0 - 10.0 + 2.0);
-        assert_eq!(f32::from(top_thumb.size.width), 6.0);
+        assert!((f32::from(top_thumb.size.height) - 260.0 * 260.0 / content).abs() < 1e-3);
+        // The thumb is inset 2px inside the 12px (`space-3`) track.
+        assert_eq!(
+            f32::from(top_thumb.origin.x),
+            10.0 + 280.0 - DEFAULT_SCROLLBAR_WIDTH + 2.0
+        );
+        assert_eq!(
+            f32::from(top_thumb.size.width),
+            DEFAULT_SCROLLBAR_WIDTH - 4.0
+        );
 
         // Scrolled to bottom -> thumb ends at bottom of track
         state.scroll_y = state.max_scroll_y();
@@ -1102,26 +1184,35 @@ mod tests {
         state.set_nodes(make_nodes(10_000));
 
         // Row 0: depth 0, expandable = true.
-        // Chevron x is [10 + 10, 10 + 10 + 14) = [20, 34).
-        assert_eq!(state.hit_test_row(point(px(22.0), px(25.0))), Some((0, true)));
-        assert_eq!(state.hit_test_row(point(px(80.0), px(25.0))), Some((0, false)));
+        // Chevron x is [10 + 8, 10 + 8 + 14) = [18, 32).
+        assert_eq!(
+            state.hit_test_row(point(px(22.0), px(25.0))),
+            Some((0, true))
+        );
+        assert_eq!(
+            state.hit_test_row(point(px(80.0), px(25.0))),
+            Some((0, false))
+        );
 
         // Row 1: depth 1, expandable = false -> chevron region still returns false
         let row1_chevron_x = 10.0 + ROW_PAD_LEFT + state.indent_width + 4.0;
         assert_eq!(
-            state.hit_test_row(point(px(row1_chevron_x), px(20.0 + 26.0 + 5.0))),
+            state.hit_test_row(point(px(row1_chevron_x), px(20.0 + state.row_height + 5.0))),
             Some((1, false))
         );
 
         // Row 2: depth 2, expandable = true -> chevron shifted by 2 * indent_width
         let row2_chevron_x = 10.0 + ROW_PAD_LEFT + 2.0 * state.indent_width + 4.0;
         assert_eq!(
-            state.hit_test_row(point(px(row2_chevron_x), px(20.0 + 52.0 + 5.0))),
+            state.hit_test_row(point(
+                px(row2_chevron_x),
+                px(20.0 + 2.0 * state.row_height + 5.0)
+            )),
             Some((2, true))
         );
         // Left of row 2 chevron is not chevron
         assert_eq!(
-            state.hit_test_row(point(px(20.0), px(20.0 + 52.0 + 5.0))),
+            state.hit_test_row(point(px(20.0), px(20.0 + 2.0 * state.row_height + 5.0))),
             Some((2, false))
         );
 
@@ -1132,7 +1223,7 @@ mod tests {
             Some((1000, false))
         );
 
-        // Scrollbar area (x >= 10 + 280 - 10 = 280) returns None
+        // Scrollbar area (x >= 10 + 280 - 12 = 278) returns None
         assert_eq!(state.hit_test_row(point(px(285.0), px(25.0))), None);
 
         // Out of viewport bounds returns None

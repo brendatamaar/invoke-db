@@ -14,7 +14,7 @@ use gpui::{
     Element, ElementId, ElementInputHandler, Entity, GlobalElementId, Hitbox, HitboxBehavior,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Length, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollWheelEvent, SharedString, Style,
-    TextRun, Window, fill, hsla, point, px, size,
+    TextRun, Window, fill, point, px, size,
 };
 
 use crate::editor::buffer::{
@@ -181,9 +181,10 @@ impl Element for SqlEditorElement {
         // Set I-beam cursor over editable text area.
         window.set_cursor_style(CursorStyle::IBeam, &prepaint.text_hitbox);
 
-        let font_size = px(tokens.text_md);
-        let gutter_font_size = px(tokens.text_xs);
+        let font_size = px(::tokens::TEXT_CODE.font_size);
+        let gutter_font_size = px(::tokens::TEXT_CODE_SMALL.font_size);
         let mono_font = tokens.mono_font();
+        let gutter_font = tokens.font(&::tokens::TEXT_CODE_SMALL);
         let on_action_for_state = self.on_action.clone();
 
         // Measure monospace single-digit advance width once per paint for crisp gutter sizing.
@@ -193,7 +194,7 @@ impl Element for SqlEditorElement {
             &[TextRun {
                 len: 1,
                 font: mono_font.clone(),
-                color: tokens.text_primary,
+                color: tokens.ink,
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -204,6 +205,7 @@ impl Element for SqlEditorElement {
 
         self.state.update(cx, |state, cx| {
             state.action_callback = Some(on_action_for_state);
+            state.sync_cache_theme(tokens.theme_mode);
             state.approx_char_width = char_w;
             state.frame_counter = state.frame_counter.wrapping_add(1);
             let frame_id = state.frame_counter;
@@ -243,36 +245,20 @@ impl Element for SqlEditorElement {
             state.cursor_screen_position = None;
 
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                // 1. Editor & gutter backgrounds + gutter separator hairline
-                window.paint_quad(fill(bounds, tokens.bg_input));
-                window.paint_quad(fill(
-                    Bounds {
-                        origin: point(px(ox), px(oy)),
-                        size: size(px(gw), px(bh)),
-                    },
-                    tokens.bg_sidebar,
-                ));
+                // 1. Editor and gutter share the `bg-panel` surface; a 1px `line`
+                //    divides them.
+                window.paint_quad(fill(bounds, tokens.bg_panel));
                 window.paint_quad(fill(
                     Bounds {
                         origin: point(px(text_area_x), px(oy)),
                         size: size(px(1.0), px(bh)),
                     },
-                    tokens.border_subtle,
+                    tokens.line,
                 ));
 
-                // 2. Active-line highlight + gutter line numbers
-                let active_line_bg = hsla(
-                    tokens.bg_surface.h,
-                    tokens.bg_surface.s,
-                    tokens.bg_surface.l,
-                    0.55,
-                );
-                let active_gutter_bg = hsla(
-                    tokens.bg_surface.h,
-                    tokens.bg_surface.s,
-                    tokens.bg_surface.l,
-                    0.45,
-                );
+                // 2. Active-line highlight (`bg-raised`) + gutter line numbers
+                let active_line_bg = tokens.bg_raised;
+                let active_gutter_bg = tokens.bg_raised;
 
                 for line_idx in visible.clone() {
                     let line_y = oy + EDITOR_PAD_TOP + (line_idx as f32 * lh) - scroll_y;
@@ -300,13 +286,13 @@ impl Element for SqlEditorElement {
                     let g_entry = state.gutter_lines.entry(gkey).or_insert_with(|| {
                         let num_str: SharedString = (line_idx + 1).to_string().into();
                         let color = if is_active {
-                            tokens.text_secondary
+                            tokens.ink_muted
                         } else {
-                            tokens.text_disabled
+                            tokens.ink_faint
                         };
                         let run = TextRun {
                             len: num_str.len(),
-                            font: mono_font.clone(),
+                            font: gutter_font.clone(),
                             color,
                             background_color: None,
                             underline: None,
@@ -326,7 +312,8 @@ impl Element for SqlEditorElement {
                     g_entry.last_used_frame = frame_id;
                     let num_w: f32 = g_entry.line.width.into();
                     let num_x = (ox + gw - GUTTER_PAD_RIGHT - num_w).max(ox + 2.0);
-                    let num_y = line_y + ((lh - tokens.text_xs) * 0.5 - 1.0).max(0.0);
+                    // `paint` centres the glyphs in `lh`, so numbers share the code baseline band.
+                    let num_y = line_y;
                     let _ = g_entry
                         .line
                         .paint(point(px(num_x), px(num_y)), px(lh), window, cx);
@@ -337,8 +324,9 @@ impl Element for SqlEditorElement {
                     origin: point(px(text_area_x + 1.0), px(oy)),
                     size: size(px((text_area_w - 1.0).max(0.0)), px(bh)),
                 };
-                let selection_bg = hsla(tokens.accent.h, tokens.accent.s, tokens.accent.l, 0.28);
-                let text_y_offset = ((lh - tokens.text_md) * 0.5 - 1.5).max(0.0);
+                let selection_bg = tokens.accent_soft;
+                // `ShapedLine::paint` centres the glyphs vertically in `lh`.
+                let text_y_offset = 0.0;
 
                 window.with_content_mask(Some(ContentMask { bounds: text_clip }), |window| {
                     for line_idx in visible {
@@ -487,7 +475,7 @@ impl Element for SqlEditorElement {
                                         origin: point(px(caret_x), px(line_y + 2.0)),
                                         size: size(px(2.0), px((lh - 4.0).max(8.0))),
                                     },
-                                    tokens.accent_hover,
+                                    tokens.accent,
                                 ));
                             }
                         }
@@ -498,13 +486,12 @@ impl Element for SqlEditorElement {
                 if let (Some(track), Some(thumb)) = (track_rect, thumb_rect) {
                     window.paint_quad(fill(track, tokens.scrollbar_track()));
                     let thumb_color = if state.drag_thumb.is_some() {
-                        let base = tokens.scrollbar_thumb();
-                        hsla(base.h, base.s, (base.l + 0.12).min(1.0), 0.95)
+                        tokens.scrollbar_thumb_active()
                     } else {
                         tokens.scrollbar_thumb()
                     };
                     let mut thumb_quad = fill(thumb, thumb_color);
-                    thumb_quad.corner_radii = Corners::all(px(3.0));
+                    thumb_quad.corner_radii = Corners::all(px(tokens.radius_sm));
                     window.paint_quad(thumb_quad);
                 }
             });

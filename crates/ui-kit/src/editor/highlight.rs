@@ -12,7 +12,7 @@ use std::ops::Range;
 
 use db_core::schema::{ObjectKind, SchemaCache, TableInfo};
 use db_sql::{LineCache, LineEntry, Token, TokenKind};
-use gpui::{FontStyle, FontWeight, Hsla, TextRun, UnderlineStyle, hsla, px};
+use gpui::{FontStyle, FontWeight, Hsla, TextRun, UnderlineStyle, px};
 
 use crate::tokens::ThemeTokens;
 
@@ -180,9 +180,7 @@ impl<'a> StatementContext<'a> {
     }
 
     fn has_column(&self, name: &str) -> bool {
-        self.tables
-            .iter()
-            .any(|t| table_has_column(t, name))
+        self.tables.iter().any(|t| table_has_column(t, name))
     }
 
     fn recompute_fingerprint(&mut self) {
@@ -395,30 +393,36 @@ fn classify_ident(
     HighlightKind::Plain
 }
 
-/// Maps a [`HighlightKind`] to its dark-theme color derived from [`ThemeTokens`].
+/// The palette colour of a [`HighlightKind`], from Invoke Git's `Palette`.
 ///
-/// Every token category — especially `:param` vs `${subst}` vs `::cast`,
-/// keywords, strings, comments, numbers, tables, views, schemas, and columns —
-/// receives a distinct, legible color.
-pub fn highlight_color(kind: HighlightKind, tokens: &ThemeTokens) -> Hsla {
+/// Every category reads in both themes: `ink`, `ink-muted`, `accent`,
+/// `add-ink` and `warning` meet 4.5:1 on `bg-panel`, and the lane colours
+/// meet 3:1. `:param`, `${subst}` and `::cast` each take a different lane,
+/// and tables and views use the same lanes as their schema-tree badges.
+pub fn highlight_rgba(kind: HighlightKind, palette: &::tokens::Palette) -> ::tokens::Rgba {
+    let p = palette;
     match kind {
-        HighlightKind::Plain => tokens.text_primary,
-        HighlightKind::Keyword => tokens.accent_hover,
-        HighlightKind::StringLit => hsla(98.0 / 360.0, 0.54, 0.62, 1.0),
-        HighlightKind::DollarQuote => hsla(84.0 / 360.0, 0.58, 0.60, 1.0),
-        HighlightKind::Comment => tokens.text_muted,
-        HighlightKind::Number => tokens.warning,
-        HighlightKind::Param => tokens.info,
-        HighlightKind::SubstVar => hsla(332.0 / 360.0, 0.80, 0.68, 1.0),
-        HighlightKind::PgCast => hsla(286.0 / 360.0, 0.64, 0.72, 1.0),
-        HighlightKind::Operator => tokens.text_secondary,
-        HighlightKind::Punctuation => hsla(220.0 / 360.0, 0.10, 0.62, 1.0),
-        HighlightKind::Schema => tokens.badge_schema,
-        HighlightKind::Table => tokens.badge_table,
-        HighlightKind::View => tokens.badge_view,
-        HighlightKind::Column => hsla(210.0 / 360.0, 0.64, 0.78, 1.0),
-        HighlightKind::Unknown => tokens.danger,
+        HighlightKind::Plain => p.ink,
+        HighlightKind::Keyword => p.accent,
+        HighlightKind::StringLit | HighlightKind::DollarQuote => p.add_ink,
+        HighlightKind::Comment => p.ink_faint,
+        HighlightKind::Number => p.warning,
+        HighlightKind::Param => p.lane_7,
+        HighlightKind::SubstVar => p.lane_4,
+        HighlightKind::PgCast => p.lane_8,
+        HighlightKind::Operator | HighlightKind::Punctuation => p.ink_muted,
+        HighlightKind::Schema => p.ink_muted,
+        HighlightKind::Table => p.lane_2,
+        HighlightKind::View => p.lane_6,
+        HighlightKind::Column => p.ink,
+        HighlightKind::Unknown => p.danger,
     }
+}
+
+/// Maps a [`HighlightKind`] to its colour for the theme `tokens` were built
+/// from (see [`highlight_rgba`]).
+pub fn highlight_color(kind: HighlightKind, tokens: &ThemeTokens) -> Hsla {
+    crate::convert::hsla(highlight_rgba(kind, tokens.palette))
 }
 
 /// Builds contiguous GPUI [`TextRun`]s covering `0..line_text.len()` with zero
@@ -472,43 +476,44 @@ pub fn build_text_runs(
 
     let underline_style = UnderlineStyle {
         thickness: px(1.5),
-        color: Some(tokens.accent_hover),
+        color: Some(tokens.accent),
         wavy: false,
     };
 
     let mut runs: Vec<TextRun> = Vec::with_capacity(covered.len() + 2);
 
-    let push_segment = |runs: &mut Vec<TextRun>, seg_len: usize, kind: HighlightKind, underlined: bool| {
-        if seg_len == 0 {
-            return;
-        }
-        let color = highlight_color(kind, tokens);
-        let font = match kind {
-            HighlightKind::Keyword => keyword_font.clone(),
-            HighlightKind::Comment => comment_font.clone(),
-            HighlightKind::Param | HighlightKind::SubstVar => param_font.clone(),
-            _ => base_font.clone(),
-        };
-        let underline = underlined.then_some(underline_style);
+    let push_segment =
+        |runs: &mut Vec<TextRun>, seg_len: usize, kind: HighlightKind, underlined: bool| {
+            if seg_len == 0 {
+                return;
+            }
+            let color = highlight_color(kind, tokens);
+            let font = match kind {
+                HighlightKind::Keyword => keyword_font.clone(),
+                HighlightKind::Comment => comment_font.clone(),
+                HighlightKind::Param | HighlightKind::SubstVar => param_font.clone(),
+                _ => base_font.clone(),
+            };
+            let underline = underlined.then_some(underline_style);
 
-        // Merge adjacent runs with identical styling to minimize GPUI shaping work.
-        if let Some(last) = runs.last_mut()
-            && last.color == color
-            && last.font == font
-            && last.underline == underline
-        {
-            last.len += seg_len;
-            return;
-        }
-        runs.push(TextRun {
-            len: seg_len,
-            font,
-            color,
-            background_color: None,
-            underline,
-            strikethrough: None,
-        });
-    };
+            // Merge adjacent runs with identical styling to minimize GPUI shaping work.
+            if let Some(last) = runs.last_mut()
+                && last.color == color
+                && last.font == font
+                && last.underline == underline
+            {
+                last.len += seg_len;
+                return;
+            }
+            runs.push(TextRun {
+                len: seg_len,
+                font,
+                color,
+                background_color: None,
+                underline,
+                strikethrough: None,
+            });
+        };
 
     for (range, kind) in covered {
         match &marked {
@@ -532,4 +537,94 @@ pub fn build_text_runs(
     }
 
     runs
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    const ALL: [HighlightKind; 16] = [
+        HighlightKind::Plain,
+        HighlightKind::Keyword,
+        HighlightKind::StringLit,
+        HighlightKind::DollarQuote,
+        HighlightKind::Comment,
+        HighlightKind::Number,
+        HighlightKind::Param,
+        HighlightKind::SubstVar,
+        HighlightKind::PgCast,
+        HighlightKind::Operator,
+        HighlightKind::Punctuation,
+        HighlightKind::Schema,
+        HighlightKind::Table,
+        HighlightKind::View,
+        HighlightKind::Column,
+        HighlightKind::Unknown,
+    ];
+
+    #[test]
+    fn every_syntax_colour_reads_on_the_editor_in_both_themes() {
+        for theme in ::tokens::Theme::ALL {
+            let p = theme.palette();
+            for kind in ALL {
+                let color = highlight_rgba(kind, p);
+                // The editor surface and its active-line band.
+                for (name, bg) in [("bg-panel", p.bg_panel), ("bg-raised", p.bg_raised)] {
+                    let r = color.contrast_ratio(bg);
+                    assert!(r >= 3.0, "{kind:?} on {name} in {theme:?}: {r:.2}");
+                }
+                // Selected text stays readable on the `accent-soft` selection.
+                let r = color.contrast_ratio(p.accent_soft);
+                assert!(r >= 3.0, "{kind:?} on accent-soft in {theme:?}: {r:.2}");
+            }
+            // Plain text, keywords, strings and numbers are body text: 4.5:1.
+            for kind in [
+                HighlightKind::Plain,
+                HighlightKind::Keyword,
+                HighlightKind::StringLit,
+                HighlightKind::Number,
+                HighlightKind::Comment,
+            ] {
+                let r = highlight_rgba(kind, p).contrast_ratio(p.bg_panel);
+                assert!(r >= 4.5, "{kind:?} in {theme:?}: {r:.2}");
+            }
+        }
+    }
+
+    #[test]
+    fn placeholder_kinds_and_identifiers_are_distinct_in_both_themes() {
+        for theme in ::tokens::Theme::ALL {
+            let p = theme.palette();
+            let c = |k| highlight_rgba(k, p);
+            let distinct = [
+                HighlightKind::Keyword,
+                HighlightKind::StringLit,
+                HighlightKind::Number,
+                HighlightKind::Param,
+                HighlightKind::SubstVar,
+                HighlightKind::PgCast,
+                HighlightKind::Table,
+                HighlightKind::View,
+                HighlightKind::Plain,
+            ];
+            for (i, a) in distinct.iter().enumerate() {
+                for b in &distinct[i + 1..] {
+                    assert_ne!(c(*a), c(*b), "{a:?} and {b:?} share a colour in {theme:?}");
+                }
+            }
+            assert_ne!(c(HighlightKind::Table), c(HighlightKind::Column));
+        }
+    }
+
+    #[test]
+    fn highlight_color_follows_the_theme_tokens() {
+        for tokens in [ThemeTokens::dark(), ThemeTokens::light()] {
+            for kind in ALL {
+                assert_eq!(
+                    highlight_color(kind, &tokens),
+                    crate::convert::hsla(highlight_rgba(kind, tokens.palette))
+                );
+            }
+        }
+    }
 }

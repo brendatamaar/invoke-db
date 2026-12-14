@@ -11,10 +11,15 @@ pub use state::{
     GRID_MAX_COL_WIDTH, GRID_MAX_PREVIEW_CHARS, GRID_MIN_COL_WIDTH, VirtualGridState,
 };
 
-pub const GRID_ROW_HEIGHT: f32 = 26.0;
-pub const GRID_HEADER_HEIGHT: f32 = 30.0;
-pub const GRID_ROW_NUM_WIDTH: f32 = 64.0;
-pub const GRID_SCROLLBAR_THICKNESS: f32 = 12.0;
+/// Body row height: `row-list` (28px).
+pub const GRID_ROW_HEIGHT: f32 = ::tokens::ROW_LIST;
+/// Header row: a `row-list` row plus half a `space-1`, so the header band
+/// reads as a distinct, slightly taller strip.
+pub const GRID_HEADER_HEIGHT: f32 = ::tokens::ROW_LIST + ::tokens::SPACE_1 / 2.0;
+/// Row-number gutter width (`space-8` x 2).
+pub const GRID_ROW_NUM_WIDTH: f32 = ::tokens::SPACE_8 * 2.0;
+/// Scrollbar thickness (`space-3`, as in Invoke Git).
+pub const GRID_SCROLLBAR_THICKNESS: f32 = ::tokens::SPACE_3;
 pub const GRID_PREFETCH_THRESHOLD_ROWS: usize = 200;
 pub const GRID_DEFAULT_MEMORY_WARNING_BYTES: usize = 256 * 1024 * 1024;
 pub const GRID_DEFAULT_MEMORY_CAP_BYTES: usize = 512 * 1024 * 1024;
@@ -161,6 +166,20 @@ mod tests {
     }
 
     #[test]
+    fn a_theme_change_drops_the_shaped_caches() {
+        use ::tokens::Theme;
+        let mut grid = VirtualGridState::new();
+        grid.sync_cache_theme(Theme::Dark);
+        assert_eq!(grid.cache_theme, Some(Theme::Dark));
+        grid.sync_cache_theme(Theme::Light);
+        assert_eq!(grid.cache_theme, Some(Theme::Light));
+        grid.invalidate_theme_cache();
+        assert_eq!(grid.cache_theme, None);
+        assert!(grid.fk_glyph_cache.is_none());
+        assert_eq!(grid.cache_entry_counts(), (0, 0, 0));
+    }
+
+    #[test]
     fn column_width_heuristics_and_resize_math() {
         assert_eq!(VirtualGridState::initial_column_width("bool"), 84.0);
         assert_eq!(VirtualGridState::initial_column_width("int2"), 96.0);
@@ -202,10 +221,12 @@ mod tests {
     fn virtualization_2d_on_250k_rows_and_20_columns() {
         let mut grid = VirtualGridState::new();
         grid.set_schema(make_20_col_schema());
-        // Viewport: body_width = 800 - 64 - 12 = 724, body_height = 562 - 30 - 12 = 520 (exact 20 rows).
-        grid.viewport_bounds = viewport(0.0, 0.0, 800.0, 562.0);
+        // Viewport: body_width = 800 - 64 - 12 = 724; body_height is exactly 20 rows.
+        let body_h = 20.0 * GRID_ROW_HEIGHT;
+        let view_h = body_h + GRID_HEADER_HEIGHT + GRID_SCROLLBAR_THICKNESS;
+        grid.viewport_bounds = viewport(0.0, 0.0, 800.0, view_h);
         assert_eq!(grid.body_width(), 724.0);
-        assert_eq!(grid.body_height(), 520.0);
+        assert_eq!(grid.body_height(), body_h);
 
         // Push 250,000 rows in 500-row pages (100 + 499*500 + 400).
         grid.push_page(make_int_page(20, 0, 100), false);
@@ -219,7 +240,10 @@ mod tests {
         assert_eq!(grid.visible_row_range(), (0, 20));
         let (c_start, c_end) = grid.visible_col_range();
         assert_eq!(c_start, 0);
-        assert!((4..20).contains(&c_end), "expected subset of 20 cols, got {c_start}..{c_end}");
+        assert!(
+            (4..20).contains(&c_end),
+            "expected subset of 20 cols, got {c_start}..{c_end}"
+        );
 
         // Scroll deep into row 125,000 (mid-table).
         grid.scroll_y = 125_000.0 * GRID_ROW_HEIGHT;
@@ -245,7 +269,10 @@ mod tests {
         // Horizontal scroll to far right shows last columns only.
         grid.scroll_x = grid.max_scroll_x();
         let (rc_start, rc_end) = grid.visible_col_range();
-        assert!(rc_start > 10, "expected far-right columns, got {rc_start}..{rc_end}");
+        assert!(
+            rc_start > 10,
+            "expected far-right columns, got {rc_start}..{rc_end}"
+        );
         assert_eq!(rc_end, 20);
 
         // scroll_to_cell brings distant cell into visible ranges.
@@ -464,11 +491,7 @@ mod tests {
             },
         );
 
-        let inserted_rows = vec![vec![
-            Some("40".into()),
-            Some("delta".into()),
-            None,
-        ]];
+        let inserted_rows = vec![vec![Some("40".into()), Some("delta".into()), None]];
 
         grid.set_edit_overlay(row_states, overrides, inserted_rows);
 
@@ -578,14 +601,8 @@ mod tests {
         );
 
         // Outside body (gutter, header, below last row, scrollbar) -> None.
-        assert_eq!(
-            grid.hit_test_cell_and_fk(point(px(40.0), px(row0_y))),
-            None
-        );
-        assert_eq!(
-            grid.hit_test_cell_and_fk(point(px(200.0), px(30.0))),
-            None
-        );
+        assert_eq!(grid.hit_test_cell_and_fk(point(px(40.0), px(row0_y))), None);
+        assert_eq!(grid.hit_test_cell_and_fk(point(px(200.0), px(30.0))), None);
         assert_eq!(
             grid.hit_test_cell_and_fk(point(px(200.0), px(50.0 + GRID_ROW_HEIGHT * 3.0))),
             None

@@ -10,10 +10,10 @@ use std::rc::Rc;
 
 use gpui::{
     App, BorderStyle, Bounds, ContentMask, Corners, CursorStyle, DefiniteLength, DispatchPhase,
-    Edges, Element, ElementId, Entity, Font, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
-    Hsla, InspectorElementId, IntoElement, LayoutId, Length, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollWheelEvent,
-    SharedString, Style, TextRun, Window, fill, hsla, point, px, quad, size,
+    Edges, Element, ElementId, Entity, Font, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, IntoElement, LayoutId, Length, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollWheelEvent, SharedString, Style,
+    TextRun, Window, fill, point, px, quad, size,
 };
 
 use super::geometry::{ErPoint, ErRect};
@@ -22,6 +22,7 @@ use super::graph::{
 };
 use super::state::{ER_ZOOM_STEP, ErCanvasState, ErDrag, ErEdgeRoute, ErLod};
 use crate::tokens::{ThemeTokens, theme};
+use crate::virtual_tree::TreeNodeKind;
 
 /// Actions emitted by [`ErCanvasElement`] through its callback.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,9 +72,14 @@ fn er_from_bounds(b: &Bounds<Pixels>) -> ErRect {
     )
 }
 
-fn alpha(c: Hsla, a: f32) -> Hsla {
-    hsla(c.h, c.s, c.l, a.clamp(0.0, 1.0))
-}
+/// Number of relationship lane colours (`lane-1`..`lane-8`).
+const ER_LANES: usize = 8;
+/// Relationship stroke widths: the 1.5px icon stroke, and 2px (the focus
+/// ring width) for highlighted edges.
+const EDGE_WIDTH: f32 = crate::icon::ICON_STROKE;
+const EDGE_WIDTH_HOT: f32 = ::tokens::SPACE_1 / 2.0;
+/// Opacity of the veil over nodes unrelated to the selection.
+const DIM_VEIL_ALPHA: f32 = 0.6;
 
 pub struct ErCanvasPrepaintState {
     hitbox: Hitbox,
@@ -127,6 +133,9 @@ struct NodeDraw {
 struct EdgeDraw {
     route: ErEdgeRoute,
     highlighted: bool,
+    /// Lane colour index: the referenced (target) table, so every foreign
+    /// key into the same table shares one of `lane-1`..`lane-8`.
+    lane: usize,
     cardinality: ErCardinality,
     optional: bool,
 }
@@ -173,6 +182,7 @@ fn snapshot(state: &ErCanvasState) -> FrameSnapshot {
             Some(EdgeDraw {
                 route: to_screen_route(state.edge_route(ei)?),
                 highlighted: state.is_edge_highlighted(e),
+                lane: e.target,
                 cardinality: e.cardinality,
                 optional: e.optional,
             })
@@ -363,7 +373,8 @@ fn paint_grid(window: &mut Window, bounds: &Bounds<Pixels>, snap: &FrameSnapshot
     while step < 14.0 {
         step *= 4.0;
     }
-    let color = alpha(t.border_subtle, 0.45);
+    // Canvas guides are decorative: `line` on `bg-app`.
+    let color = t.line;
     let ox: f32 = bounds.origin.x.into();
     let oy: f32 = bounds.origin.y.into();
     let w: f32 = bounds.size.width.into();
@@ -386,19 +397,30 @@ fn paint_edges(window: &mut Window, snap: &FrameSnapshot, t: &ThemeTokens) {
     if snap.edges.is_empty() {
         return;
     }
-    let base = if snap.has_selection {
-        alpha(t.border_strong, 0.45)
-    } else {
-        alpha(t.text_muted, 0.85)
-    };
-    let mut normal = StrokeBatch::new(1.25, base);
-    let mut hot = StrokeBatch::new(2.0, t.accent);
+    // Relationships take the lane colour of the table they reference; while
+    // something is selected, unrelated edges recede to `line` and the
+    // related ones are drawn in `accent`.
+    let mut normal: Vec<StrokeBatch> = (0..ER_LANES)
+        .map(|lane| {
+            let color = if snap.has_selection {
+                t.line
+            } else {
+                t.lane(lane)
+            };
+            StrokeBatch::new(EDGE_WIDTH, color)
+        })
+        .collect();
+    let mut hot = StrokeBatch::new(EDGE_WIDTH_HOT, t.accent);
     let curved = snap.lod != ErLod::Boxes;
     let marker = (8.0 * snap.zoom).clamp(4.0, 12.0);
 
     for pass_hot in [false, true] {
         for ed in snap.edges.iter().filter(|e| e.highlighted == pass_hot) {
-            let batch = if pass_hot { &mut hot } else { &mut normal };
+            let batch = if pass_hot {
+                &mut hot
+            } else {
+                &mut normal[ed.lane % ER_LANES]
+            };
             let r = &ed.route;
             {
                 let pb = batch.builder(window);
@@ -449,16 +471,18 @@ fn paint_edges(window: &mut Window, snap: &FrameSnapshot, t: &ThemeTokens) {
         if pass_hot {
             hot.flush(window);
         } else {
-            normal.flush(window);
+            for batch in &mut normal {
+                batch.flush(window);
+            }
         }
     }
 }
 
 fn kind_color(kind: ErNodeKind, t: &ThemeTokens) -> Hsla {
     match kind {
-        ErNodeKind::Table => t.badge_table,
-        ErNodeKind::View => t.badge_view,
-        ErNodeKind::External => t.badge_schema,
+        ErNodeKind::Table => t.badge_color(TreeNodeKind::Table),
+        ErNodeKind::View => t.badge_color(TreeNodeKind::View),
+        ErNodeKind::External => t.badge_color(TreeNodeKind::Schema),
         ErNodeKind::Missing => t.warning,
     }
 }
@@ -474,23 +498,23 @@ fn paint_node(
     let z = snap.zoom;
     let r = nd.rect;
     let ghost = node.kind.is_ghost();
-    let radius = (6.0 * z).clamp(1.5, 6.0);
+    let radius = (t.radius_md * z).clamp(1.5, t.radius_md);
 
     // Body.
     let border_color = if nd.selected {
         t.accent
     } else if nd.hovered {
-        t.border_focus
+        t.line_control
     } else if snap.has_selection && !nd.dimmed {
-        alpha(t.accent, 0.55)
+        t.accent
     } else {
-        t.border_default
+        t.line
     };
     let border_w = if nd.selected { 2.0 } else { 1.0 };
     window.paint_quad(quad(
         to_bounds(&r),
         Corners::all(px(radius)),
-        if ghost { t.bg_sidebar } else { t.bg_surface },
+        if ghost { t.bg_app } else { t.bg_panel },
         Edges::all(px(border_w)),
         border_color,
         if ghost {
@@ -503,7 +527,7 @@ fn paint_node(
     // Header band + kind stripe.
     let title_px = match snap.lod {
         ErLod::Full => t.text_md * z,
-        _ => (t.text_md * z).max(10.0),
+        _ => (t.text_md * z).max(t.text_xs),
     };
     let header_h = match snap.lod {
         ErLod::Full => NODE_HEADER_HEIGHT * z,
@@ -523,7 +547,7 @@ fn paint_node(
         bottom_left: px(0.0),
         bottom_right: px(0.0),
     };
-    let mut header_quad = fill(to_bounds(&header), t.bg_surface_elevated);
+    let mut header_quad = fill(to_bounds(&header), t.bg_raised);
     header_quad.corner_radii = top_radii;
     window.paint_quad(header_quad);
     let stripe_h = (3.0 * z).clamp(1.0, 3.0);
@@ -540,7 +564,7 @@ fn paint_node(
 
     // Dim unrelated nodes while something is selected.
     if nd.dimmed {
-        let mut veil = fill(to_bounds(&r), alpha(t.bg_app, 0.55));
+        let mut veil = fill(to_bounds(&r), t.alpha(t.palette.bg_app, DIM_VEIL_ALPHA));
         veil.corner_radii = Corners::all(px(radius));
         window.paint_quad(veil);
     }
@@ -560,15 +584,14 @@ fn paint_node_text(
     let r = nd.rect;
     let pad = (10.0 * z).max(4.0);
 
-    let mut sans_bold = t.sans_font();
-    sans_bold.weight = FontWeight::SEMIBOLD;
+    let sans_bold = t.font(&::tokens::TEXT_TITLE);
     let sans = t.sans_font();
     let mono = t.mono_font();
 
     let title_color = if node.kind.is_ghost() {
-        t.text_secondary
+        t.ink_muted
     } else {
-        t.text_primary
+        t.ink
     };
     let title_line = shape(
         window,
@@ -582,8 +605,8 @@ fn paint_node_text(
     if snap.lod == ErLod::Full
         && let Some(sub) = node.subtitle.clone()
     {
-        let sub_px = t.text_xs * z;
-        let sub_line = shape(window, sub, &mono, sub_px, t.text_muted);
+        let sub_px = t.text_sm * z;
+        let sub_line = shape(window, sub, &mono, sub_px, t.ink_muted);
         let sub_w: f32 = sub_line.width.into();
         let title_w: f32 = title_line.width.into();
         if title_w + sub_w + pad * 3.0 <= header.w {
@@ -616,12 +639,14 @@ fn paint_node_text(
     // Separator under the header.
     window.paint_quad(fill(
         to_bounds(&ErRect::new(r.x + 1.0, header.bottom(), r.w - 2.0, 1.0)),
-        t.border_subtle,
+        t.line,
     ));
 
     let row_h = NODE_ROW_HEIGHT * z;
     let text_px = t.text_sm * z;
-    let small_px = t.text_xs * z;
+    let small_px = t.text_sm * z;
+    // PK / FK are uppercase labels: the 11px `label` size.
+    let key_px = t.text_xs * z;
     let viewport_top = snap.viewport.y;
     let viewport_bottom = snap.viewport.bottom();
     let key_w = 26.0 * z;
@@ -639,7 +664,7 @@ fn paint_node_text(
                 format!("+{} more columns", node.hidden_column_count()).into(),
                 &sans,
                 small_px,
-                t.text_muted,
+                t.ink_faint,
             );
             paint_text_clipped(
                 window,
@@ -656,9 +681,9 @@ fn paint_node_text(
             let (label, color) = if col.is_primary_key {
                 ("PK", t.warning)
             } else {
-                ("FK", t.info)
+                ("FK", t.accent)
             };
-            let key = shape(window, label.into(), &mono, small_px, color);
+            let key = shape(window, label.into(), &mono, key_px, color);
             paint_text_clipped(
                 window,
                 cx,
@@ -668,7 +693,7 @@ fn paint_node_text(
                 &body_clip,
             );
         }
-        let type_line = shape(window, col.data_type.clone(), &mono, small_px, t.text_muted);
+        let type_line = shape(window, col.data_type.clone(), &mono, small_px, t.ink_faint);
         let type_w: f32 = type_line.width.into();
         let name_x = r.x + pad + key_w;
         let type_x = (r.right() - pad - type_w).max(name_x + 24.0 * z);
@@ -680,11 +705,7 @@ fn paint_node_text(
             row_h,
             &body_clip,
         );
-        let name_color = if col.nullable {
-            t.text_secondary
-        } else {
-            t.text_primary
-        };
+        let name_color = if col.nullable { t.ink_muted } else { t.ink };
         let name_line = shape(window, col.name.clone(), &sans, text_px, name_color);
         let name_clip = ErRect::new(name_x, y, (type_x - name_x - 6.0 * z).max(0.0), row_h)
             .intersection(&body_clip);

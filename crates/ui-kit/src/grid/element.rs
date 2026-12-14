@@ -9,16 +9,16 @@ use std::rc::Rc;
 use db_core::storage::CellKind;
 use gpui::{
     App, Bounds, ContentMask, Corners, CursorStyle, DefiniteLength, DispatchPhase, Edges, Element,
-    ElementId, Entity, Font, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    ElementId, Entity, Font, FontStyle, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
     InspectorElementId, IntoElement, KeyDownEvent, LayoutId, Length, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, ScrollDelta, ScrollWheelEvent, SharedString,
-    StrikethroughStyle, Style, TextRun, Window, fill, hsla, point, px, size,
+    StrikethroughStyle, Style, TextRun, Window, fill, point, px, size,
 };
 
 use crate::tokens::{ThemeTokens, theme};
 
 use super::state::{
-    CachedCell, CellCacheKey, DragMode, GRID_BANNER_HEIGHT, GRID_CELL_PAD_X, GRID_FK_BUTTON_WIDTH,
+    CachedCell, CellCacheKey, DragMode, GRID_CELL_PAD_X, GRID_FK_BUTTON_WIDTH,
     GRID_MAX_PREVIEW_CHARS,
 };
 use super::{
@@ -146,59 +146,51 @@ impl Element for VirtualGridElement {
         let bw: f32 = bounds.size.width.into();
         let bh: f32 = bounds.size.height.into();
 
-        // Fonts derived from ThemeTokens.
-        let font_ui = tokens.sans_font();
-        let mut font_header = tokens.sans_font();
-        font_header.weight = FontWeight::SEMIBOLD;
+        // Fonts from the token text styles: `body` cells, `small` 500
+        // headers, `code` for numbers/bools/blobs, `code-small` row numbers.
+        let font_ui = tokens.font(&::tokens::TEXT_BODY);
+        let font_header = tokens.font(&::tokens::TEXT_BODY_MEDIUM);
         let font_mono = tokens.mono_font();
-        let mut font_italic = Font {
+        let font_row_num = tokens.font(&::tokens::TEXT_CODE_SMALL);
+        let font_italic = Font {
             style: FontStyle::Italic,
-            ..tokens.sans_font()
+            ..tokens.font(&::tokens::TEXT_BODY)
         };
-        font_italic.weight = FontWeight::NORMAL;
+        let cell_text_size = px(::tokens::TEXT_BODY.font_size);
+        let header_text_size = px(::tokens::TEXT_SMALL.font_size);
+        let row_num_text_size = px(::tokens::TEXT_CODE_SMALL.font_size);
 
-        // Semantic grid palette derived from ThemeTokens.
-        let bg_base = tokens.bg_app;
-        let bg_zebra = hsla(
-            tokens.bg_sidebar.h,
-            tokens.bg_sidebar.s,
-            tokens.bg_sidebar.l,
-            0.55,
-        );
+        // Grid palette, every entry an Invoke Git palette token.
+        let bg_base = tokens.bg_panel;
+        // Alternate rows step down to the window colour: a quiet zebra in
+        // both themes.
+        let bg_zebra = tokens.bg_app;
         let bg_hover = tokens.bg_hover;
-        let bg_selected = tokens.bg_selected;
-        let bg_header = tokens.bg_surface;
-        let bg_gutter = tokens.bg_sidebar;
-        let border_col = tokens.border_subtle;
-        let border_strong = tokens.border_default;
+        let bg_selected = tokens.accent_soft;
+        let bg_header = tokens.bg_raised;
+        let bg_gutter = tokens.bg_panel;
+        let border_col = tokens.line;
+        let border_strong = tokens.line;
         let track_bg = tokens.scrollbar_track();
         let thumb_bg = tokens.scrollbar_thumb();
+        let thumb_active = tokens.scrollbar_thumb_active();
 
-        let text_primary = tokens.text_primary;
-        let text_number = tokens.info;
-        let text_bool = tokens.badge_schema;
+        let text_primary = tokens.ink;
+        let text_number = tokens.lane(6);
+        let text_bool = tokens.lane(7);
         let text_blob = tokens.warning;
-        let text_null = hsla(
-            tokens.text_muted.h,
-            tokens.text_muted.s,
-            tokens.text_muted.l,
-            0.85,
-        );
-        let text_muted = tokens.text_muted;
-        let text_header = tokens.text_secondary;
-        let text_deleted = hsla(
-            tokens.text_muted.h,
-            tokens.text_muted.s,
-            tokens.text_muted.l,
-            0.72,
-        );
+        let text_null = tokens.ink_faint;
+        let text_muted = tokens.ink_faint;
+        let text_header = tokens.ink;
 
-        let tint_updated = hsla(tokens.warning.h, tokens.warning.s, tokens.warning.l, 0.08);
-        let tint_inserted = hsla(tokens.success.h, tokens.success.s, tokens.success.l, 0.10);
-        let tint_deleted = hsla(tokens.danger.h, tokens.danger.s, tokens.danger.l, 0.11);
-        let tint_dirty_cell = hsla(tokens.warning.h, tokens.warning.s, tokens.warning.l, 0.16);
-        let fk_pill_bg = hsla(tokens.info.h, tokens.info.s, tokens.info.l, 0.14);
-        let fk_pill_hover_bg = hsla(tokens.info.h, tokens.info.s, tokens.info.l, 0.28);
+        // Staged edits: the soft state fills, with the strong ink on the
+        // gutter marker so a change is never shown by colour alone.
+        let tint_updated = tokens.warning_soft;
+        let tint_inserted = tokens.add_bg;
+        let tint_deleted = tokens.remove_bg;
+        let tint_dirty_cell = tokens.warning_soft;
+        let fk_pill_bg = tokens.accent_soft;
+        let fk_pill_hover_bg = tokens.bg_hover;
 
         // Set resize cursor while actively dragging a column divider.
         let is_resizing = matches!(self.state.read(cx).drag_mode, DragMode::ResizeColumn { .. });
@@ -210,6 +202,7 @@ impl Element for VirtualGridElement {
         window.paint_quad(fill(bounds, bg_base));
 
         self.state.update(cx, |state, cx| {
+            state.sync_cache_theme(tokens.theme_mode);
             state.frame_counter = state.frame_counter.wrapping_add(1);
             let frame_id = state.frame_counter;
             let overlay_gen = state.overlay_generation;
@@ -231,10 +224,10 @@ impl Element for VirtualGridElement {
                 };
                 let line = window
                     .text_system()
-                    .shape_line(msg, px(tokens.text_md), &[run], None);
+                    .shape_line(msg, cell_text_size, &[run], None);
                 let _ = line.paint(
-                    point(px(ox + 20.0), px(oy + 18.0)),
-                    px(20.0),
+                    point(px(ox + tokens.spacing_lg), px(oy + tokens.spacing_lg)),
+                    px(::tokens::TEXT_BODY.line_height),
                     window,
                     cx,
                 );
@@ -256,7 +249,7 @@ impl Element for VirtualGridElement {
                 let run = TextRun {
                     len: glyph.len(),
                     font: font_ui.clone(),
-                    color: tokens.info,
+                    color: tokens.accent,
                     background_color: None,
                     underline: None,
                     strikethrough: None,
@@ -264,7 +257,7 @@ impl Element for VirtualGridElement {
                 state.fk_glyph_cache = Some(
                     window
                         .text_system()
-                        .shape_line(glyph, px(11.0), &[run], None),
+                        .shape_line(glyph, header_text_size, &[run], None),
                 );
             }
 
@@ -326,10 +319,10 @@ impl Element for VirtualGridElement {
                             && edit_buf.row == row
                             && edit_buf.col == col
                         {
-                            let mut input_quad = fill(cell_bounds, tokens.bg_input);
-                            input_quad.border_widths = Edges::all(px(1.5));
-                            input_quad.border_color = tokens.border_focus;
-                            input_quad.corner_radii = Corners::all(px(2.0));
+                            let mut input_quad = fill(cell_bounds, tokens.bg_panel);
+                            input_quad.border_widths = Edges::all(px(::tokens::SPACE_1 / 2.0));
+                            input_quad.border_color = tokens.focus;
+                            input_quad.corner_radii = Corners::all(px(tokens.radius_sm));
                             window.paint_quad(input_quad);
 
                             let inner_left = cell_x + 6.0;
@@ -361,7 +354,7 @@ impl Element for VirtualGridElement {
                             };
                             let shaped = window.text_system().shape_line(
                                 display_str,
-                                px(12.5),
+                                cell_text_size,
                                 &[run],
                                 None,
                             );
@@ -375,8 +368,8 @@ impl Element for VirtualGridElement {
                                 Some(ContentMask { bounds: input_clip }),
                                 |window| {
                                     let _ = shaped.paint(
-                                        point(px(draw_x), px(row_y + 4.0)),
-                                        px(GRID_ROW_HEIGHT - 6.0),
+                                        point(px(draw_x), px(row_y)),
+                                        px(GRID_ROW_HEIGHT - 1.0),
                                         window,
                                         cx,
                                     );
@@ -387,7 +380,7 @@ impl Element for VirtualGridElement {
                                             origin: point(px(caret_x), px(row_y + 4.0)),
                                             size: size(px(1.5), px(GRID_ROW_HEIGHT - 9.0)),
                                         },
-                                        tokens.border_focus,
+                                        tokens.accent,
                                     ));
                                 },
                             );
@@ -408,8 +401,7 @@ impl Element for VirtualGridElement {
                         } else if is_selected {
                             let mut sel_quad = fill(cell_bounds, bg_selected);
                             sel_quad.border_widths = Edges::all(px(1.0));
-                            sel_quad.border_color =
-                                hsla(tokens.accent.h, tokens.accent.s, tokens.accent.l, 0.65);
+                            sel_quad.border_color = tokens.accent;
                             window.paint_quad(sel_quad);
                         }
 
@@ -429,14 +421,18 @@ impl Element for VirtualGridElement {
                         };
 
                         if !state.cell_cache.contains_key(&key) {
-                            let (kind, _dirty) = state.format_cell_into_scratch(
+                            let (kind, dirty) = state.format_cell_into_scratch(
                                 row,
                                 col,
                                 GRID_MAX_PREVIEW_CHARS,
                             );
                             let is_deleted = row_state == RowVisualState::Deleted;
-                            let color = if is_deleted {
-                                text_deleted
+                            let on_edit_bg =
+                                dirty || matches!(row_state, RowVisualState::Inserted | RowVisualState::Deleted);
+                            // Keep cell text strictly `ink` on every edit background
+                            // (add-bg, remove-bg, warning-soft) so contrast stays >= 4.5:1.
+                            let color = if on_edit_bg {
+                                text_primary
                             } else {
                                 match kind {
                                     CellKind::Null => text_null,
@@ -456,7 +452,7 @@ impl Element for VirtualGridElement {
                             let strikethrough = if is_deleted {
                                 Some(StrikethroughStyle {
                                     thickness: px(1.0),
-                                    color: Some(text_deleted),
+                                    color: Some(tokens.remove_ink),
                                 })
                             } else {
                                 None
@@ -472,7 +468,7 @@ impl Element for VirtualGridElement {
                             };
                             let shaped = window
                                 .text_system()
-                                .shape_line(text, px(12.5), &[run], None);
+                                .shape_line(text, cell_text_size, &[run], None);
                             state.cell_cache.insert(
                                 key,
                                 CachedCell {
@@ -503,8 +499,8 @@ impl Element for VirtualGridElement {
                                 Some(ContentMask { bounds: cell_clip }),
                                 |window| {
                                     let _ = entry.line.paint(
-                                        point(px(draw_x), px(row_y + 4.0)),
-                                        px(GRID_ROW_HEIGHT - 6.0),
+                                        point(px(draw_x), px(row_y)),
+                                        px(GRID_ROW_HEIGHT - 1.0),
                                         window,
                                         cx,
                                     );
@@ -530,10 +526,10 @@ impl Element for VirtualGridElement {
                                     fk_pill_bg
                                 },
                             );
-                            pill_quad.corner_radii = Corners::all(px(3.0));
+                            pill_quad.corner_radii = Corners::all(px(tokens.radius_sm));
                             if is_fk_hovered {
                                 pill_quad.border_widths = Edges::all(px(1.0));
-                                pill_quad.border_color = tokens.info;
+                                pill_quad.border_color = tokens.line_control;
                             }
                             window.paint_quad(pill_quad);
 
@@ -592,18 +588,18 @@ impl Element for VirtualGridElement {
                         }
                         RowVisualState::Inserted => {
                             window.paint_quad(fill(g_row_bounds, tint_inserted));
-                            Some(tokens.success)
+                            Some(tokens.add_ink)
                         }
                         RowVisualState::Deleted => {
                             window.paint_quad(fill(g_row_bounds, tint_deleted));
-                            Some(tokens.danger)
+                            Some(tokens.remove_ink)
                         }
                     };
                     if let Some(bar_color) = accent_bar_color {
                         window.paint_quad(fill(
                             Bounds {
                                 origin: point(px(ox), px(row_y)),
-                                size: size(px(3.0), px(GRID_ROW_HEIGHT)),
+                                size: size(px(::tokens::SPACE_1 / 2.0), px(GRID_ROW_HEIGHT)),
                             },
                             bar_color,
                         ));
@@ -613,10 +609,10 @@ impl Element for VirtualGridElement {
                     let (shaped, last) = state.row_num_cache.entry(rkey).or_insert_with(|| {
                         let (label, color) = match row_state {
                             RowVisualState::Inserted => {
-                                (SharedString::from(format!("+{}", row + 1)), tokens.success)
+                                (SharedString::from(format!("+{}", row + 1)), tokens.add_ink)
                             }
                             RowVisualState::Deleted => {
-                                (SharedString::from(format!("−{}", row + 1)), tokens.danger)
+                                (SharedString::from(format!("−{}", row + 1)), tokens.remove_ink)
                             }
                             RowVisualState::Updated => {
                                 (SharedString::from((row + 1).to_string()), tokens.warning)
@@ -627,7 +623,7 @@ impl Element for VirtualGridElement {
                         };
                         let run = TextRun {
                             len: label.len(),
-                            font: font_mono.clone(),
+                            font: font_row_num.clone(),
                             color,
                             background_color: None,
                             underline: None,
@@ -635,14 +631,14 @@ impl Element for VirtualGridElement {
                         };
                         let shaped = window
                             .text_system()
-                            .shape_line(label, px(11.5), &[run], None);
+                            .shape_line(label, row_num_text_size, &[run], None);
                         (shaped, frame_id)
                     });
                     *last = frame_id;
                     let tw: f32 = shaped.width.into();
                     let _ = shaped.paint(
-                        point(px(ox + GRID_ROW_NUM_WIDTH - 10.0 - tw), px(row_y + 5.0)),
-                        px(GRID_ROW_HEIGHT - 8.0),
+                        point(px(ox + GRID_ROW_NUM_WIDTH - GRID_CELL_PAD_X - tw), px(row_y)),
+                        px(GRID_ROW_HEIGHT - 1.0),
                         window,
                         cx,
                     );
@@ -675,13 +671,13 @@ impl Element for VirtualGridElement {
             };
             let corner_line = window.text_system().shape_line(
                 corner_label,
-                px(12.0),
+                header_text_size,
                 &[corner_run],
                 None,
             );
             let _ = corner_line.paint(
-                point(px(ox + GRID_ROW_NUM_WIDTH - 18.0), px(oy + 7.0)),
-                px(16.0),
+                point(px(ox + GRID_ROW_NUM_WIDTH - GRID_CELL_PAD_X - f32::from(corner_line.width)), px(oy)),
+                px(GRID_HEADER_HEIGHT - 1.0),
                 window,
                 cx,
             );
@@ -720,7 +716,7 @@ impl Element for VirtualGridElement {
                                     TextRun {
                                         len: marker_len,
                                         font: font_header.clone(),
-                                        color: tokens.info,
+                                        color: tokens.accent,
                                         background_color: None,
                                         underline: None,
                                         strikethrough: None,
@@ -764,7 +760,7 @@ impl Element for VirtualGridElement {
                         };
                         let shaped = window
                             .text_system()
-                            .shape_line(full, px(12.0), &runs, None);
+                            .shape_line(full, header_text_size, &runs, None);
                         state.header_cache.insert(hkey, shaped);
                     }
 
@@ -775,8 +771,8 @@ impl Element for VirtualGridElement {
                         };
                         window.with_content_mask(Some(ContentMask { bounds: cclip }), |window| {
                             let _ = line.paint(
-                                point(px(cell_x + GRID_CELL_PAD_X), px(oy + 7.0)),
-                                px(16.0),
+                                point(px(cell_x + GRID_CELL_PAD_X), px(oy)),
+                                px(GRID_HEADER_HEIGHT - 1.0),
                                 window,
                                 cx,
                             );
@@ -811,7 +807,7 @@ impl Element for VirtualGridElement {
                 let (banner_bg, banner_accent, banner_msg): (Hsla, Hsla, SharedString) =
                     match mem_status {
                         MemoryStatus::Warning { bytes } => (
-                            hsla(tokens.warning.h, tokens.warning.s, tokens.warning.l, 0.14),
+                            tokens.warning_soft,
                             tokens.warning,
                             format!(
                                 "Warning: result buffer using {:.1} MB — deep streaming active",
@@ -820,7 +816,7 @@ impl Element for VirtualGridElement {
                             .into(),
                         ),
                         MemoryStatus::CapReached { bytes } => (
-                            hsla(tokens.danger.h, tokens.danger.s, tokens.danger.l, 0.18),
+                            tokens.remove_bg,
                             tokens.danger,
                             format!(
                                 "Memory cap reached ({:.1} MB) — automatic prefetch paused to prevent OOM",
@@ -848,14 +844,14 @@ impl Element for VirtualGridElement {
                 };
                 let shaped = window.text_system().shape_line(
                     banner_msg,
-                    px(tokens.text_xs),
+                    header_text_size,
                     &[run],
                     None,
                 );
                 window.with_content_mask(Some(ContentMask { bounds: banner_bounds }), |window| {
                     let _ = shaped.paint(
-                        point(px(ox + 10.0), px(banner_y + 5.0)),
-                        px(GRID_BANNER_HEIGHT - 6.0),
+                        point(px(ox + GRID_CELL_PAD_X), px(banner_y)),
+                        px(banner_h),
                         window,
                         cx,
                     );
@@ -868,12 +864,12 @@ impl Element for VirtualGridElement {
             let mut v_thumb = fill(
                 state.v_thumb_rect(),
                 if matches!(state.drag_mode, DragMode::VScrollThumb { .. }) {
-                    hsla(thumb_bg.h, thumb_bg.s, (thumb_bg.l + 0.12).min(1.0), 0.95)
+                    thumb_active
                 } else {
                     thumb_bg
                 },
             );
-            v_thumb.corner_radii = Corners::all(px(3.0));
+            v_thumb.corner_radii = Corners::all(px(tokens.radius_sm));
             window.paint_quad(v_thumb);
 
             window.paint_quad(fill(
@@ -886,12 +882,12 @@ impl Element for VirtualGridElement {
             let mut h_thumb = fill(
                 state.h_thumb_rect(),
                 if matches!(state.drag_mode, DragMode::HScrollThumb { .. }) {
-                    hsla(thumb_bg.h, thumb_bg.s, (thumb_bg.l + 0.12).min(1.0), 0.95)
+                    thumb_active
                 } else {
                     thumb_bg
                 },
             );
-            h_thumb.corner_radii = Corners::all(px(3.0));
+            h_thumb.corner_radii = Corners::all(px(tokens.radius_sm));
             window.paint_quad(h_thumb);
 
             state.evict_cache_if_needed();
