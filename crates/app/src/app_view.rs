@@ -495,10 +495,9 @@ impl InvokeDbView {
         let tree_state = cx.new(|_| VirtualTreeState::new());
         let focus_handle = cx.focus_handle();
         let initial_editor = cx.new(|cx| SqlEditorState::new(cx.focus_handle(), ""));
-        let initial_tab = EditorTab::new(
-            EditorTabCore::new(EditorTabId(1), "Query 1", None),
-            initial_editor,
-        );
+        let mut initial_core = EditorTabCore::new(EditorTabId(1), "Query 1", None);
+        initial_core.auto_title = true;
+        let initial_tab = EditorTab::new(initial_core, initial_editor);
         let mut tab_extras = HashMap::new();
         tab_extras.insert(1, TabExtras::new(cx));
 
@@ -1978,7 +1977,7 @@ impl InvokeDbView {
             return;
         }
         let tab_id = self.editor_tabs[index].core.id.0;
-        let tab_title = self.editor_tabs[index].core.title.clone();
+        let tab_title = self.tab_display_title(index);
         if let Some(extras) = self.tab_extras.get_mut(&tab_id) {
             match request_close_tab(&mut extras.session_core) {
                 CloseTabOutcome::PromptCommitOrRollback { .. } => {
@@ -2233,6 +2232,7 @@ impl InvokeDbView {
                             if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
                                 tab.core.title = title;
                             }
+                                tab.core.auto_title = false;
                             self.run_active_editor(RunScope::All, cx);
                         }
                     } else if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
