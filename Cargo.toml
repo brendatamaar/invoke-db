@@ -7,6 +7,7 @@ members = [
     "crates/db-pg",
     "crates/db-mysql",
     "crates/db-sqlite",
+    "crates/tokens",
     "crates/ui-kit",
     "crates/app",
     "tests/conformance",
@@ -27,6 +28,7 @@ db-sql = { path = "crates/db-sql" }
 db-pg = { path = "crates/db-pg" }
 db-mysql = { path = "crates/db-mysql" }
 db-sqlite = { path = "crates/db-sqlite" }
+tokens = { path = "crates/tokens" }
 ui-kit = { path = "crates/ui-kit" }
 gpui = { version = "0.2.2", default-features = false }
 thiserror = "2"
