@@ -127,8 +127,8 @@ impl AutocompletePopupState {
     /// Route a key from the editor. `true` means the popup used it; `false`
     /// leaves it to the editor.
     ///
-    /// Enter on a word that is already typed in full (ignoring case) closes the
-    /// popup and stays a newline; Tab still applies the suggestion's spelling.
+    /// Enter and Tab both apply the suggestion (plus a trailing space) and stay
+    /// on the line, even when the word is already typed in full.
     pub fn handle_key(&mut self, key: CompletionKey, editor: &mut SqlEditorState) -> bool {
         if !self.is_open() {
             return false;
@@ -137,22 +137,9 @@ impl AutocompletePopupState {
             CompletionKey::Previous => self.select_prev(),
             CompletionKey::Next => self.select_next(),
             CompletionKey::Escape => self.dismiss(),
-            CompletionKey::Enter if self.selection_is_typed(editor) => {
-                self.dismiss();
-                return false;
-            }
             CompletionKey::Enter | CompletionKey::Tab => return self.accept_selected(editor),
         }
         true
-    }
-
-    fn selection_is_typed(&self, editor: &SqlEditorState) -> bool {
-        self.selected_item().is_some_and(|item| {
-            editor
-                .text()
-                .get(self.replace_range.clone())
-                .is_some_and(|typed| typed.eq_ignore_ascii_case(&item.label))
-        })
     }
 
     /// Accept the suggestion at `index` into `editor`, replacing `replace_range`.
@@ -160,12 +147,51 @@ impl AutocompletePopupState {
         if !self.open || index >= self.items.len() {
             return false;
         }
-        let label = self.items[index].label.clone();
+        let item = &self.items[index];
+        let mut insert = item.label.clone();
         let range = self.replace_range.clone();
-        editor.replace_byte_range(range, &label);
+        // A schema is followed by `.`; otherwise add a space unless the text
+        // after the cursor already separates the next token.
+        let next = editor
+            .text()
+            .get(range.end..)
+            .and_then(|s| s.chars().next());
+        if item.kind == CompletionKind::Schema {
+            // Continue as `schema.` so the schema's tables come next.
+            if next != Some('.') {
+                insert.push('.');
+            }
+        } else if next.is_none_or(|c| !(c.is_whitespace() || ",);.(".contains(c))) {
+            insert.push(' ');
+        }
+        editor.replace_byte_range(range, &insert);
         self.dismiss();
         true
     }
+}
+
+/// The identifier before the `.` that precedes the word being typed at
+/// `cursor` (`crm` in `FROM crm.pen|` or `FROM crm.|`), used to find a schema
+/// whose tables must be loaded.
+pub fn qualifier_at(text: &str, cursor: usize) -> Option<String> {
+    let is_ident = |c: &char| c.is_alphanumeric() || *c == '_' || *c == '$';
+    let head = text.get(..cursor)?;
+    let word_len: usize = head
+        .chars()
+        .rev()
+        .take_while(is_ident)
+        .map(char::len_utf8)
+        .sum();
+    let head = head[..head.len() - word_len].strip_suffix('.')?;
+    let name: String = head
+        .chars()
+        .rev()
+        .take_while(is_ident)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    (!name.is_empty()).then_some(name)
 }
 
 /// Inspect the merged token stream at `cursor_byte` to determine:
@@ -218,6 +244,8 @@ pub fn completion_kind_color(kind: CompletionKind, tokens: &ThemeTokens) -> Hsla
 const POPUP_WIDTH: f32 = 360.0;
 const POPUP_LIST_MAX_HEIGHT: f32 = 260.0;
 const KIND_BADGE_WIDTH: f32 = 30.0;
+/// Widest the right-hand detail (`type · table`, schema) may grow.
+const DETAIL_MAX_WIDTH: f32 = 170.0;
 
 /// Mouse-first GPUI renderer for the contextual autocomplete popup.
 ///
@@ -244,8 +272,6 @@ pub fn render_autocomplete_popup(
 
     for (index, item) in state.items.iter().enumerate() {
         let is_selected = index == state.selected;
-/// Widest the right-hand detail (`type · table`, schema) may grow.
-const DETAIL_MAX_WIDTH: f32 = 170.0;
         let badge_label = completion_kind_badge(item.kind);
         let badge_color = completion_kind_color(item.kind, tokens);
         let hover_bg = tokens.bg_hover;
@@ -272,9 +298,11 @@ const DETAIL_MAX_WIDTH: f32 = 170.0;
                 div()
                     .flex()
                     .flex_row()
+                    .flex_1()
                     .items_center()
                     .gap(px(tokens.spacing_sm))
                     .min_w_0()
+                    .overflow_hidden()
                     .child(
                         div()
                             .flex()
@@ -298,15 +326,18 @@ const DETAIL_MAX_WIDTH: f32 = 170.0;
                             .truncate()
                             .text_style(&::tokens::TEXT_CODE, tokens)
                             .when(is_selected, |d| d.font_weight(FontWeight::MEDIUM))
-                    .flex_1()
                             .text_color(tokens.ink)
-                            .child(SharedString::from(item.label.clone())),
+                            .child(SharedString::from(if item.kind == CompletionKind::Schema {
+                                format!("{}.", item.label)
+                            } else {
+                                item.label.clone()
+                            })),
                     ),
-                    .overflow_hidden()
             );
 
         if let Some(ref detail) = item.detail {
             row = row.child(
+                // The name keeps priority: a long detail is clipped, never the label.
                 div()
                     .min_w_0()
                     .max_w(px(DETAIL_MAX_WIDTH))
@@ -339,7 +370,6 @@ const DETAIL_MAX_WIDTH: f32 = 170.0;
                 .border_t_1()
                 .border_color(tokens.line)
                 .text_style(&::tokens::TEXT_SMALL, tokens)
-                // The name keeps priority: a long detail is clipped, never the label.
                 .text_color(tokens.ink_faint)
                 .child(format!("{} suggestion(s)", state.items.len()))
                 .child("↑↓ select · Enter/Tab accept · Esc close"),
@@ -434,8 +464,8 @@ mod tests {
         assert!(popup.accept_selected(&mut editor));
 
         assert!(!popup.is_open());
-        assert_eq!(editor.text(), "SELECT * FROM users");
-        assert_eq!(editor.cursor_byte(), "SELECT * FROM users".len());
+        assert_eq!(editor.text(), "SELECT * FROM users ");
+        assert_eq!(editor.cursor_byte(), "SELECT * FROM users ".len());
     }
 
     #[test]
@@ -521,12 +551,12 @@ mod tests {
         assert_eq!(popup.selected, 0);
         assert!(popup.handle_key(CompletionKey::Next, &mut editor));
         assert!(popup.handle_key(CompletionKey::Enter, &mut editor));
-        assert_eq!(editor.text(), "SELECT * FROM users");
+        assert_eq!(editor.text(), "SELECT * FROM users ");
         assert!(!popup.is_open());
 
         let (mut popup, mut editor) = open_popup("SELECT * FROM use");
         assert!(popup.handle_key(CompletionKey::Tab, &mut editor));
-        assert_eq!(editor.text(), "SELECT * FROM user_sessions");
+        assert_eq!(editor.text(), "SELECT * FROM user_sessions ");
 
         let (mut popup, mut editor) = open_popup("SELECT * FROM use");
         assert!(popup.handle_key(CompletionKey::Escape, &mut editor));
@@ -546,10 +576,25 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_a_fully_typed_word_stays_a_newline() {
+    fn schema_is_accepted_with_a_dot_and_no_space() {
+        let (mut popup, mut editor) = open_popup("SELECT * FROM pu");
+        assert_eq!(popup.items[0].kind, CompletionKind::Schema);
+        assert!(popup.handle_key(CompletionKey::Tab, &mut editor));
+        assert_eq!(editor.text(), "SELECT * FROM public.");
+    }
+
+    #[test]
+    fn qualifier_is_the_name_before_the_dot() {
+        assert_eq!(qualifier_at("FROM crm.pen", 12).as_deref(), Some("crm"));
+        assert_eq!(qualifier_at("FROM crm.", 9).as_deref(), Some("crm"));
+        assert_eq!(qualifier_at("FROM crm", 8), None);
+    }
+
+    #[test]
+    fn enter_on_a_fully_typed_word_applies_like_tab() {
         let (mut popup, mut editor) = open_popup("SELECT * FROM USERS");
-        assert!(!popup.handle_key(CompletionKey::Enter, &mut editor));
+        assert!(popup.handle_key(CompletionKey::Enter, &mut editor));
         assert!(!popup.is_open());
-        assert_eq!(editor.text(), "SELECT * FROM USERS", "left for the editor");
+        assert_eq!(editor.text(), "SELECT * FROM users ");
     }
 }

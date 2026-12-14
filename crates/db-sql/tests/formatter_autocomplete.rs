@@ -274,14 +274,13 @@ fn at(sql_with_cursor: &str) -> Vec<CompletionItem> {
 #[test]
 fn tables_after_from_and_join() {
     let items = at("SELECT * FROM |");
-    assert_eq!(
-        labels(&items, CompletionKind::Table),
-        vec!["users", "orders", "invoices"]
-    );
+    // Bare names reach `public` tables only; `billing.` leads to `invoices`.
+    assert_eq!(labels(&items, CompletionKind::Table), vec!["users", "orders"]);
     assert_eq!(
         labels(&items, CompletionKind::Schema),
         vec!["billing", "public"]
     );
+    assert_eq!(items[0].kind, CompletionKind::Schema, "schemas come first");
 
     let items = at("SELECT * FROM users u JOIN or|");
     assert_eq!(labels(&items, CompletionKind::Table), vec!["orders"]);
@@ -291,7 +290,11 @@ fn tables_after_from_and_join() {
         labels(&at("update U|"), CompletionKind::Table),
         vec!["users"]
     );
-    assert_eq!(labels(&at("insert into |"), CompletionKind::Table).len(), 3);
+    assert_eq!(labels(&at("insert into |"), CompletionKind::Table).len(), 2);
+    assert_eq!(
+        labels(&at("select * from billing.inv|"), CompletionKind::Table),
+        vec!["invoices"]
+    );
     assert_eq!(
         labels(&at("select * from users, o|"), CompletionKind::Table),
         vec!["orders"]
@@ -309,7 +312,7 @@ fn columns_after_alias_dot() {
 
     let items = at("SELECT u.na| FROM users u");
     assert_eq!(labels(&items, CompletionKind::Column), vec!["name"]);
-    assert_eq!(items[0].detail.as_deref(), Some("text · users"));
+    assert_eq!(items[0].detail.as_deref(), Some("text"));
 
     // Table name as qualifier, and quoted alias.
     assert_eq!(

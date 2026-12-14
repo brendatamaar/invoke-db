@@ -307,8 +307,10 @@ pub fn complete_tokens(
         && ctx == Ctx::From);
 
     if table_position {
-        push_tables(catalog, None, prefix, &mut out);
+        // Schemas first (accepting one continues as `schema.`), then the
+        // tables a bare name resolves to; other schemas' tables need `schema.`.
         push_schemas(catalog, prefix, &mut out);
+        push_default_tables(catalog, prefix, &mut out);
     } else if ctx.wants_columns() {
         for r in &refs {
             if let Some(table) = resolve(catalog, r.schema.as_deref(), &r.name) {
@@ -598,7 +600,7 @@ fn push_columns(table: &CompletionTable, prefix: &str, out: &mut Vec<CompletionI
         if matches_prefix(&c.name, prefix) {
             out.push(CompletionItem {
                 label: c.name.clone(),
-                detail: Some(format!("{} · {}", c.data_type, table.name)),
+                detail: Some(c.data_type.clone()),
                 kind: CompletionKind::Column,
             });
         }
@@ -626,6 +628,34 @@ fn push_tables(
                 kind: CompletionKind::Table,
             });
         }
+    }
+}
+
+/// Tables reachable by a bare name: schema-less ones, `public`, or every table
+/// when the catalog has at most one schema. Falls back to all tables when none
+/// of those exist (e.g. a custom `search_path`).
+fn push_default_tables(catalog: &dyn SchemaCatalog, prefix: &str, out: &mut Vec<CompletionItem>) {
+    let single = catalog.schemas().len() <= 1;
+    let is_default = |t: &CompletionTable| {
+        single
+            || t.schema
+                .as_deref()
+                .is_none_or(|s| s.eq_ignore_ascii_case("public"))
+    };
+    let start = out.len();
+    for t in catalog
+        .tables()
+        .iter()
+        .filter(|t| is_default(t) && matches_prefix(&t.name, prefix))
+    {
+        out.push(CompletionItem {
+            label: t.name.clone(),
+            detail: t.schema.clone(),
+            kind: CompletionKind::Table,
+        });
+    }
+    if out.len() == start && !catalog.tables().iter().any(is_default) {
+        push_tables(catalog, None, prefix, out);
     }
 }
 

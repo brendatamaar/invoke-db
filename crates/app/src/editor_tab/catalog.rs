@@ -347,9 +347,9 @@ mod tests {
         let from_items = complete_tokens(&from_tokens, from_sql.len(), &catalog);
         let from_elapsed = t0.elapsed();
 
-        assert_eq!(from_items.len(), 100);
-        assert_eq!(from_items[0].label, "tbl_04200");
-        assert_eq!(from_items[99].label, "tbl_04299");
+        assert_eq!(from_items.len(), 80, "sales tables need `sales.`");
+        assert_eq!(from_items[0].label, "tbl_04201");
+        assert_eq!(from_items[79].label, "tbl_04299");
         assert!(
             from_elapsed.as_millis() < 200,
             "10k table FROM completion took {from_elapsed:?}"
@@ -359,9 +359,9 @@ mod tests {
         let join_sql = "SELECT * FROM tbl_00001 a JOIN tbl_0999";
         let join_tokens = tokenize(join_sql);
         let join_items = complete_tokens(&join_tokens, join_sql.len(), &catalog);
-        assert_eq!(join_items.len(), 10);
-        assert_eq!(join_items[0].label, "tbl_09990");
-        assert_eq!(join_items[9].label, "tbl_09999");
+        assert_eq!(join_items.len(), 8);
+        assert_eq!(join_items[0].label, "tbl_09991");
+        assert_eq!(join_items[7].label, "tbl_09999");
 
         // 3. Alias column completion (`alias.`) on 10,000 tables.
         let alias_sql = "SELECT t. FROM tbl_07777 t";

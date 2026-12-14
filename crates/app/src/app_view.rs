@@ -773,6 +773,7 @@ impl InvokeDbView {
                 }
                 self.rebuild_schema_tree(cx);
                 self.sync_editor_schema_caches(cx);
+                self.refresh_active_autocomplete(false, cx);
                 self.tools_after_tables_loaded(&profile_id, &schema, cx);
                 ui_kit::perf::finish("tables_ui_ms", perf_ui);
             }
@@ -2231,8 +2232,8 @@ impl InvokeDbView {
                             self.open_query_with_sql(profile_id, &sql, cx);
                             if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
                                 tab.core.title = title;
-                            }
                                 tab.core.auto_title = false;
+                            }
                             self.run_active_editor(RunScope::All, cx);
                         }
                     } else if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
@@ -2440,12 +2441,32 @@ impl InvokeDbView {
         let profile_id = tab.core.profile_id.clone();
         let editor_entity = tab.editor.clone();
         let catalog = self.catalog_for_profile(profile_id.as_deref());
+        let mut qualifier = None;
         if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
             let editor_ref = editor_entity.read(cx);
+            qualifier = crate::editor_tab::autocomplete::qualifier_at(
+                &editor_ref.text(),
+                editor_ref.cursor_byte(),
+            );
             tab.core
                 .autocomplete
                 .refresh(editor_ref, catalog.as_ref(), explicit);
             self.autocomplete_scroll.scroll_to_item(0);
+        }
+        // `schema.` for a schema whose tables are not cached yet: load them;
+        // `TablesLoaded` refreshes the popup.
+        if let (Some(pid), Some(q)) = (profile_id.as_deref(), qualifier)
+            && let Some(schema) = db_sql::SchemaCatalog::schemas(catalog.as_ref())
+                .iter()
+                .find(|s| s.eq_ignore_ascii_case(&q))
+                .cloned()
+            && self.profiles.iter().any(|p| {
+                p.profile.id == pid
+                    && !p.loaded_schemas.contains(&schema)
+                    && !p.loading_schemas.contains(&schema)
+            })
+        {
+            self.request_schema_tables(pid, &schema);
         }
         ui_kit::perf::finish("autocomplete_ms", perf);
         cx.notify();
@@ -2468,6 +2489,10 @@ impl InvokeDbView {
         self.autocomplete_scroll
             .scroll_to_item(tab.core.autocomplete.selected);
         cx.notify();
+        if used && matches!(key, CompletionKey::Enter | CompletionKey::Tab) {
+            // Accepting a schema leaves `schema.`: show its tables right away.
+            self.refresh_active_autocomplete(false, cx);
+        }
         used
     }
 
@@ -2480,6 +2505,7 @@ impl InvokeDbView {
             tab.core.autocomplete.accept_index(index, editor);
             cx.notify();
         });
+        self.refresh_active_autocomplete(false, cx);
         cx.notify();
     }
 

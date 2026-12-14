@@ -81,7 +81,7 @@ impl InvokeDbView {
     }
 
     /// Request the tables of `schema` unless a load is already in flight.
-    fn request_schema_tables(&mut self, profile_id: &str, schema: &str) {
+    pub(super) fn request_schema_tables(&mut self, profile_id: &str, schema: &str) {
         let Some(rt) = self.profile_mut(profile_id) else {
             return;
         };
@@ -318,6 +318,7 @@ impl InvokeDbView {
                 if let Some(tab) = self.editor_tabs.get_mut(self.active_editor_tab) {
                     tab.core.profile_id = Some(profile_id);
                     tab.core.title = title;
+                    tab.core.auto_title = false;
                     tab.editor.update(cx, |editor, cx| {
                         editor.replace_all(&sql);
                         cx.notify();
@@ -841,4 +842,3 @@ impl InvokeDbView {
             .into_any_element()
     }
 }
-                    tab.core.auto_title = false;
