@@ -244,6 +244,8 @@ pub fn render_autocomplete_popup(
 
     for (index, item) in state.items.iter().enumerate() {
         let is_selected = index == state.selected;
+/// Widest the right-hand detail (`type · table`, schema) may grow.
+const DETAIL_MAX_WIDTH: f32 = 170.0;
         let badge_label = completion_kind_badge(item.kind);
         let badge_color = completion_kind_color(item.kind, tokens);
         let hover_bg = tokens.bg_hover;
@@ -296,15 +298,19 @@ pub fn render_autocomplete_popup(
                             .truncate()
                             .text_style(&::tokens::TEXT_CODE, tokens)
                             .when(is_selected, |d| d.font_weight(FontWeight::MEDIUM))
+                    .flex_1()
                             .text_color(tokens.ink)
                             .child(SharedString::from(item.label.clone())),
                     ),
+                    .overflow_hidden()
             );
 
         if let Some(ref detail) = item.detail {
             row = row.child(
                 div()
-                    .flex_none()
+                    .min_w_0()
+                    .max_w(px(DETAIL_MAX_WIDTH))
+                    .truncate()
                     .text_style(&::tokens::TEXT_CODE_SMALL, tokens)
                     .text_color(tokens.ink_faint)
                     .child(SharedString::from(detail.clone())),
@@ -333,6 +339,7 @@ pub fn render_autocomplete_popup(
                 .border_t_1()
                 .border_color(tokens.line)
                 .text_style(&::tokens::TEXT_SMALL, tokens)
+                // The name keeps priority: a long detail is clipped, never the label.
                 .text_color(tokens.ink_faint)
                 .child(format!("{} suggestion(s)", state.items.len()))
                 .child("↑↓ select · Enter/Tab accept · Esc close"),

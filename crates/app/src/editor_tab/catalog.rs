@@ -131,6 +131,45 @@ fn collect_sorted_schemas(cache: &SchemaCache) -> Vec<String> {
     schemas
 }
 
+/// Longest type label kept in a suggestion (MySQL `enum(...)` can be huge).
+const MAX_TYPE_LEN: usize = 24;
+
+/// Compact display form of a column type for the autocomplete popup:
+/// `character varying(255)` → `varchar(255)`, `timestamp(3) with time zone` →
+/// `timestamptz(3)`, `double precision` → `float8`; anything else is kept and
+/// only clipped when very long.
+pub(crate) fn short_type(raw: &str) -> String {
+    let mut t = raw.trim().to_string();
+
+    if let Some(at) = t.find(" with time zone") {
+        t.replace_range(at..at + " with time zone".len(), "");
+        let p = t
+            .find(|c| c == '(' || c == '[' || c == ' ')
+            .unwrap_or(t.len());
+        t.insert_str(p, "tz");
+    }
+    t = t.replace(" without time zone", "");
+
+    for (long, short) in [
+        ("character varying", "varchar"),
+        ("character", "char"),
+        ("double precision", "float8"),
+        ("bit varying", "varbit"),
+    ] {
+        if let Some(rest) = t.strip_prefix(long)
+            && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        {
+            t = format!("{short}{rest}");
+            break;
+        }
+    }
+
+    if t.chars().count() > MAX_TYPE_LEN {
+        t = t.chars().take(MAX_TYPE_LEN - 1).collect::<String>() + "…";
+    }
+    t
+}
+
 fn to_completion_table(info: &TableInfo) -> CompletionTable {
     let mut cols: Vec<(u32, CompletionColumn)> = info
         .columns
@@ -140,7 +179,7 @@ fn to_completion_table(info: &TableInfo) -> CompletionTable {
                 col.ordinal,
                 CompletionColumn {
                     name: col.name.clone(),
-                    data_type: col.data_type.clone(),
+                    data_type: short_type(&col.data_type),
                 },
             )
         })
@@ -185,6 +224,38 @@ mod tests {
             privileges: TablePrivileges::all(),
             estimated_rows: None,
         }
+    }
+
+    #[test]
+    fn short_type_compacts_postgres_names_and_keeps_the_rest() {
+        let cases = [
+            ("timestamp without time zone", "timestamp"),
+            ("timestamp(3) without time zone", "timestamp(3)"),
+            ("timestamp with time zone", "timestamptz"),
+            ("timestamp(6) with time zone", "timestamptz(6)"),
+            ("time with time zone", "timetz"),
+            ("time without time zone", "time"),
+            ("character varying(255)", "varchar(255)"),
+            ("character varying", "varchar"),
+            ("character(3)", "char(3)"),
+            ("double precision", "float8"),
+            ("bit varying(8)", "varbit(8)"),
+            ("character varying(20)[]", "varchar(20)[]"),
+            ("timestamp without time zone[]", "timestamp[]"),
+            // Kept as-is.
+            ("integer", "integer"),
+            ("numeric(12,2)", "numeric(12,2)"),
+            ("int(11) unsigned", "int(11) unsigned"),
+            ("text", "text"),
+            ("characteristic", "characteristic"),
+            ("", ""),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(short_type(raw), want, "{raw}");
+        }
+        let long = short_type("enum('draft','sent','paid','void','refunded')");
+        assert_eq!(long.chars().count(), MAX_TYPE_LEN);
+        assert!(long.ends_with('…'));
     }
 
     #[test]
