@@ -174,6 +174,7 @@ How the desktop application starts, routes between views, and handles overlays:
   - Release: `cargo run --release -p invoke-db`
   - With perf telemetry in status bar: `$env:IDB_PERF="1"; cargo run --release -p invoke-db`
 - **Fast crate iteration:** `cargo check -p <crate>` / `cargo test -p <crate>`
+- **Build profile:** rely on the dev profile in the root `Cargo.toml`; do not override debug info or incremental per command (each change forces a rebuild).
 - **Workspace quality gate (zero warnings):**
   - `cargo clippy --workspace --all-targets -- -D warnings`
   - `cargo test --workspace --exclude integration` (all unit + Quint conformance tests, no Docker needed)

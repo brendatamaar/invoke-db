@@ -54,3 +54,11 @@ russh = { version = "0.66.0", default-features = false, features = ["ring", "fla
 pageant = "0.2.5"
 # Test-only RNG for generating SSH keys (matches russh's rand_core 0.10).
 rand = { version = "0.10", features = ["thread_rng"] }
+
+# Smaller dev and test builds: file and line in backtraces for workspace crates,
+# no debug info for dependencies. Do not override this per command.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
